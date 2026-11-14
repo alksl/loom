@@ -226,6 +226,7 @@ fn call(
         "note.set_status" => set_status(&mut shared.lock(), parse(params)?),
         "note.refresh" => refresh(&mut shared.lock(), parse(params)?),
         "subscribe" => subscribe(&mut shared.lock(), conn, tx, parse(params)?),
+        "index.rebuild" => rebuild(&mut shared.lock()),
         _ => Err(RpcError::new(
             METHOD_NOT_FOUND,
             format!("no method {method}"),
@@ -432,6 +433,14 @@ fn subscribe(
         tx: tx.clone(),
     });
     Ok(Value::Null)
+}
+
+fn rebuild(state: &mut State) -> Result<Value, RpcError> {
+    let report = state.index.rebuild()?;
+    for skipped in &report.skipped {
+        eprintln!("loomd: skipped {skipped}");
+    }
+    Ok(json!({"indexed": report.indexed, "skipped": report.skipped.len()}))
 }
 
 /// A note as JSON: the shape `loom note inspect` prints, plus its `file`.

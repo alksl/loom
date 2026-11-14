@@ -62,6 +62,17 @@ pub fn info(path: &Path) -> Result<Info> {
     })
 }
 
+/// The full SHA of commit `rev` in the repo containing `worktree`.
+pub fn resolve(worktree: &Path, rev: &str) -> Result<String> {
+    let repo = gix::open(worktree).map_err(|e| Error::Open {
+        path: worktree.to_owned(),
+        source: e.into(),
+    })?;
+    Ok(repo
+        .rev_parse_single(format!("{rev}^{{commit}}").as_str())?
+        .to_string())
+}
+
 /// The subject line of commit `rev` in the repo containing `worktree`.
 pub fn subject(worktree: &Path, rev: &str) -> Result<String> {
     let repo = gix::open(worktree).map_err(|e| Error::Open {

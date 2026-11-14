@@ -61,6 +61,8 @@ the path works.
 - **`note.set_status {id, status}`** → Note. `status` is `open` or `addressed`.
 - **`note.refresh {worktree}`** → `{changed: [Note], failed: [{id, file, message}]}`. Relocates the
   anchor of every note in the worktree, and rewrites only the notes whose anchor changed.
+- **`index.rebuild {}`** → `{indexed, skipped}`. Drops the index and reindexes every note file,
+  returning how many it indexed and how many failed to parse. loomd logs each skipped file.
 - **`subscribe {cwd?}`** → `null`. Starts sending this connection events for notes whose worktree
   contains `cwd`, or for every note when `cwd` is left out. Subscribing again replaces the filter,
   and the subscription ends with the connection.
