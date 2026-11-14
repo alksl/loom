@@ -101,6 +101,35 @@ pub fn refresh(anchor: &Anchor, worktree: &Path) -> Result<Anchor> {
     Ok(anchor)
 }
 
+/// The contents of `path` at commit `rev` in `worktree`'s repo, or `None` if no file is there.
+pub fn show_file(worktree: &Path, rev: &str, path: &str) -> Result<Option<String>> {
+    Git {
+        worktree,
+        repo: None,
+    }
+    .show_file(rev, path)
+}
+
+/// The message of commit `rev` in `worktree`'s repo.
+pub fn message(worktree: &Path, rev: &str) -> Result<String> {
+    Git {
+        worktree,
+        repo: None,
+    }
+    .message(rev)
+}
+
+/// Lines `start..=end` (1-based) of `text`, each with its newline, or `None` if `text` is shorter.
+pub fn lines(text: &str, start: u32, end: u32) -> Option<String> {
+    let count = (end.checked_sub(start)? + 1) as usize;
+    let lines: Vec<&str> = text
+        .split_inclusive('\n')
+        .skip(start.checked_sub(1)? as usize)
+        .take(count)
+        .collect();
+    (lines.len() == count).then(|| lines.concat())
+}
+
 /// Moves `start..=end` (1-based) to the single place `snippet` occurs in `text`. Leaves them alone
 /// and returns `Drifted` when the text is missing or the snippet occurs zero or several times.
 fn relocate(text: Option<&str>, snippet: &str, start: &mut u32, end: &mut u32) -> AnchorState {

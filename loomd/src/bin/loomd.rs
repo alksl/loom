@@ -4,6 +4,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use loomd::daemon::{self, Config};
+use loomd::paths::{default_socket, default_vault};
 
 /// The loom daemon: serves the vault over a unix socket. Under systemd it takes the socket it is
 /// passed instead of binding one.
@@ -59,17 +60,4 @@ fn bind(socket: &Path) -> Result<UnixListener, Box<dyn std::error::Error>> {
         std::fs::remove_file(socket)?;
     }
     Ok(UnixListener::bind(socket)?)
-}
-
-fn default_socket() -> Result<PathBuf, &'static str> {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is not set")?;
-    Ok(PathBuf::from(runtime).join("loom/loomd.sock"))
-}
-
-fn default_vault() -> Result<PathBuf, &'static str> {
-    if let Some(data) = std::env::var_os("XDG_DATA_HOME") {
-        return Ok(PathBuf::from(data).join("loom"));
-    }
-    let home = std::env::var_os("HOME").ok_or("neither XDG_DATA_HOME nor HOME is set")?;
-    Ok(PathBuf::from(home).join(".local/share/loom"))
 }

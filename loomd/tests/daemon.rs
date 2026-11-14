@@ -599,6 +599,24 @@ fn daemon_start_indexes_the_vault_and_logs_notes_it_skipped() {
 }
 
 #[test]
+fn daemon_index_rebuild_counts_the_notes_it_indexed_and_skipped() {
+    let daemon = Daemon::start();
+    let repo = Repo::new("shop");
+    let mut client = daemon.client();
+    add(&mut client, &repo, cart_anchor());
+    let dir = daemon.vault().join("notes/acme-shop");
+    std::fs::write(dir.join("broken.md"), "no frontmatter\n").unwrap();
+
+    let report = client.ok("index.rebuild", json!({}));
+
+    assert_eq!(report, json!({"indexed": 1, "skipped": 1}));
+    assert_eq!(
+        client.ok("note.list", json!({})).as_array().unwrap().len(),
+        1
+    );
+}
+
+#[test]
 fn daemon_errors_carry_json_rpc_codes() {
     let daemon = Daemon::start();
     let outside = tempfile::tempdir().unwrap();

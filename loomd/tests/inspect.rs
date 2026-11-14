@@ -161,18 +161,3 @@ fn inspect_carries_on_past_a_bad_file_then_exits_1() {
         "stderr: {stderr}"
     );
 }
-
-#[test]
-fn inspect_leaves_unbuilt_subcommands_as_stubs() {
-    for args in [&["reindex"][..], &["note", "list"]] {
-        let out = Command::new(env!("CARGO_BIN_EXE_loom"))
-            .args(args)
-            .output()
-            .unwrap();
-        assert_eq!(out.status.code(), Some(1), "{args:?}");
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("not built yet"),
-            "{args:?}"
-        );
-    }
-}
