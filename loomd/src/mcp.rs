@@ -1,10 +1,12 @@
 //! `loom mcp`: the stdio MCP server Claude spawns per session, bridging to loomd.
 //!
-//! It keeps no state beyond its loomd connection. Tools forward to protocol methods, and a
-//! `note.added` event for a note in the session's worktree becomes a `notifications/claude/channel`
+//! It keeps no state beyond its loomd connection and the worktrees the session follows. Tools
+//! forward to protocol methods. The bridge subscribes to every note, and a `note.added` event for
+//! a note in the session's worktree, or in one it follows, becomes a `notifications/claude/channel`
 //! notification. When loomd is down, tools fail naming the socket and the next call reconnects.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -32,6 +34,7 @@ pub fn run(socket: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
         inner: Arc::new(Inner {
             socket: paths::socket(socket).map_err(|e| e.to_string()),
             cwd: std::env::current_dir()?,
+            followed: Arc::new(Mutex::new(BTreeSet::new())),
             conn: Mutex::new(None),
             peer: OnceLock::new(),
             runtime: runtime.handle().clone(),
@@ -62,6 +65,8 @@ pub struct Bridge {
 struct Inner {
     socket: Result<PathBuf, String>,
     cwd: PathBuf,
+    /// The worktree tops, besides the cwd's, whose new notes this session is pushed.
+    followed: Arc<Mutex<BTreeSet<PathBuf>>>,
     conn: Mutex<Option<Arc<Client>>>,
     /// Set once the MCP handshake is done; events are forwarded only after that.
     peer: OnceLock<Peer<RoleServer>>,
@@ -69,7 +74,7 @@ struct Inner {
 }
 
 impl Inner {
-    /// The open connection to loomd, subscribed with the cwd, connecting if there is none.
+    /// The open connection to loomd, subscribed to every note, connecting if there is none.
     fn client(&self) -> Result<Arc<Client>, String> {
         let mut conn = lock(&self.conn);
         if let Some(client) = conn.as_ref().filter(|c| !c.is_closed()) {
@@ -78,7 +83,7 @@ impl Inner {
         let socket = self.socket.as_ref().map_err(Clone::clone)?;
         let client = Arc::new(Client::connect(socket).map_err(|e| e.to_string())?);
         client
-            .call("subscribe", json!({"cwd": self.cwd}))
+            .call("subscribe", json!({}))
             .map_err(|e| e.to_string())?;
         self.forward(&client);
         *conn = Some(Arc::clone(&client));
@@ -91,7 +96,8 @@ impl Inner {
             .map_err(|e| e.to_string())
     }
 
-    /// Turns `client`'s `note.added` events into channel notifications, once there is a peer.
+    /// Turns `client`'s `note.added` events in the cwd's worktree or a followed one into channel
+    /// notifications, once there is a peer.
     fn forward(&self, client: &Client) {
         let Some(peer) = self.peer.get().cloned() else {
             return;
@@ -100,13 +106,23 @@ impl Inner {
             return;
         };
         let runtime = self.runtime.clone();
+        let cwd = self.cwd.clone();
+        let followed = Arc::clone(&self.followed);
         std::thread::spawn(move || {
             for event in events {
                 if event["method"] != "note.added" {
                     continue;
                 }
-                let notification =
-                    ServerNotification::CustomNotification(channel(&event["params"]));
+                let note = &event["params"];
+                let worktree = Path::new(note["repo"]["worktree"].as_str().unwrap_or_default());
+                let from = if cwd.starts_with(worktree) {
+                    None
+                } else if lock(&followed).contains(worktree) {
+                    Some(worktree)
+                } else {
+                    continue;
+                };
+                let notification = ServerNotification::CustomNotification(channel(note, from));
                 if runtime
                     .block_on(peer.send_notification(notification))
                     .is_err()
@@ -129,6 +145,9 @@ impl Inner {
 struct ListArgs {
     /// Any directory in the worktree; defaults to this session's
     worktree: Option<PathBuf>,
+    /// List every worktree's notes, each with its `repo` and `worktree`, instead of one worktree's
+    #[serde(default)]
+    all: bool,
     /// Only notes on this repo-relative path
     path: Option<String>,
     status: Option<StatusArg>,
@@ -160,6 +179,12 @@ enum StatusArg {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+struct FollowArgs {
+    /// Any directory in the worktree
+    worktree: PathBuf,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
 struct RefreshArgs {
     /// Any directory in the worktree; defaults to this session's
     worktree: Option<PathBuf>,
@@ -167,12 +192,65 @@ struct RefreshArgs {
 
 #[tool_router]
 impl Bridge {
-    #[tool(description = "List review notes in a worktree, oldest first.")]
+    #[tool(
+        description = "List review notes in a worktree, or with `all` in every worktree, oldest \
+                       first."
+    )]
     async fn notes_list(&self, Parameters(args): Parameters<ListArgs>) -> ToolResult {
         self.blocking(move |inner| {
-            let worktree = inner.worktree(args.worktree.as_deref())?;
-            let params = json!({"worktree": worktree, "path": args.path, "status": args.status});
-            inner.call("note.list", params)
+            if !args.all {
+                let worktree = inner.worktree(args.worktree.as_deref())?;
+                let params =
+                    json!({"worktree": worktree, "path": args.path, "status": args.status});
+                return inner.call("note.list", params);
+            }
+            if args.worktree.is_some() {
+                return Err("pass `all` or `worktree`, not both".to_owned());
+            }
+            let mut entries = inner.call(
+                "note.list",
+                json!({"path": args.path, "status": args.status}),
+            )?;
+            for entry in entries.as_array_mut().into_iter().flatten() {
+                entry["repo"] = json!(repo_slug(entry));
+            }
+            Ok(entries)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Also push this session the new notes of the worktree containing a \
+                       directory. Returns the followed worktrees."
+    )]
+    async fn notes_follow(&self, Parameters(args): Parameters<FollowArgs>) -> ToolResult {
+        self.blocking(move |inner| {
+            let worktree = repo::info(&args.worktree)
+                .map_err(|e| {
+                    let dir = args.worktree.display();
+                    format!("{dir} is not in a git worktree: {e}")
+                })?
+                .worktree;
+            let mut followed = lock(&inner.followed);
+            followed.insert(worktree);
+            Ok(json!(*followed))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Stop pushing this session the new notes of a followed worktree. Returns \
+                       the followed worktrees."
+    )]
+    async fn notes_unfollow(&self, Parameters(args): Parameters<FollowArgs>) -> ToolResult {
+        self.blocking(move |inner| {
+            // A worktree deleted since it was followed can still be unfollowed by its top.
+            let worktree = repo::info(&args.worktree)
+                .map(|info| info.worktree)
+                .unwrap_or(args.worktree);
+            let mut followed = lock(&inner.followed);
+            followed.remove(&worktree);
+            Ok(json!(*followed))
         })
         .await
     }
@@ -299,9 +377,18 @@ fn code_at(at: &Anchor, worktree: &Path) -> Option<String> {
     }
 }
 
+/// The vault's name for an entry's repo: the `notes/<repo-slug>/` directory its file is in.
+fn repo_slug(entry: &Value) -> Option<&str> {
+    Path::new(entry["file"].as_str()?)
+        .parent()?
+        .file_name()?
+        .to_str()
+}
+
 /// The channel notification for a newly added note: the note as a reader wants it, with the
 /// fields a client needs to find it again in `meta`. Meta keys are snake_case, and values strings.
-fn channel(note: &Value) -> CustomNotification {
+/// `from` is the followed worktree the note is in, or `None` for the session's own.
+fn channel(note: &Value, from: Option<&Path>) -> CustomNotification {
     let anchor = &note["anchor"];
     let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
     let mut meta = json!({"id": note["id"]});
@@ -323,7 +410,12 @@ fn channel(note: &Value) -> CustomNotification {
         };
         location += &format!("{what} {rev} \"{}\"", text(&anchor["subject"]));
     }
-    let mut content = format!("Review note {} on {location}\n", text(&note["id"]));
+    let mut content = format!("Review note {} on {location}", text(&note["id"]));
+    if let Some(worktree) = from {
+        meta["worktree"] = json!(worktree);
+        content += &format!(" in the followed worktree {}", worktree.display());
+    }
+    content.push('\n');
     if let Some(snippet) = anchor["snippet"].as_str() {
         content += &format!("\n```\n{snippet}");
         if !snippet.ends_with('\n') {

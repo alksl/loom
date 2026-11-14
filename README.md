@@ -7,9 +7,11 @@ Review notes on code are the first thing it holds. The design and the build orde
 
 - `loomd/` is the Rust crate with two binaries: the `loomd` daemon and the `loom` CLI.
   `loom mcp` (`loomd/src/mcp.rs`) is the stdio MCP server Claude spawns per session. Its tools
-  `notes_list`, `note_get`, `note_reply`, `note_set_status` and `notes_refresh` forward to loomd,
-  and each note added in the session's worktree arrives as a `notifications/claude/channel`
-  notification.
+  `notes_list`, `note_get`, `note_reply`, `note_set_status` and `notes_refresh` forward to loomd;
+  `notes_list {all: true}` lists every worktree's notes. Each note added in the session's worktree
+  arrives as a `notifications/claude/channel` notification, and so does each note added in a
+  worktree the session follows with `notes_follow`, until `notes_unfollow`. The followed set lives
+  in the `loom mcp` process and ends with the session.
   `loom note add|list|show|rm|refresh` and `loom reindex` are thin wrappers over loomd's methods,
   and `--json` prints a method's raw result. `loom note add lib/cart.rb:39-40 -m <body>` anchors a
   note to those lines, and `--rev` pins it to a commit. `loom note inspect <path>...` prints how

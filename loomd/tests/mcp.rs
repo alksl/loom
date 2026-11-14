@@ -249,8 +249,10 @@ fn mcp_lists_the_tools_and_each_forwards_to_loomd() {
         "note_get",
         "note_reply",
         "note_set_status",
+        "notes_follow",
         "notes_list",
         "notes_refresh",
+        "notes_unfollow",
     ];
     assert_eq!(names, BTreeSet::from(expected));
 
@@ -402,4 +404,100 @@ fn mcp_negotiates_the_newest_handshake_version_and_still_sends_the_channel() {
         assert_eq!(notification["method"], "notifications/claude/channel");
         assert_eq!(notification["params"]["meta"]["id"], note["id"]);
     }
+}
+
+/// The vault directory a note's file is in, which is how the vault names its repo.
+fn slug(note: &Value) -> String {
+    let file = Path::new(note["file"].as_str().unwrap());
+    let dir = file.parent().unwrap().file_name().unwrap();
+    dir.to_str().unwrap().to_owned()
+}
+
+#[test]
+fn mcp_lists_every_worktrees_notes_with_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let other = repo(dir.path(), "other");
+    let mine = add_cart_note(dir.path(), &shop);
+    let theirs = add_cart_note(dir.path(), &other);
+    let mut bridge = Bridge::start(dir.path(), &shop);
+
+    let listed = bridge.ok("notes_list", json!({"all": true}));
+
+    let entries = listed.as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{listed}");
+    for (entry, note, worktree) in [(&entries[0], &mine, &shop), (&entries[1], &theirs, &other)] {
+        assert_eq!(entry["id"], note["id"], "{listed}");
+        assert_eq!(entry["worktree"], json!(worktree), "{listed}");
+        assert_eq!(entry["repo"], json!(slug(note)), "{listed}");
+    }
+    assert_ne!(entries[0]["repo"], entries[1]["repo"]);
+    assert_eq!(
+        bridge.ok("notes_list", json!({})).as_array().unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn mcp_pushes_a_followed_worktrees_notes_until_it_is_unfollowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let other = repo(dir.path(), "other");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+
+    add_cart_note(dir.path(), &other);
+    bridge.no_notification();
+
+    let followed = bridge.ok("notes_follow", json!({"worktree": other.join("lib")}));
+    assert_eq!(followed, json!([other]));
+    let note = add_cart_note(dir.path(), &other);
+    let notification = bridge.notification();
+    let params = &notification["params"];
+    assert_eq!(params["meta"]["id"], note["id"], "{notification}");
+    assert_eq!(params["meta"]["worktree"], json!(other), "{notification}");
+    let content = params["content"].as_str().unwrap();
+    assert!(content.contains(other.to_str().unwrap()), "{content}");
+    bridge.no_notification();
+
+    // The own worktree still reads as it did, with no worktree named.
+    let own = add_cart_note(dir.path(), &shop);
+    let params = bridge.notification()["params"].clone();
+    assert_eq!(params["meta"]["id"], own["id"]);
+    assert!(params["meta"].get("worktree").is_none(), "{params}");
+    assert!(
+        !params["content"]
+            .as_str()
+            .unwrap()
+            .contains(shop.to_str().unwrap())
+    );
+
+    assert_eq!(
+        bridge.ok("notes_unfollow", json!({"worktree": other})),
+        json!([])
+    );
+    add_cart_note(dir.path(), &other);
+    bridge.no_notification();
+}
+
+#[test]
+fn mcp_refuses_to_follow_a_directory_outside_any_worktree() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let loose = dir.path().join("loose");
+    std::fs::create_dir(&loose).unwrap();
+    let mut bridge = Bridge::start(dir.path(), &shop);
+
+    let error = bridge
+        .tool("notes_follow", json!({"worktree": loose}))
+        .unwrap_err();
+
+    assert!(error.contains("not in a git worktree"), "{error}");
+    assert!(error.contains(loose.to_str().unwrap()), "{error}");
+    assert_eq!(
+        bridge.ok("notes_unfollow", json!({"worktree": shop})),
+        json!([])
+    );
 }

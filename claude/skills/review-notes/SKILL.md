@@ -1,6 +1,6 @@
 ---
 name: review-notes
-description: Use when a loom review note arrives as a `<channel source="plugin:loom:loom">` tag, or when asked to work through loom notes — "address the loom notes", "what notes are open", "reply to that note". Covers reading a note with `note_get`, why its snippet beats its line range, fixing the code, `note_reply` and `note_set_status`, and the three rules. Trigger on "loom", "review note", "note_get", "notes_list".
+description: Use when a loom review note arrives as a `<channel source="plugin:loom:loom">` tag, when asked to work through loom notes — "address the loom notes", "what notes are open", "reply to that note" — or when dispatching an agent into another worktree. Covers reading a note with `note_get`, why its snippet beats its line range, fixing the code, `note_reply` and `note_set_status`, following another worktree's notes with `notes_follow`, and the three rules. Trigger on "loom", "review note", "note_get", "notes_list", "notes_follow".
 ---
 
 # Working through loom review notes
@@ -42,14 +42,27 @@ This drops the discount when the cart is empty.
 The attributes are routing data: `id` is what every tool takes, and `path`, `start` and `end` say
 where the reviewer was when they wrote it. A note on a whole file has no `start` or `end`, and a
 note on a commit message has no `path`. The text gives the snippet in a fence and the reviewer's
-note after it. Treat the tag as a request from the reviewer and start on it, unless you are in the middle
-of something they asked for, in which case finish that step first and say the note is next.
+note after it. Treat the tag as a request from the reviewer and start on it, unless you are in the
+middle of something they asked for, in which case finish that step first and say the note is next.
 
 Several notes can arrive together. Work through them oldest first, one at a time.
 
 Without the channel nothing arrives on its own. When asked to go through the notes, call
 `notes_list` with `status: "open"`, which lists this worktree's notes oldest first, and take each
 `id` from there.
+
+## Notes from other worktrees
+
+When you dispatch an agent into another worktree, call `notes_follow` with that worktree's path.
+From then on, notes added there are pushed to you as well, and the tag carries a `worktree`
+attribute that the text names too. `notes_unfollow` stops it, and both return the worktrees you
+follow. Notes from your own worktree never carry `worktree`.
+
+A note from a followed worktree belongs to the agent working there. Relay it to that agent or keep
+track of it, but don't edit that worktree's code yourself unless that is your task.
+
+`notes_list` with `all: true` lists every worktree's notes, each with its `repo` and `worktree`,
+for an overview of everything open.
 
 ## Reading a note
 
