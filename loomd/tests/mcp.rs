@@ -71,7 +71,15 @@ struct Bridge {
 }
 
 impl Bridge {
+    /// Spawned and initialized the way Claude Code does it today.
     fn start(dir: &Path, cwd: &Path) -> Bridge {
+        let mut bridge = Bridge::spawn(dir, cwd);
+        bridge.initialize("2025-06-18");
+        bridge
+    }
+
+    /// Spawned, with no handshake yet.
+    fn spawn(dir: &Path, cwd: &Path) -> Bridge {
         let mut child = Command::new(env!("CARGO_BIN_EXE_loom"))
             .arg("mcp")
             .current_dir(cwd)
@@ -93,15 +101,20 @@ impl Bridge {
                 }
             }
         });
-        let mut bridge = Bridge {
+        Bridge {
             child,
             stdin,
             lines,
             next_id: 0,
-        };
-        let init = bridge.request(
+        }
+    }
+
+    /// The `initialize` result for `version`, after checking the bridge offers tools and the
+    /// channel, and sending `initialized`.
+    fn initialize(&mut self, version: &str) -> Value {
+        let init = self.request(
             "initialize",
-            json!({"protocolVersion": "2025-06-18", "capabilities": {},
+            json!({"protocolVersion": version, "capabilities": {},
                    "clientInfo": {"name": "test", "version": "0"}}),
         );
         assert_eq!(
@@ -113,8 +126,8 @@ impl Bridge {
             init["result"]["capabilities"]["tools"].is_object(),
             "{init}"
         );
-        bridge.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
-        bridge
+        self.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        init["result"].clone()
     }
 
     fn send(&mut self, message: Value) {
@@ -345,4 +358,48 @@ fn mcp_starts_without_loomd_and_reconnects_once_it_is_up() {
     let note = add_cart_note(dir.path(), &shop);
     let notification = bridge.notification();
     assert_eq!(notification["params"]["meta"]["id"], note["id"]);
+}
+
+#[test]
+fn mcp_refuses_a_handshake_free_request_and_names_the_versions_it_supports() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::spawn(dir.path(), &shop);
+
+    let meta = json!({"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                      "io.modelcontextprotocol/clientCapabilities": {}});
+    let refused = bridge.request("tools/list", json!({"_meta": meta}));
+
+    assert_eq!(refused["error"]["code"], -32022, "{refused}");
+    assert_eq!(
+        refused["error"]["data"]["supported"],
+        json!(["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"]),
+        "{refused}"
+    );
+    // The client can fall back to the handshake on the same connection.
+    assert_eq!(
+        bridge.initialize("2025-11-25")["protocolVersion"],
+        "2025-11-25"
+    );
+    let note = add_cart_note(dir.path(), &shop);
+    assert_eq!(bridge.notification()["params"]["meta"]["id"], note["id"]);
+}
+
+#[test]
+fn mcp_negotiates_the_newest_handshake_version_and_still_sends_the_channel() {
+    for requested in ["2026-07-28", "2025-11-25"] {
+        let dir = tempfile::tempdir().unwrap();
+        let _daemon = Daemon::start(dir.path());
+        let shop = repo(dir.path(), "shop");
+        let mut bridge = Bridge::spawn(dir.path(), &shop);
+
+        let init = bridge.initialize(requested);
+
+        assert_eq!(init["protocolVersion"], "2025-11-25", "{requested}: {init}");
+        let note = add_cart_note(dir.path(), &shop);
+        let notification = bridge.notification();
+        assert_eq!(notification["method"], "notifications/claude/channel");
+        assert_eq!(notification["params"]["meta"]["id"], note["id"]);
+    }
 }

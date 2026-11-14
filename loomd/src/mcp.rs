@@ -4,14 +4,15 @@
 //! `note.added` event for a note in the session's worktree becomes a `notifications/claude/channel`
 //! notification. When loomd is down, tools fail naming the socket and the next call reconnects.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, ContentBlock, CustomNotification, Implementation, ServerCapabilities,
-    ServerConfig, ServerNotification,
+    CallToolResult, ContentBlock, CustomNotification, Implementation, ProtocolVersion,
+    ServerCapabilities, ServerConfig, ServerNotification,
 };
 use rmcp::service::{Peer, RoleServer};
 use rmcp::{ErrorData, ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
@@ -254,6 +255,13 @@ impl ServerHandler for Bridge {
                 .build(),
         )
         .with_server_info(Implementation::new("loom", env!("CARGO_PKG_VERSION")))
+    }
+
+    // Channels need a session-based revision: without `initialize` there is no unsolicited push.
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Borrowed(ProtocolVersion::known_up_to(
+            &ProtocolVersion::LATEST_WITH_INITIALIZE,
+        ))
     }
 }
 

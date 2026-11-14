@@ -1,0 +1,102 @@
+---
+name: review-notes
+description: Use when a loom review note arrives as a `<channel source="plugin:loom:loom">` tag, or when asked to work through loom notes — "address the loom notes", "what notes are open", "reply to that note". Covers reading a note with `note_get`, why its snippet beats its line range, fixing the code, `note_reply` and `note_set_status`, and the three rules. Trigger on "loom", "review note", "note_get", "notes_list".
+---
+
+# Working through loom review notes
+
+A loom note is a review comment someone left on this worktree's code, usually from Neovim. It lives
+in a vault that `loomd` owns, and the `loom` MCP server's tools are the only way to touch it. Your
+job is to read the note, fix the code it is about, answer in the note, and mark it.
+
+## The three rules
+
+These hold for every note, whatever the note asks.
+
+- **The snippet is authoritative and the line range is a hint.** The note's `anchor.snippet` is the
+  code the reviewer was looking at. Lines move as the file changes; the snippet says which code they
+  meant. When the two disagree, find the snippet.
+- **Never edit a note's body and never delete a note.** The body is the reviewer's text. Answer with
+  `note_reply`, never by editing the note file at `note.file`, and never run `loom note rm` or
+  remove the file. Deleting a note is how the reviewer marks it done, so that choice is theirs.
+- **Stage your changes and never commit.** `git add` the files that address the note and stop. The
+  reviewer reads `git diff --cached` and writes the commit themselves.
+
+## When a note arrives
+
+With the channel on, a note added in this worktree arrives on its own, as a tag like this:
+
+````
+<channel source="plugin:loom:loom" id="01JCXA7Q3M2V9KX4T8E6RZ0B1N" path="lib/cart.rb" start="39" end="40">
+Review note 01JCXA7Q3M2V9KX4T8E6RZ0B1N on lib/cart.rb:39-40 at 4f2a9c1 "Apply discounts before tax"
+
+```
+items.sum(&:price).
+then { |total| total - discount }
+```
+
+This drops the discount when the cart is empty.
+</channel>
+````
+
+The attributes are routing data: `id` is what every tool takes, and `path`, `start` and `end` say
+where the reviewer was when they wrote it. A note on a whole file has no `start` or `end`, and a
+note on a commit message has no `path`. The text gives the snippet in a fence and the reviewer's
+note after it. Treat the tag as a request from the reviewer and start on it, unless you are in the middle
+of something they asked for, in which case finish that step first and say the note is next.
+
+Several notes can arrive together. Work through them oldest first, one at a time.
+
+Without the channel nothing arrives on its own. When asked to go through the notes, call
+`notes_list` with `status: "open"`, which lists this worktree's notes oldest first, and take each
+`id` from there.
+
+## Reading a note
+
+Call `note_get` with the `id`. It returns `{note, now}`:
+
+- `note` is the whole note: `body`, `anchor` (with `snippet`, and `rev` and `subject` when it is
+  pinned to a commit), `status`, and the `replies` so far. Read the replies; the reviewer may have
+  answered a question you asked earlier.
+- `now` is where that anchor is in the worktree today, relocated by its snippet, plus the `code` at
+  that spot. `now.anchor.state` says how far to trust it:
+  - `ok`: the snippet was found once. `now.anchor.start` and `end` are the lines to work on, which
+    may differ from the note's.
+  - `drifted`: the snippet is gone or matches in more than one place. Search the file for it
+    yourself; if it was rewritten, find the code that does what the snippet did. If you can't tell
+    which code is meant, ask in a reply rather than guessing.
+  - `orphaned`: the commit the note was pinned to is no longer on the branch and no commit with its
+    subject is either. Read the snippet and the body, and find the code they describe.
+  - `now.error` instead of an anchor means the relocation failed, usually because the path or the
+    commit is gone. Fall back to the snippet.
+
+A note whose anchor has a `rev` was written against that commit, not the working tree. Make the fix
+in the working tree as usual, and say in the reply which commit it belongs to, by its `subject`, so
+the reviewer can fold it in. A note on a commit message (`anchor.type: message`) asks for a
+different message: propose the new wording in a reply, since rewriting history is the reviewer's.
+
+## Addressing it
+
+Fix the code the note is about, following this repository's own conventions for tests. Keep the
+change to what the note asks for. Then stage the files that address it, by name, leaving
+unrelated work in the tree unstaged.
+
+If you disagree with the note, or it asks for something you can't do, change nothing and say why in
+the reply.
+
+## Replying and marking
+
+Answer with `note_reply`: its `body` is markdown, it appears under the note in Neovim, and it is
+signed as Claude. Say what you changed and that it is staged, or what you need from the reviewer.
+One or two sentences; the diff carries the rest.
+
+Then call `note_set_status` with `addressed` once the staged change does what the note asked. Leave
+it `open` when you asked a question or declined, so it stays on the reviewer's list. Don't reopen a
+note the reviewer has marked unless they ask.
+
+`notes_refresh` rewrites the stored anchors of every note in the worktree against the code as it is
+now. `note_get` already relocates without writing, so call it only when asked to refresh, or when
+`notes_list` line numbers have gone stale after a large change.
+
+If a tool fails naming a socket, loomd isn't running. Say so and stop: the notes are unreachable
+until it is back, and the next call reconnects on its own.

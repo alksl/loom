@@ -28,8 +28,14 @@ Review notes on code are the first thing it holds. The design and the build orde
   lists the current worktree's notes, with `<CR>` to open a note file and `gd` to go to its anchor.
   `loom.nvim/test/run [spec]` builds loomd and runs the specs headless against it on a temp
   socket and vault.
-- `claude/` is the Claude Code plugin: the MCP registration and the skills that use it.
-- `systemd/` holds the user units that start `loomd` on the first connection.
+- `claude/` is the Claude Code plugin. `.mcp.json` runs `loom mcp` as the server `loom`, and the
+  `review-notes` skill teaches Claude the tools and the plan's three rules. One skill is enough:
+  the tools form one flow, and the rules have to be in context whichever tool is used.
+  `.claude-plugin/marketplace.json` at the repo root lists the plugin, so the repo is its own
+  marketplace.
+- `systemd/` holds the user units that start `loomd` on the first connection. `loomd.socket`
+  listens on the default socket and hands loomd the descriptor, and `loomd.service` runs
+  `~/.cargo/bin/loomd`.
 
 Notes live in `~/.local/share/loom/`, and the socket is at `$XDG_RUNTIME_DIR/loom/loomd.sock`.
 `loomd --socket`, `--vault` and `--db` (or `LOOM_SOCKET`, `LOOM_VAULT`, `LOOM_DB`) override them;
@@ -44,3 +50,59 @@ loom init fish | source        # fish
 ```
 
 A variable already set keeps its value. `loom init` writes no files and starts nothing.
+
+## Install
+
+`cargo install --path loomd` puts `loomd` and `loom` in `~/.cargo/bin`, which has to be on the
+`PATH` Claude Code starts with, since the plugin runs `loom mcp` by name.
+
+The units start loomd on the first connection to the socket:
+
+```sh
+mkdir -p ~/.config/systemd/user
+cp systemd/loomd.socket systemd/loomd.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now loomd.socket
+```
+
+`loomd.service` runs `~/.cargo/bin/loomd`; change `ExecStart` if the binary lives elsewhere. It
+gets the user manager's environment, not the shell's, so a `LOOM_VAULT` or `LOOM_DB` from
+`loom init` doesn't reach it. Set them with `systemctl --user edit loomd.service`, as
+`Environment=` lines under `[Service]`. A shell whose `LOOM_SOCKET` points anywhere but the default
+socket bypasses the unit.
+
+The plugin installs from the repo as a local marketplace. Claude Code loads it in place from
+`claude/`, so edits apply at the next session start without reinstalling:
+
+```sh
+claude plugin marketplace add /path/to/loom
+claude plugin install loom@loom
+```
+
+Channels are a research preview, so the push of new notes needs the development flag on every
+session that should receive them. Without it the tools still work and only the push is lost:
+
+```sh
+claude --dangerously-load-development-channels plugin:loom@loom
+```
+
+`server:loom` does not match, because Claude Code names a plugin's server `plugin:loom:loom`, and
+the note arrives as `<channel source="plugin:loom:loom" …>`. `claude --plugin-dir claude` loads the
+plugin for one session without installing it, as `loom@inline`; whether the channel flag accepts
+`plugin:loom@inline` is undocumented and untried. The plugin docs on the marketplace, `--plugin-dir`
+and the channel flag are at https://code.claude.com/docs/en/plugins/create and
+https://code.claude.com/docs/en/channels-reference.
+
+## Checking it end to end
+
+1. Install as above. `systemctl --user status loomd.socket` shows it listening, and the first
+   `loom note list` starts `loomd.service`.
+2. In one worktree, start `claude --dangerously-load-development-channels plugin:loom@loom` and
+   accept the development-channels dialog. The startup notice names `plugin:loom@loom`, and `/mcp`
+   lists `plugin:loom:loom` as connected.
+3. In a different worktree, start a plain `claude`.
+4. In nvim in the first worktree, add a note on two lines, for example
+   `:!loom note add %:39-40 -m "This drops the discount when the cart is empty"`.
+5. The first session shows the note arrive, and the second shows nothing.
+6. Ask the first session to address it. The reply appears under the note in `:Loom`, the fix is in
+   `git diff --cached`, and nothing was committed.

@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "loom": { "command": "loom", "args": ["mcp"] }
+  }
+}

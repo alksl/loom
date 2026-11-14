@@ -1,0 +1,10 @@
+[Unit]
+Description=loom vault daemon socket
+
+[Socket]
+ListenStream=%t/loom/loomd.sock
+SocketMode=0600
+DirectoryMode=0700
+
+[Install]
+WantedBy=sockets.target

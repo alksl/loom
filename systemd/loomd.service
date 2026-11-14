@@ -1,0 +1,8 @@
+[Unit]
+Description=loom vault daemon
+Requires=loomd.socket
+After=loomd.socket
+
+[Service]
+# Where `cargo install --path loomd` puts it.
+ExecStart=%h/.cargo/bin/loomd

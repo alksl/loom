@@ -1,0 +1,14 @@
+{
+  "name": "loom",
+  "description": "The loom Claude Code plugin, served from this repository",
+  "owner": {
+    "name": "Anton Holmgren"
+  },
+  "plugins": [
+    {
+      "name": "loom",
+      "source": "./claude",
+      "description": "Review notes from the loom vault, for Claude Code"
+    }
+  ]
+}
