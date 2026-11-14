@@ -1,0 +1,511 @@
+//! loomd: serves the vault and its index over a unix socket, as NDJSON JSON-RPC 2.0.
+//!
+//! `PROTOCOL.md` at the repo root documents every method and event. Each connection gets a reader
+//! thread and a writer thread; all state sits behind one lock, which the watcher takes too.
+
+pub mod repo;
+mod watch;
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::SystemTime;
+
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use crate::index::{self, Entry, Filter, Index};
+use crate::note::{self, Anchor, Frontmatter, Note, Reply, Repo, Status};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Index(#[from] index::Error),
+    #[error("watching the vault: {0}")]
+    Watch(#[from] notify::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+pub struct Config {
+    /// The directory holding `notes/<repo-slug>/*.md`.
+    pub vault: PathBuf,
+    pub db: PathBuf,
+}
+
+/// Indexes the vault, then answers connections on `listener` until the process ends.
+pub fn serve(listener: UnixListener, config: &Config) -> Result<(), Error> {
+    let vault = std::path::absolute(&config.vault)?;
+    let notes = vault.join("notes");
+    std::fs::create_dir_all(&notes)?;
+    let shared = Arc::new(Shared(Mutex::new(State {
+        index: Index::open(&vault, &config.db)?,
+        vault,
+        seen: HashMap::new(),
+        subscribers: Vec::new(),
+    })));
+    // Watch before syncing, so a save made during the sync is not missed.
+    let _watcher = watch::spawn(Arc::clone(&shared), &notes)?;
+    let report = shared.lock().index.sync()?;
+    for skipped in &report.skipped {
+        eprintln!("loomd: skipped {skipped}");
+    }
+
+    for (conn, stream) in listener.incoming().enumerate() {
+        match stream {
+            Ok(stream) => {
+                let shared = Arc::clone(&shared);
+                std::thread::spawn(move || connection(&shared, stream, conn));
+            }
+            Err(e) => eprintln!("loomd: accept: {e}"),
+        }
+    }
+    Ok(())
+}
+
+struct Shared(Mutex<State>);
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+struct State {
+    vault: PathBuf,
+    index: Index,
+    /// The note each file held when loomd last wrote or announced it. A watcher event for a file
+    /// that still parses to the same note is loomd's own write, or a repeat, and stays quiet.
+    seen: HashMap<PathBuf, Note>,
+    subscribers: Vec<Subscriber>,
+}
+
+struct Subscriber {
+    conn: usize,
+    /// Events go only to notes whose worktree contains this; `None` takes every event.
+    cwd: Option<PathBuf>,
+    tx: Sender<String>,
+}
+
+impl State {
+    /// Sends an event to every subscriber whose cwd is inside `worktree`.
+    fn emit(&mut self, method: &str, worktree: &str, params: Value) {
+        let line = json!({"jsonrpc": "2.0", "method": method, "params": params}).to_string();
+        let worktree = Path::new(worktree);
+        self.subscribers.retain(|subscriber| match &subscriber.cwd {
+            Some(cwd) if !cwd.starts_with(worktree) => true,
+            _ => subscriber.tx.send(line.clone()).is_ok(),
+        });
+    }
+
+    fn emit_added(&mut self, note: &Note, file: &Path) {
+        let worktree = note.meta.repo.worktree.clone();
+        self.emit("note.added", &worktree, note_json(note, file));
+    }
+
+    fn emit_changed(&mut self, id: &str, file: &Path, worktree: &str, deleted: bool) {
+        let mut params = json!({"id": id, "file": file, "worktree": worktree});
+        if deleted {
+            params["deleted"] = json!(true);
+        }
+        self.emit("note.changed", worktree, params);
+    }
+
+    /// Rewrites the owned fields of `file`, then indexes and announces the result.
+    fn write_owned(&mut self, file: &Path, owned: &note::Owned) -> Result<Note, RpcError> {
+        let note = note::write_owned(file, owned)?;
+        self.seen.insert(file.to_owned(), note.clone());
+        self.index.upsert(file)?;
+        self.emit_changed(&note.meta.id, file, &note.meta.repo.worktree, false);
+        Ok(note)
+    }
+
+    /// The one indexed file whose note has `id`.
+    fn find(&self, id: &str) -> Result<Entry, RpcError> {
+        let mut entries = self.index.by_id(id)?;
+        match entries.len() {
+            0 => Err(RpcError::new(NOT_FOUND, format!("no note has id {id}"))),
+            1 => Ok(entries.remove(0)),
+            _ => {
+                let files: Vec<_> = entries
+                    .iter()
+                    .map(|e| e.file.display().to_string())
+                    .collect();
+                Err(RpcError::new(
+                    DUPLICATE_ID,
+                    format!(
+                        "note id {id} is in more than one file: {}",
+                        files.join(", ")
+                    ),
+                ))
+            }
+        }
+    }
+}
+
+/// Reads requests line by line and answers each in order. Events for this connection's
+/// subscription share the writer, so a client sees an event before the response that caused it.
+fn connection(shared: &Shared, stream: UnixStream, conn: usize) {
+    let (tx, rx) = mpsc::channel::<String>();
+    let writer = match stream.try_clone() {
+        Ok(mut out) => std::thread::spawn(move || {
+            for line in rx {
+                if out.write_all(format!("{line}\n").as_bytes()).is_err() {
+                    break;
+                }
+            }
+        }),
+        Err(e) => return eprintln!("loomd: connection: {e}"),
+    };
+    for line in BufReader::new(stream).lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(response) = respond(shared, conn, &tx, &line)
+            && tx.send(response).is_err()
+        {
+            break;
+        }
+    }
+    shared.lock().subscribers.retain(|s| s.conn != conn);
+    drop(tx);
+    let _ = writer.join();
+}
+
+/// The response line to one request line, or `None` for a notification (a request without an
+/// `id`).
+fn respond(shared: &Shared, conn: usize, tx: &Sender<String>, line: &str) -> Option<String> {
+    let request: Value = match serde_json::from_str(line) {
+        Ok(request) => request,
+        Err(e) => return Some(error_response(Value::Null, RpcError::new(PARSE_ERROR, e))),
+    };
+    let id = request.get("id").cloned();
+    let method = request.get("method").and_then(Value::as_str);
+    let result = match method {
+        Some(method) if request["jsonrpc"] == "2.0" => {
+            let params = request.get("params").cloned().unwrap_or(json!({}));
+            call(shared, conn, tx, method, params)
+        }
+        _ => Err(RpcError::new(
+            INVALID_REQUEST,
+            "a request needs \"jsonrpc\": \"2.0\" and a \"method\"",
+        )),
+    };
+    let id = id?;
+    Some(match result {
+        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string(),
+        Err(error) => error_response(id, error),
+    })
+}
+
+fn error_response(id: Value, error: RpcError) -> String {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": error.code, "message": error.message}})
+        .to_string()
+}
+
+fn call(
+    shared: &Shared,
+    conn: usize,
+    tx: &Sender<String>,
+    method: &str,
+    params: Value,
+) -> Result<Value, RpcError> {
+    match method {
+        "note.add" => add(&mut shared.lock(), parse(params)?),
+        "note.list" => list(&shared.lock(), parse(params)?),
+        "note.get" => get(&shared.lock(), parse(params)?),
+        "note.rm" => rm(&mut shared.lock(), parse(params)?),
+        "note.reply" => reply(&mut shared.lock(), parse(params)?),
+        "note.set_status" => set_status(&mut shared.lock(), parse(params)?),
+        "note.refresh" => refresh(&mut shared.lock(), parse(params)?),
+        "subscribe" => subscribe(&mut shared.lock(), conn, tx, parse(params)?),
+        _ => Err(RpcError::new(
+            METHOD_NOT_FOUND,
+            format!("no method {method}"),
+        )),
+    }
+}
+
+fn parse<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
+    serde_json::from_value(params).map_err(|e| RpcError::new(INVALID_PARAMS, e))
+}
+
+#[derive(Deserialize)]
+struct AddParams {
+    worktree: PathBuf,
+    anchor: Value,
+    body: String,
+    #[serde(default = "review")]
+    kind: String,
+}
+
+fn review() -> String {
+    "review".to_owned()
+}
+
+fn add(state: &mut State, params: AddParams) -> Result<Value, RpcError> {
+    let info = repo::info(&params.worktree)?;
+    let mut anchor = params.anchor;
+    let Some(fields) = anchor.as_object_mut() else {
+        return Err(RpcError::new(INVALID_PARAMS, "anchor must be an object"));
+    };
+    fields.insert("state".into(), json!("ok"));
+    let mut anchor: Anchor = parse(anchor)?;
+    if let Anchor::Range {
+        rev: Some(rev),
+        subject: subject @ None,
+        ..
+    }
+    | Anchor::File {
+        rev,
+        subject: subject @ None,
+        ..
+    }
+    | Anchor::Message {
+        rev,
+        subject: subject @ None,
+        ..
+    } = &mut anchor
+    {
+        *subject = Some(repo::subject(&info.worktree, rev)?);
+    }
+
+    let note = Note {
+        meta: Frontmatter {
+            id: ulid::Ulid::generate().to_string(),
+            kind: params.kind,
+            created: now(),
+            repo: Repo {
+                remote: info.remote,
+                worktree: info.worktree.to_string_lossy().into_owned(),
+                branch: info.branch,
+            },
+            anchor,
+            status: Status::Open,
+            replies: Vec::new(),
+        },
+        body: params.body,
+    };
+    let dir = state.vault.join("notes").join(&info.slug);
+    std::fs::create_dir_all(&dir).map_err(note::Error::from)?;
+    let file = dir.join(format!("{}.md", note.meta.id));
+    note::write(&file, &note)?;
+    state.seen.insert(file.clone(), note.clone());
+    state.index.upsert(&file)?;
+    state.emit_added(&note, &file);
+    Ok(note_json(&note, &file))
+}
+
+#[derive(Deserialize)]
+struct ListParams {
+    worktree: Option<PathBuf>,
+    path: Option<String>,
+    status: Option<Status>,
+}
+
+fn list(state: &State, params: ListParams) -> Result<Value, RpcError> {
+    let filter = Filter {
+        worktree: params
+            .worktree
+            .map(|w| canonical(&w).to_string_lossy().into_owned()),
+        path: params.path,
+        status: params.status,
+    };
+    Ok(json!(state.index.list(&filter)?))
+}
+
+#[derive(Deserialize)]
+struct IdParams {
+    id: String,
+}
+
+fn get(state: &State, params: IdParams) -> Result<Value, RpcError> {
+    let entry = state.find(&params.id)?;
+    Ok(note_json(&Note::read(&entry.file)?, &entry.file))
+}
+
+fn rm(state: &mut State, params: IdParams) -> Result<Value, RpcError> {
+    let entry = state.find(&params.id)?;
+    match std::fs::remove_file(&entry.file) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(note::Error::from(e).into());
+        }
+        _ => {}
+    }
+    state.index.remove(&entry.file)?;
+    state.seen.remove(&entry.file);
+    state.emit_changed(&entry.id, &entry.file, &entry.worktree, true);
+    Ok(Value::Null)
+}
+
+#[derive(Deserialize)]
+struct ReplyParams {
+    id: String,
+    author: String,
+    body: String,
+}
+
+fn reply(state: &mut State, params: ReplyParams) -> Result<Value, RpcError> {
+    let entry = state.find(&params.id)?;
+    let mut owned = Note::read(&entry.file)?.owned();
+    owned.replies.push(Reply {
+        author: params.author,
+        at: now(),
+        body: params.body,
+    });
+    let note = state.write_owned(&entry.file, &owned)?;
+    Ok(note_json(&note, &entry.file))
+}
+
+#[derive(Deserialize)]
+struct StatusParams {
+    id: String,
+    status: Status,
+}
+
+fn set_status(state: &mut State, params: StatusParams) -> Result<Value, RpcError> {
+    let entry = state.find(&params.id)?;
+    let mut owned = Note::read(&entry.file)?.owned();
+    owned.status = params.status;
+    let note = state.write_owned(&entry.file, &owned)?;
+    Ok(note_json(&note, &entry.file))
+}
+
+#[derive(Deserialize)]
+struct RefreshParams {
+    worktree: PathBuf,
+}
+
+fn refresh(state: &mut State, params: RefreshParams) -> Result<Value, RpcError> {
+    let filter = Filter {
+        worktree: Some(canonical(&params.worktree).to_string_lossy().into_owned()),
+        ..Filter::default()
+    };
+    let mut changed = Vec::new();
+    let mut failed = Vec::new();
+    for entry in state.index.list(&filter)? {
+        match refresh_one(state, &entry) {
+            Ok(Some(note)) => changed.push(note_json(&note, &entry.file)),
+            Ok(None) => {}
+            Err(e) => {
+                failed.push(json!({"id": entry.id, "file": entry.file, "message": e.message}))
+            }
+        }
+    }
+    Ok(json!({"changed": changed, "failed": failed}))
+}
+
+/// Refreshes one note's anchor, writing it only when it moved. Returns the note if it did.
+fn refresh_one(state: &mut State, entry: &Entry) -> Result<Option<Note>, RpcError> {
+    let note = Note::read(&entry.file)?;
+    let anchor = crate::anchor::refresh(&note.meta.anchor, Path::new(&entry.worktree))?;
+    if anchor == note.meta.anchor {
+        return Ok(None);
+    }
+    let mut owned = note.owned();
+    owned.anchor = anchor;
+    Ok(Some(state.write_owned(&entry.file, &owned)?))
+}
+
+#[derive(Deserialize)]
+struct SubscribeParams {
+    cwd: Option<PathBuf>,
+}
+
+fn subscribe(
+    state: &mut State,
+    conn: usize,
+    tx: &Sender<String>,
+    params: SubscribeParams,
+) -> Result<Value, RpcError> {
+    state.subscribers.retain(|s| s.conn != conn);
+    state.subscribers.push(Subscriber {
+        conn,
+        cwd: params.cwd.as_deref().map(canonical),
+        tx: tx.clone(),
+    });
+    Ok(Value::Null)
+}
+
+/// A note as JSON: the shape `loom note inspect` prints, plus its `file`.
+fn note_json(note: &Note, file: &Path) -> Value {
+    let mut value = serde_json::to_value(note).expect("a note serializes to JSON");
+    value["file"] = json!(file);
+    value
+}
+
+/// Now, as UTC RFC 3339 to the second.
+fn now() -> String {
+    humantime::format_rfc3339_seconds(SystemTime::now()).to_string()
+}
+
+/// `path` with symlinks resolved, so it compares equal to a worktree from git; as given if it
+/// does not exist.
+fn canonical(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_owned())
+}
+
+const PARSE_ERROR: i64 = -32700;
+const INVALID_REQUEST: i64 = -32600;
+const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+const INTERNAL_ERROR: i64 = -32603;
+const NOT_FOUND: i64 = -32001;
+const DUPLICATE_ID: i64 = -32002;
+const GIT_ERROR: i64 = -32003;
+const NOTE_FILE_ERROR: i64 = -32004;
+const CONTENDED: i64 = -32005;
+
+#[derive(Debug)]
+struct RpcError {
+    code: i64,
+    message: String,
+}
+
+impl RpcError {
+    fn new(code: i64, message: impl ToString) -> RpcError {
+        RpcError {
+            code,
+            message: message.to_string(),
+        }
+    }
+}
+
+impl From<note::Error> for RpcError {
+    fn from(e: note::Error) -> RpcError {
+        let code = match e {
+            note::Error::Contended => CONTENDED,
+            _ => NOTE_FILE_ERROR,
+        };
+        RpcError::new(code, e)
+    }
+}
+
+impl From<index::Error> for RpcError {
+    fn from(e: index::Error) -> RpcError {
+        let code = match e {
+            index::Error::Note { .. } => NOTE_FILE_ERROR,
+            _ => INTERNAL_ERROR,
+        };
+        RpcError::new(code, e)
+    }
+}
+
+impl From<repo::Error> for RpcError {
+    fn from(e: repo::Error) -> RpcError {
+        RpcError::new(GIT_ERROR, e)
+    }
+}
+
+impl From<crate::anchor::Error> for RpcError {
+    fn from(e: crate::anchor::Error) -> RpcError {
+        RpcError::new(GIT_ERROR, e)
+    }
+}

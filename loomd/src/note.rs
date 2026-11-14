@@ -17,6 +17,8 @@ pub enum Error {
     Yaml(#[from] serde_yaml::Error),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    #[error("the note kept changing on disk while loomd tried to write it")]
+    Contended,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -148,18 +150,47 @@ pub fn write(path: &Path, note: &Note) -> Result<()> {
 
 /// Rewrites the loomd-owned fields of the note at `path` as it is on disk now, leaving the body
 /// and every other field byte-for-byte as they were. Returns the note as written.
+///
+/// A save that lands between the read and the rename is not lost: the splice is redone against
+/// the new content, up to [`OWNED_WRITE_ATTEMPTS`] times, before failing with
+/// [`Error::Contended`].
 pub fn write_owned(path: &Path, owned: &Owned) -> Result<Note> {
-    let text = std::fs::read_to_string(path)?;
-    let parts = split(&text)?;
+    write_owned_racing(path, owned, || {})
+}
+
+const OWNED_WRITE_ATTEMPTS: usize = 3;
+
+/// [`write_owned`], calling `before_rename` once the new content is staged, so a test can save
+/// over the file at the worst moment.
+fn write_owned_racing(path: &Path, owned: &Owned, mut before_rename: impl FnMut()) -> Result<Note> {
+    for _ in 0..OWNED_WRITE_ATTEMPTS {
+        // Stat before reading: a save in between makes this attempt retry, never get lost.
+        let mtime = std::fs::metadata(path)?.modified()?;
+        let text = std::fs::read_to_string(path)?;
+        let new_text = splice_owned(&text, owned)?;
+        let note = Note::parse(&new_text)?;
+        let staged = stage(path, &new_text)?;
+        before_rename();
+        if std::fs::metadata(path)?.modified()? != mtime {
+            continue;
+        }
+        staged.persist(path).map_err(|e| e.error)?;
+        return Ok(note);
+    }
+    Err(Error::Contended)
+}
+
+fn splice_owned(text: &str, owned: &Owned) -> Result<String> {
+    let parts = split(text)?;
     let mut frontmatter = parts.frontmatter.to_owned();
     set_field(&mut frontmatter, "anchor", &owned.anchor)?;
     set_field(&mut frontmatter, "status", &owned.status)?;
     set_field(&mut frontmatter, "replies", &owned.replies)?;
-
-    let new_text = format!("{}{frontmatter}{}", parts.head, &text[parts.close..]);
-    let note = Note::parse(&new_text)?;
-    replace_file(path, &new_text)?;
-    Ok(note)
+    Ok(format!(
+        "{}{frontmatter}{}",
+        parts.head,
+        &text[parts.close..]
+    ))
 }
 
 struct Parts<'a> {
@@ -232,6 +263,12 @@ fn is_trivia(line: &str) -> bool {
 /// Writes to a temp file beside `path` and renames it into place, so a reader never sees a
 /// partial note.
 fn replace_file(path: &Path, contents: &str) -> Result<()> {
+    stage(path, contents)?.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// Writes `contents` to a synced temp file beside `path`, ready to be renamed over it.
+fn stage(path: &Path, contents: &str) -> Result<tempfile::NamedTempFile> {
     let dir = match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => Path::new("."),
@@ -239,8 +276,7 @@ fn replace_file(path: &Path, contents: &str) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(contents.as_bytes())?;
     tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|e| e.error)?;
-    Ok(())
+    Ok(tmp)
 }
 
 #[cfg(test)]
@@ -455,6 +491,62 @@ This drops the discount when the cart is empty.
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, ["note.md"]);
+    }
+
+    /// Gives `path` a later mtime than any write so far, as a racing save on a coarse clock would.
+    fn touch_later(path: &Path, seconds: u64) {
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(seconds);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+    }
+
+    #[test]
+    fn note_owned_write_redoes_its_splice_when_a_save_lands_before_the_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        std::fs::write(&path, EXAMPLE).unwrap();
+        let saved = EXAMPLE.replace("cart is empty.", "cart is empty, saved mid-write.");
+        let mut saves = 0;
+
+        let mut owned = example().owned();
+        owned.status = Status::Addressed;
+        let written = write_owned_racing(&path, &owned, || {
+            if saves == 0 {
+                std::fs::write(&path, &saved).unwrap();
+                touch_later(&path, 5);
+            }
+            saves += 1;
+        })
+        .unwrap();
+
+        assert_eq!(saves, 2);
+        let reread = Note::read(&path).unwrap();
+        assert_eq!(reread, written);
+        assert_eq!(reread.meta.status, Status::Addressed);
+        assert!(reread.body.contains("saved mid-write"), "{}", reread.body);
+    }
+
+    #[test]
+    fn note_owned_write_gives_up_when_every_attempt_loses_the_race() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        std::fs::write(&path, EXAMPLE).unwrap();
+        let mut saves = 0;
+
+        let mut owned = example().owned();
+        owned.status = Status::Addressed;
+        let result = write_owned_racing(&path, &owned, || {
+            saves += 1;
+            touch_later(&path, saves as u64);
+        });
+
+        assert!(matches!(result, Err(Error::Contended)), "{result:?}");
+        assert_eq!(saves, OWNED_WRITE_ATTEMPTS);
+        assert_eq!(Note::read(&path).unwrap().meta.status, Status::Open);
     }
 
     #[test]

@@ -6,10 +6,15 @@ license = "MIT"
 description = "The loom vault daemon and CLI"
 
 [dependencies]
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 gix = { version = "0.90.0", default-features = false, features = ["revision", "sha1"] }
+humantime = "2.4.0"
+listenfd = "1.0.2"
+notify = "8.2.2"
+rusqlite = { version = "0.42.0", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 tempfile = "3"
 thiserror = "2"
+ulid = "3.0.0"
