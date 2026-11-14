@@ -1,0 +1,8 @@
+#!/bin/sh
+# Builds loomd from this tree and runs the loom.nvim specs against it.
+# Usage: loom.nvim/test/run [spec-file-substring]
+set -e
+root=$(cd "$(dirname "$0")/../.." && pwd)
+cargo build -q -p loomd --manifest-path "$root/Cargo.toml"
+export LOOMD="${LOOMD:-$root/target/debug/loomd}"
+exec nvim --clean --headless -l "$root/loom.nvim/test/run.lua" "$@"

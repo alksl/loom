@@ -14,7 +14,13 @@ Review notes on code are the first thing it holds. The design and the build orde
   is rebuilt from the files.
   `loomd` itself is in `loomd/src/daemon/`, and [`PROTOCOL.md`](PROTOCOL.md) documents its
   methods, events and error codes.
-- `loom.nvim/` is the Neovim plugin.
+- `loom.nvim/` is the Neovim plugin. `require("loom")` offers `note_add(anchor, body)`,
+  `list(filter)`, `open(id)` and `on(event, fn)`; each blocks and returns `result, err`, or takes a
+  trailing `cb(err, result)`. It connects on first use to `vim.g.loom_socket`, `LOOM_SOCKET` or the
+  default socket, follows every worktree's events, and reconnects when loomd comes back. `:Loom`
+  lists the current worktree's notes, with `<CR>` to open a note file and `gd` to go to its anchor.
+  `loom.nvim/test/run [spec]` builds loomd and runs the specs headless against it on a temp
+  socket and vault.
 - `claude/` is the Claude Code plugin: the MCP registration and the skills that use it.
 - `systemd/` holds the user units that start `loomd` on the first connection.
 
