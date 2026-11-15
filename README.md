@@ -2,8 +2,9 @@
 
 loom is a knowledge vault shared by Neovim and Claude Code. One daemon, `loomd`, owns the vault
 and a unix socket. Editors talk to it directly, and Claude sessions reach it through MCP.
-Review notes on code are the first thing it holds. The design and the build order are in
-[`.plans/2026-11-14-loom-v1.md`](.plans/2026-11-14-loom-v1.md).
+Review notes on code are the first thing it holds. The newest plan is
+[`.plans/2026-11-15-loom-tasks.md`](.plans/2026-11-15-loom-tasks.md): tasks and plans are specified
+in [`PROTOCOL.md`](PROTOCOL.md) but not built yet.
 
 - `loomd/` is the Rust crate with two binaries: the `loomd` daemon and the `loom` CLI.
   `loom mcp` (`loomd/src/mcp.rs`) is the stdio MCP server Claude spawns per session. Its tools
