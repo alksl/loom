@@ -1,0 +1,24 @@
+# An example vault categories.toml covering the categories sources/github's rules emit.
+# Copy it to the vault (~/.local/share/loom/categories.toml) and add your own; see PROTOCOL.md.
+
+[triage]
+threshold = 0.7
+
+[[category]]
+name = "review"
+description = "Someone asked me to review a pull request."
+examples = ["Keep the discount on an empty cart (acme/shop#412)"]
+
+[[category]]
+name = "ci"
+description = "A CI or workflow run I care about finished, usually because it failed."
+examples = ["CI workflow run failed for main branch (acme/shop)"]
+
+[[category]]
+name = "security"
+description = "A security alert on a repository I maintain, such as a vulnerable dependency."
+
+[[category]]
+name = "assigned"
+description = "An issue or pull request was assigned to me."
+examples = ["Cart total is wrong after removing an item (acme/shop#77)"]

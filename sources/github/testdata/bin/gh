@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Stub gh for the smoke test: logs each endpoint and answers from the fixtures, never the network.
+set -euo pipefail
+expr= endpoint=
+while (($#)); do
+  case $1 in
+    api | --paginate) ;;
+    --jq) expr=$2; shift ;;
+    *) endpoint=$1 ;;
+  esac
+  shift
+done
+printf '%s\n' "$endpoint" >>"$GH_STUB_LOG"
+path=${endpoint%%\?*}
+file=$GH_STUB_API/$path.json
+[[ $path != notifications ]] || file=$GH_STUB_NOTIFICATIONS
+[[ -f $file ]] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+if [[ -n $expr ]]; then jq -rc "$expr" "$file"; else cat "$file"; fi

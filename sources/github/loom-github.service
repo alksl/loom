@@ -1,0 +1,13 @@
+[Unit]
+Description=Turn GitHub notifications into loom tasks
+Wants=loomd.socket
+After=loomd.socket network-online.target
+
+[Service]
+Type=oneshot
+# Where the README's install step copies the script.
+ExecStart=%h/.local/bin/loom-github
+# The user manager's PATH may lack `loom` and `gh`.
+Environment=PATH=%h/.cargo/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# LOOM_GITHUB_ORGS, and GH_TOKEN if gh keeps its token where the user manager can't reach it.
+EnvironmentFile=-%h/.config/loom/github.env

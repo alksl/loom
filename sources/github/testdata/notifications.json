@@ -1,0 +1,110 @@
+[
+  {
+    "id": "9001",
+    "unread": true,
+    "reason": "review_requested",
+    "updated_at": "2026-11-15T09:12:00Z",
+    "last_read_at": null,
+    "subject": {
+      "title": "Keep the discount on an empty cart",
+      "url": "https://api.github.example.com/repos/acme/shop/pulls/412",
+      "latest_comment_url": null,
+      "type": "PullRequest"
+    },
+    "repository": {"full_name": "acme/shop", "html_url": "https://github.example.com/acme/shop"},
+    "url": "https://api.github.example.com/notifications/threads/9001"
+  },
+  {
+    "id": "9002",
+    "unread": true,
+    "reason": "author",
+    "updated_at": "2026-11-15T09:30:00Z",
+    "last_read_at": null,
+    "subject": {
+      "title": "Round prices once at checkout",
+      "url": "https://api.github.example.com/repos/acme/shop/pulls/398",
+      "latest_comment_url": null,
+      "type": "PullRequest"
+    },
+    "repository": {"full_name": "acme/shop", "html_url": "https://github.example.com/acme/shop"},
+    "url": "https://api.github.example.com/notifications/threads/9002"
+  },
+  {
+    "id": "9003",
+    "unread": true,
+    "reason": "ci_activity",
+    "updated_at": "2026-11-15T08:05:00Z",
+    "last_read_at": null,
+    "subject": {
+      "title": "CI workflow run failed for main branch",
+      "url": null,
+      "latest_comment_url": null,
+      "type": "CheckSuite"
+    },
+    "repository": {"full_name": "acme/shop", "html_url": "https://github.example.com/acme/shop"},
+    "url": "https://api.github.example.com/notifications/threads/9003"
+  },
+  {
+    "id": "9004",
+    "unread": false,
+    "reason": "assign",
+    "updated_at": "2026-11-14T16:40:00Z",
+    "last_read_at": "2026-11-14T17:00:00Z",
+    "subject": {
+      "title": "Cart total is wrong after removing an item",
+      "url": "https://api.github.example.com/repos/acme/shop/issues/77",
+      "latest_comment_url": null,
+      "type": "Issue"
+    },
+    "repository": {"full_name": "acme/shop", "html_url": "https://github.example.com/acme/shop"},
+    "url": "https://api.github.example.com/notifications/threads/9004"
+  },
+  {
+    "id": "9005",
+    "unread": true,
+    "reason": "some_future_reason",
+    "updated_at": "2026-11-15T07:00:00Z",
+    "last_read_at": null,
+    "subject": {
+      "title": "Support gift cards",
+      "url": "https://api.github.example.com/repos/acme/shop/issues/80",
+      "latest_comment_url": null,
+      "type": "Issue"
+    },
+    "repository": {"full_name": "acme/shop", "html_url": "https://github.example.com/acme/shop"},
+    "url": "https://api.github.example.com/notifications/threads/9005"
+  },
+  {
+    "id": "9006",
+    "unread": true,
+    "reason": "mention",
+    "updated_at": "2026-11-15T06:00:00Z",
+    "last_read_at": null,
+    "subject": {
+      "title": "Deleted issue",
+      "url": "https://api.github.example.com/repos/acme/shop/issues/99",
+      "latest_comment_url": null,
+      "type": "Issue"
+    },
+    "repository": {"full_name": "acme/shop", "html_url": "https://github.example.com/acme/shop"},
+    "url": "https://api.github.example.com/notifications/threads/9006"
+  },
+  {
+    "id": "9007",
+    "unread": true,
+    "reason": "review_requested",
+    "updated_at": "2026-11-15T10:00:00Z",
+    "last_read_at": null,
+    "subject": {
+      "title": "A pull request outside the allowed organisations",
+      "url": "https://api.github.example.com/repos/elsewhere/app/pulls/5",
+      "latest_comment_url": null,
+      "type": "PullRequest"
+    },
+    "repository": {
+      "full_name": "elsewhere/app",
+      "html_url": "https://github.example.com/elsewhere/app"
+    },
+    "url": "https://api.github.example.com/notifications/threads/9007"
+  }
+]

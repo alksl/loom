@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Stub loom for the smoke test: logs each `loom task upsert` params object, never reaches loomd.
+set -euo pipefail
+[[ $* == "task upsert" ]] || { echo "loom stub: unexpected call: $*" >&2; exit 1; }
+jq -cS . >>"$LOOM_STUB_LOG"
+echo '{"created": true, "changed": []}'

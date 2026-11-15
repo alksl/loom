@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Turn GitHub notifications into loom tasks, one per thread. A placeholder source; see README.md.
+set -euo pipefail
+
+# The jq programs live next to the real script, wherever a symlink to it is.
+here=$(dirname "$(readlink -f "$0")")
+
+state=${LOOM_GITHUB_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/loom/github.json}
+usage() { echo "usage: loom-github [--full[=<days>d]] [--dry-run]" >&2; exit 2; }
+full= dry_run=0
+for arg; do
+  case $arg in
+    --full) full=7 ;;
+    --full=*d) full=${arg#--full=} full=${full%d}; [[ $full =~ ^[0-9]+$ ]] || usage ;;
+    --dry-run) dry_run=1 ;;
+    *) usage ;;
+  esac
+done
+
+# GitHub can't list notifications by owner, so select.jq drops other owners' threads instead.
+orgs=${LOOM_GITHUB_ORGS:-}
+if [[ -z ${orgs//[[:space:],]/} ]]; then
+  echo "error: set LOOM_GITHUB_ORGS to the owners whose notifications become tasks" >&2
+  exit 2
+fi
+
+since=
+if [[ -n $full ]]; then
+  since=$(date -u -d "-$full days" +%Y-%m-%dT%H:%M:%SZ)
+elif [[ -f $state ]]; then
+  since=$(jq -r '.since // empty' "$state")
+fi
+query=per_page=50
+# A timed run takes only unread threads; --full imports read ones too.
+if [[ -n $full ]]; then query+="&all=true"; fi
+if [[ -n $since ]]; then query+="&since=${since//:/%3A}"; fi
+
+threads=$(gh api --paginate "notifications?$query" --jq "$(<"$here/thread.jq")" \
+  | jq -sc --arg orgs "$orgs" -f "$here/select.jq")
+
+count=0 latest=
+while IFS= read -r thread; do
+  [[ -n $thread ]] || continue
+  params=$(jq -c 'del(.updated_at, .subject)' <<<"$thread")
+  subject=$(jq -r '.subject // empty' <<<"$thread")
+  if [[ -n $subject ]]; then
+    # A deleted or unreadable subject keeps the repository URL and sends no upstream.
+    info=$(gh api "$subject" --jq "$(<"$here/subject.jq")") || {
+      info='{}'
+      echo "warning: could not fetch $subject" >&2
+    }
+    params=$(jq -c --argjson info "$info" '. + $info' <<<"$params")
+  fi
+  if [[ $dry_run == 1 ]]; then
+    printf '%s\n' "$params"
+  else
+    printf '%s' "$params" | loom task upsert >/dev/null
+  fi
+  count=$((count + 1)) latest=$(jq -r .updated_at <<<"$thread")
+done <<<"$threads"
+
+if [[ $dry_run == 0 ]]; then
+  if [[ -n $latest ]]; then
+    mkdir -p "$(dirname "$state")"
+    jq -n --arg since "$latest" '{since: $since}' >"$state.tmp" && mv "$state.tmp" "$state"
+  fi
+  echo "$count threads upserted"
+fi

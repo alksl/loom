@@ -44,6 +44,8 @@ in [`PROTOCOL.md`](PROTOCOL.md), and only their file formats are built so far.
 - `systemd/` holds the user units that start `loomd` on the first connection. `loomd.socket`
   listens on the default socket and hands loomd the descriptor, and `loomd.service` runs
   `~/.cargo/bin/loomd`.
+- `sources/` holds example scripts that feed tasks into loom.
+  [`sources/github/`](sources/github/README.md) turns GitHub notifications into tasks.
 
 Notes live in `~/.local/share/loom/`, and the socket is at `$XDG_RUNTIME_DIR/loom/loomd.sock`.
 `loomd --socket`, `--vault` and `--db` (or `LOOM_SOCKET`, `LOOM_VAULT`, `LOOM_DB`) override them;

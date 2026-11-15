@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Run loom-github against the fixtures with stub gh and loom; never touches GitHub or loomd.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+unset LOOM_GITHUB_STATE GH_HOST
+export PATH=$here/testdata/bin:$PATH HOME=$tmp XDG_STATE_HOME=$tmp/state LOOM_SOCKET=$tmp/none.sock
+export GH_STUB_LOG=$tmp/gh.log LOOM_STUB_LOG=$tmp/loom.log GH_STUB_API=$here/testdata/api
+export GH_STUB_NOTIFICATIONS=$here/testdata/notifications.json
+# Owners match case-insensitively; the fixtures' elsewhere/app thread is not allowed.
+export LOOM_GITHUB_ORGS="other-org ACME"
+
+run() {
+  : >"$tmp/gh.log" && : >"$tmp/loom.log"
+  "$here/loom-github" "$@" 2>"$tmp/stderr" || { cat "$tmp/stderr" >&2; exit 1; }
+  diff -u "$here/testdata/upserts.jsonl" "$tmp/loom.log"
+}
+
+# Without an allowlist the run refuses before it asks GitHub for anything.
+if LOOM_GITHUB_ORGS='' "$here/loom-github" 2>/dev/null; then
+  echo "ran without LOOM_GITHUB_ORGS" >&2
+  exit 1
+fi
+[[ ! -s $tmp/gh.log ]]
+
+run
+grep -qxF 'notifications?per_page=50' "$tmp/gh.log"
+grep -q elsewhere "$tmp/gh.log" && { echo "fetched a thread outside the allowlist" >&2; exit 1; }
+[[ $(jq -r .since "$tmp/state/loom/github.json") == 2026-11-15T09:30:00Z ]]
+
+# The second run asks only for unread threads updated since the first, and upserts the same tasks.
+run
+grep -qxF 'notifications?per_page=50&since=2026-11-15T09%3A30%3A00Z' "$tmp/gh.log"
+
+# --full looks back over a window instead of from the saved time; plain --full means 7 days.
+run --full=3d
+grep -qE "^notifications\?per_page=50&all=true&since=$(date -u -d '-3 days' +%F)T" "$tmp/gh.log"
+run --full
+grep -qE "^notifications\?per_page=50&all=true&since=$(date -u -d '-7 days' +%F)T" "$tmp/gh.log"
+if "$here/loom-github" --full=week 2>/dev/null; then echo "accepted --full=week" >&2; exit 1; fi
+
+echo "smoke test ok"
