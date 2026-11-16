@@ -1,15 +1,18 @@
-//! The SQLite index over the vault's note files.
+//! The SQLite index over the vault's note, task and plan files.
 //!
-//! The files under `<vault>/notes/<repo-slug>/*.md` are the truth. The index holds one row per
-//! file that parses, keyed by the file's path, and can be deleted and rebuilt at any time.
+//! The files under `<vault>/notes/<repo-slug>/`, `tasks/`, `plans/` and `archive/` are the truth.
+//! The index holds one row per file that parses, keyed by the file's path, and can be deleted and
+//! rebuilt at any time.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 use crate::note::{Anchor, AnchorState, Note, Status};
+use crate::{plan, task};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -18,7 +21,7 @@ pub enum Error {
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error("{}: {source}", file.display())]
-    Note {
+    File {
         file: PathBuf,
         source: crate::note::Error,
     },
@@ -36,7 +39,7 @@ pub struct Index {
 pub struct Report {
     pub indexed: usize,
     pub removed: usize,
-    /// Note files that failed to parse. They have no row until they parse again.
+    /// Files that failed to parse. They have no row until they parse again.
     pub skipped: Vec<Error>,
 }
 
@@ -61,6 +64,30 @@ pub struct Entry {
     pub status: Status,
 }
 
+/// What a vault file holds, by where it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Note,
+    Task { archived: bool },
+    Plan { archived: bool },
+}
+
+/// A task as the index knows it: its frontmatter without `replies`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskRow {
+    pub file: PathBuf,
+    pub archived: bool,
+    pub meta: task::Frontmatter,
+}
+
+/// A plan as the index knows it: its frontmatter without `replies`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanRow {
+    pub file: PathBuf,
+    pub archived: bool,
+    pub meta: plan::Frontmatter,
+}
+
 impl Index {
     /// Opens the index at `db` for the vault rooted at `vault`, creating the database if needed.
     /// A database written by another schema version is emptied, to be refilled by a sync.
@@ -73,6 +100,9 @@ impl Index {
         if version != SCHEMA_VERSION {
             db.execute_batch(&format!(
                 "DROP TABLE IF EXISTS notes;
+                 DROP TABLE IF EXISTS tasks;
+                 DROP TABLE IF EXISTS task_pairs;
+                 DROP TABLE IF EXISTS plans;
                  {SCHEMA}
                  PRAGMA user_version = {SCHEMA_VERSION};"
             ))?;
@@ -83,14 +113,16 @@ impl Index {
         })
     }
 
-    /// Replaces every row with what the note files say now.
+    /// Replaces every row with what the files say now.
     pub fn rebuild(&mut self) -> Result<Report> {
         let files = self.scan()?;
         let tx = self.db.transaction()?;
-        tx.execute("DELETE FROM notes", [])?;
+        tx.execute_batch(
+            "DELETE FROM notes; DELETE FROM tasks; DELETE FROM task_pairs; DELETE FROM plans;",
+        )?;
         let mut report = Report::default();
-        for file in files {
-            report.record(index_file(&tx, &file))?;
+        for (kind, file) in files {
+            report.record(index_file(&tx, kind, &file))?;
         }
         tx.commit()?;
         Ok(report)
@@ -102,34 +134,139 @@ impl Index {
         let files = self.scan()?;
         let tx = self.db.transaction()?;
         let mut stored: HashMap<String, i64> = tx
-            .prepare("SELECT note_file, mtime FROM notes")?
+            .prepare(
+                "SELECT note_file, mtime FROM notes
+                 UNION ALL SELECT file, mtime FROM tasks
+                 UNION ALL SELECT file, mtime FROM plans",
+            )?
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let mut report = Report::default();
-        for file in files {
+        for (kind, file) in files {
             let known = stored.remove(&key(&file));
             if known != Some(mtime(&file)?) {
-                report.record(index_file(&tx, &file))?;
+                report.record(index_file(&tx, kind, &file))?;
             }
         }
         for file in stored.keys() {
-            tx.execute("DELETE FROM notes WHERE note_file = ?1", [file])?;
+            remove_rows(&tx, file)?;
             report.removed += 1;
         }
         tx.commit()?;
         Ok(report)
     }
 
-    /// Reindexes one note file. If it no longer parses, its row is dropped and the parse error
-    /// returned as [`Error::Note`].
+    /// Reindexes one vault file. If it no longer parses, its row is dropped and the parse error
+    /// returned as [`Error::File`]. A path the vault does not index is ignored.
     pub fn upsert(&mut self, file: &Path) -> Result<()> {
-        index_file(&self.db, file)
+        match self.kind(file) {
+            Some(kind) => index_file(&self.db, kind, file),
+            None => Ok(()),
+        }
     }
 
     pub fn remove(&mut self, file: &Path) -> Result<()> {
-        self.db
-            .execute("DELETE FROM notes WHERE note_file = ?1", [key(file)])?;
-        Ok(())
+        remove_rows(&self.db, &key(file))
+    }
+
+    /// What `file` holds, or `None` for a path outside the indexed parts of the vault.
+    pub fn kind(&self, file: &Path) -> Option<Kind> {
+        kind(&self.vault, file)
+    }
+
+    /// Every task, archived or not, oldest first.
+    pub fn tasks(&self) -> Result<Vec<TaskRow>> {
+        self.select_tasks("ORDER BY created, id", [])
+    }
+
+    /// Every row whose task has `id`, sorted by file. More than one means copies of a task.
+    pub fn tasks_by_id(&self, id: &str) -> Result<Vec<TaskRow>> {
+        self.select_tasks("WHERE id = ?1 ORDER BY file", [id])
+    }
+
+    /// Every task that `(source, external_id)` points at, as its creator or as a link.
+    pub fn tasks_by_pair(&self, source: &str, external_id: &str) -> Result<Vec<TaskRow>> {
+        self.select_tasks(
+            "WHERE file IN (SELECT file FROM task_pairs WHERE source = ?1 AND external_id = ?2)
+             ORDER BY file",
+            [source, external_id],
+        )
+    }
+
+    /// Every task in `tasks/` whose `key` is `key`.
+    pub fn live_tasks_by_key(&self, key: &str) -> Result<Vec<TaskRow>> {
+        self.select_tasks("WHERE key = ?1 AND archived = 0 ORDER BY file", [key])
+    }
+
+    /// The tasks of the plan `slug`, archived or not, in id order.
+    pub fn tasks_in_plan(&self, slug: &str) -> Result<Vec<TaskRow>> {
+        self.select_tasks("WHERE plan = ?1 ORDER BY id", [slug])
+    }
+
+    pub fn task_by_file(&self, file: &Path) -> Result<Option<TaskRow>> {
+        Ok(self.select_tasks("WHERE file = ?1", [key(file)])?.pop())
+    }
+
+    fn select_tasks(&self, clauses: &str, params: impl rusqlite::Params) -> Result<Vec<TaskRow>> {
+        let rows = self.select_meta("tasks", clauses, params)?;
+        Ok(rows
+            .into_iter()
+            .map(|(file, archived, meta)| TaskRow {
+                file,
+                archived,
+                meta,
+            })
+            .collect())
+    }
+
+    /// Every plan, archived or not, oldest first.
+    pub fn plans(&self) -> Result<Vec<PlanRow>> {
+        self.select_plans("ORDER BY created, slug", [])
+    }
+
+    /// Every row whose plan has `slug`, sorted by file. More than one means copies of a plan.
+    pub fn plans_by_slug(&self, slug: &str) -> Result<Vec<PlanRow>> {
+        self.select_plans("WHERE slug = ?1 ORDER BY file", [slug])
+    }
+
+    pub fn plan_by_file(&self, file: &Path) -> Result<Option<PlanRow>> {
+        Ok(self.select_plans("WHERE file = ?1", [key(file)])?.pop())
+    }
+
+    fn select_plans(&self, clauses: &str, params: impl rusqlite::Params) -> Result<Vec<PlanRow>> {
+        let rows = self.select_meta("plans", clauses, params)?;
+        Ok(rows
+            .into_iter()
+            .map(|(file, archived, meta)| PlanRow {
+                file,
+                archived,
+                meta,
+            })
+            .collect())
+    }
+
+    /// The `file`, `archived` and parsed `meta` of the rows of `table` that `clauses` picks.
+    fn select_meta<M: DeserializeOwned>(
+        &self,
+        table: &str,
+        clauses: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<(PathBuf, bool, M)>> {
+        let sql = format!("SELECT file, archived, meta FROM {table} {clauses}");
+        let mut statement = self.db.prepare(&sql)?;
+        let rows = statement.query_map(params, |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (file, archived, meta) = row?;
+            let meta = serde_json::from_str(&meta).expect("the index stores what it serialized");
+            Ok((PathBuf::from(file), archived, meta))
+        })
+        .collect()
     }
 
     /// The notes matching `filter`, oldest first.
@@ -174,25 +311,54 @@ impl Index {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Every `notes/<repo-slug>/*.md` file in the vault, sorted.
-    fn scan(&self) -> Result<Vec<PathBuf>> {
-        let mut files = Vec::new();
+    /// Every file the vault indexes, with what it holds, sorted.
+    fn scan(&self) -> Result<Vec<(Kind, PathBuf)>> {
+        let mut dirs = Vec::new();
         for slug in read_dir_if_exists(&self.vault.join("notes"))? {
-            if !slug.is_dir() {
-                continue;
+            if slug.is_dir() {
+                dirs.push(slug);
             }
-            for file in read_dir_if_exists(&slug)? {
-                if file.extension().is_some_and(|ext| ext == "md") && file.is_file() {
-                    files.push(file);
+        }
+        for dir in ["tasks", "plans", "archive/tasks", "archive/plans"] {
+            dirs.push(self.vault.join(dir));
+        }
+        let mut files = Vec::new();
+        for dir in dirs {
+            for file in read_dir_if_exists(&dir)? {
+                if let Some(kind) = self.kind(&file)
+                    && file.is_file()
+                {
+                    files.push((kind, file));
                 }
             }
         }
-        files.sort();
+        files.sort_by(|a, b| a.1.cmp(&b.1));
         Ok(files)
     }
 }
 
-const SCHEMA_VERSION: i64 = 1;
+/// What `file` holds, by where it sits in `vault`, or `None` for a path the vault doesn't index.
+pub fn kind(vault: &Path, file: &Path) -> Option<Kind> {
+    if file.extension().is_none_or(|ext| ext != "md") {
+        return None;
+    }
+    let relative = file.strip_prefix(vault).ok()?;
+    let dirs: Vec<_> = relative
+        .parent()?
+        .iter()
+        .filter_map(|d| d.to_str())
+        .collect();
+    match dirs[..] {
+        ["notes", _] => Some(Kind::Note),
+        ["tasks"] => Some(Kind::Task { archived: false }),
+        ["archive", "tasks"] => Some(Kind::Task { archived: true }),
+        ["plans"] => Some(Kind::Plan { archived: false }),
+        ["archive", "plans"] => Some(Kind::Plan { archived: true }),
+        _ => None,
+    }
+}
+
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = r#"
 CREATE TABLE notes (
@@ -213,6 +379,35 @@ CREATE TABLE notes (
 );
 CREATE INDEX notes_id ON notes (id);
 CREATE INDEX notes_worktree ON notes (worktree, path);
+CREATE TABLE tasks (
+    file      TEXT PRIMARY KEY,
+    id        TEXT NOT NULL,
+    created   TEXT NOT NULL,
+    key       TEXT,
+    plan      TEXT,
+    archived  INTEGER NOT NULL,
+    meta      TEXT NOT NULL,
+    mtime     INTEGER NOT NULL
+);
+CREATE INDEX tasks_id ON tasks (id);
+CREATE INDEX tasks_key ON tasks (key);
+CREATE INDEX tasks_plan ON tasks (plan);
+CREATE TABLE task_pairs (
+    file        TEXT NOT NULL,
+    source      TEXT NOT NULL,
+    external_id TEXT NOT NULL
+);
+CREATE INDEX task_pairs_pair ON task_pairs (source, external_id);
+CREATE INDEX task_pairs_file ON task_pairs (file);
+CREATE TABLE plans (
+    file      TEXT PRIMARY KEY,
+    slug      TEXT NOT NULL,
+    created   TEXT NOT NULL,
+    archived  INTEGER NOT NULL,
+    meta      TEXT NOT NULL,
+    mtime     INTEGER NOT NULL
+);
+CREATE INDEX plans_slug ON plans (slug);
 "#;
 
 impl Report {
@@ -220,22 +415,78 @@ impl Report {
     fn record(&mut self, outcome: Result<()>) -> Result<()> {
         match outcome {
             Ok(()) => self.indexed += 1,
-            Err(e @ Error::Note { .. }) => self.skipped.push(e),
+            Err(e @ Error::File { .. }) => self.skipped.push(e),
             Err(e) => return Err(e),
         }
         Ok(())
     }
 }
 
+fn remove_rows(db: &rusqlite::Connection, file: &str) -> Result<()> {
+    db.execute("DELETE FROM notes WHERE note_file = ?1", [file])?;
+    db.execute("DELETE FROM tasks WHERE file = ?1", [file])?;
+    db.execute("DELETE FROM task_pairs WHERE file = ?1", [file])?;
+    db.execute("DELETE FROM plans WHERE file = ?1", [file])?;
+    Ok(())
+}
+
 /// Replaces the row for `file` with what it says now, or drops the row if it does not parse.
-fn index_file(db: &rusqlite::Connection, file: &Path) -> Result<()> {
-    db.execute("DELETE FROM notes WHERE note_file = ?1", [key(file)])?;
+fn index_file(db: &rusqlite::Connection, kind: Kind, file: &Path) -> Result<()> {
+    remove_rows(db, &key(file))?;
     // Stat before reading, so a write that lands in between leaves a newer mtime for sync.
     let mtime = mtime(file)?;
-    let note = Note::read(file).map_err(|source| Error::Note {
+    let parse_error = |source| Error::File {
         file: file.to_owned(),
         source,
-    })?;
+    };
+    match kind {
+        Kind::Note => {}
+        Kind::Task { archived } => {
+            let mut task = task::Task::read(file).map_err(parse_error)?;
+            for (source, external_id) in task.pairs() {
+                db.execute(
+                    "INSERT INTO task_pairs (file, source, external_id) VALUES (?1, ?2, ?3)",
+                    [key(file).as_str(), source, external_id],
+                )?;
+            }
+            task.meta.replies.clear();
+            let meta = &task.meta;
+            db.execute(
+                "INSERT INTO tasks (file, id, created, key, plan, archived, meta, mtime)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                rusqlite::params![
+                    key(file),
+                    meta.id,
+                    meta.created,
+                    meta.key,
+                    meta.plan,
+                    archived,
+                    serde_json::to_string(meta).expect("frontmatter serializes to JSON"),
+                    mtime,
+                ],
+            )?;
+            return Ok(());
+        }
+        Kind::Plan { archived } => {
+            let mut plan = plan::Plan::read(file).map_err(parse_error)?;
+            plan.meta.replies.clear();
+            let meta = &plan.meta;
+            db.execute(
+                "INSERT INTO plans (file, slug, created, archived, meta, mtime)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    key(file),
+                    meta.slug,
+                    meta.created,
+                    archived,
+                    serde_json::to_string(meta).expect("frontmatter serializes to JSON"),
+                    mtime,
+                ],
+            )?;
+            return Ok(());
+        }
+    }
+    let note = Note::read(file).map_err(parse_error)?;
     let meta = &note.meta;
     let (path, start, end, rev, state) = match &meta.anchor {
         Anchor::Range {
@@ -462,7 +713,7 @@ mod tests {
 
         assert_eq!(report.indexed, 1);
         assert!(
-            matches!(&report.skipped[..], [Error::Note { file, .. }] if *file == broken),
+            matches!(&report.skipped[..], [Error::File { file, .. }] if *file == broken),
             "{report:?}"
         );
         assert_eq!(ids(&all(&index)), ["a"]);
@@ -599,7 +850,7 @@ mod tests {
 
         vault.rewrite(&a, "---\nid: [unclosed\n---\n");
 
-        assert!(matches!(index.upsert(&a), Err(Error::Note { file, .. }) if file == a));
+        assert!(matches!(index.upsert(&a), Err(Error::File { file, .. }) if file == a));
         assert!(all(&index).is_empty());
     }
 
@@ -656,7 +907,7 @@ mod tests {
         let report = vault.open().sync().unwrap();
 
         assert!(
-            matches!(&report.skipped[..], [Error::Note { file, .. }] if *file == broken),
+            matches!(&report.skipped[..], [Error::File { file, .. }] if *file == broken),
             "{report:?}"
         );
     }

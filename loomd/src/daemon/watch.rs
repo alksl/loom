@@ -1,4 +1,5 @@
-//! The vault watcher: reindexes and announces note files saved or deleted outside loomd.
+//! The vault watcher: reindexes and announces note, task and plan files saved or deleted outside
+//! loomd.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -8,26 +9,38 @@ use std::time::Duration;
 
 use notify::event::{AccessKind, AccessMode, EventKind, ModifyKind};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
+use serde::Serialize;
 
-use super::{Shared, State};
+use super::plans::Batch;
+use super::tasks::categories;
+use super::{RpcError, Shared, State};
+use crate::categories::Categories;
+use crate::index::{self, Kind};
 use crate::note::Note;
+use crate::plan::Plan;
+use crate::task::{self, Lockable, Task, TriageBy};
 
 /// How long the vault must be quiet before a batch of events is handled, so an in-place save
 /// seen half-written is read again once it is whole.
 const SETTLE: Duration = Duration::from_millis(100);
 
-/// Watches `notes` until the returned watcher is dropped.
-pub(super) fn spawn(shared: Arc<Shared>, notes: &Path) -> notify::Result<RecommendedWatcher> {
+/// The vault directories the watcher covers, each recursively.
+pub(super) const DIRS: [&str; 4] = ["notes", "tasks", "plans", "archive"];
+
+/// Watches the vault's [`DIRS`] until the returned watcher is dropped.
+pub(super) fn spawn(shared: Arc<Shared>, vault: &Path) -> notify::Result<RecommendedWatcher> {
     let (tx, rx) = mpsc::channel::<notify::Result<notify::Event>>();
     let mut watcher = notify::recommended_watcher(tx)?;
-    watcher.watch(notes, RecursiveMode::Recursive)?;
-    let notes = notes.to_owned();
+    for dir in DIRS {
+        watcher.watch(&vault.join(dir), RecursiveMode::Recursive)?;
+    }
+    let vault = vault.to_owned();
     std::thread::spawn(move || {
         while let Ok(first) = rx.recv() {
             let mut dirty = BTreeSet::new();
-            collect(&notes, first, &mut dirty);
+            collect(&vault, first, &mut dirty);
             while let Ok(more) = rx.recv_timeout(SETTLE) {
-                collect(&notes, more, &mut dirty);
+                collect(&vault, more, &mut dirty);
             }
             let mut state = shared.lock();
             for file in dirty {
@@ -38,21 +51,21 @@ pub(super) fn spawn(shared: Arc<Shared>, notes: &Path) -> notify::Result<Recomme
     Ok(watcher)
 }
 
-/// Adds the note files an event touches to `dirty`. A new repo directory adds every note in it,
-/// since files written straight after a mkdir can land before its watch does.
-fn collect(notes: &Path, event: notify::Result<notify::Event>, dirty: &mut BTreeSet<PathBuf>) {
+/// Adds the vault files an event touches to `dirty`. A new directory adds every file in it, since
+/// files written straight after a mkdir can land before its watch does.
+fn collect(vault: &Path, event: notify::Result<notify::Event>, dirty: &mut BTreeSet<PathBuf>) {
     let event = match event {
         Ok(event) => event,
         Err(e) => return eprintln!("loomd: watcher: {e}"),
     };
-    // Reads and metadata changes don't change a note, and loomd's own reads would loop.
+    // Reads and metadata changes don't change a file, and loomd's own reads would loop.
     match event.kind {
         EventKind::Access(AccessKind::Close(AccessMode::Write)) => {}
         EventKind::Access(_) | EventKind::Modify(ModifyKind::Metadata(_)) => return,
         _ => {}
     }
     for path in event.paths {
-        if path.parent() == Some(notes) && path.is_dir() {
+        if path.is_dir() {
             let Ok(entries) = std::fs::read_dir(&path) else {
                 continue;
             };
@@ -60,27 +73,27 @@ fn collect(notes: &Path, event: notify::Result<notify::Event>, dirty: &mut BTree
                 entries
                     .flatten()
                     .map(|e| e.path())
-                    .filter(|p| is_note(notes, p)),
+                    .filter(|p| index::kind(vault, p).is_some()),
             );
-        } else if is_note(notes, &path) {
+        } else if index::kind(vault, &path).is_some() {
             dirty.insert(path);
         }
     }
 }
 
-/// `notes/<repo-slug>/*.md`, the only files the vault indexes.
-fn is_note(notes: &Path, path: &Path) -> bool {
-    path.extension().is_some_and(|ext| ext == "md")
-        && path.parent().and_then(Path::parent) == Some(notes)
-}
-
 fn handle(state: &mut State, file: &Path) {
-    if let Err(e) = try_handle(state, file) {
-        eprintln!("loomd: {}: {e}", file.display());
+    let result = match state.index.kind(file) {
+        Some(Kind::Note) => handle_note(state, file).map_err(RpcError::from),
+        Some(Kind::Task { archived }) => handle_task(state, file, archived),
+        Some(Kind::Plan { .. }) => handle_plan(state, file),
+        None => Ok(()),
+    };
+    if let Err(e) = result {
+        eprintln!("loomd: {}: {}", file.display(), e.message);
     }
 }
 
-fn try_handle(state: &mut State, file: &Path) -> Result<(), crate::index::Error> {
+fn handle_note(state: &mut State, file: &Path) -> Result<(), index::Error> {
     if !file.exists() {
         if let Some(entry) = state.index.by_file(file)? {
             state.index.remove(file)?;
@@ -110,4 +123,130 @@ fn try_handle(state: &mut State, file: &Path) -> Result<(), crate::index::Error>
         state.emit_added(&note, file);
     }
     Ok(())
+}
+
+fn handle_task(state: &mut State, file: &Path, archived: bool) -> Result<(), RpcError> {
+    let categories = categories(state).unwrap_or_else(|e| {
+        eprintln!("loomd: {}", e.message);
+        Categories::default()
+    });
+    let mut batch = Batch::default();
+    if !file.exists() {
+        if let Some(row) = state.index.task_by_file(file)? {
+            if let Some(plan) = &row.meta.plan {
+                batch.touch(state, plan)?;
+            }
+            state.index.remove(file)?;
+            state.seen_tasks.remove(file);
+            state.emit_task_changed(&row.meta, file, vec![], Some("deleted"));
+        }
+        state.finish(batch);
+        return Ok(());
+    }
+    let task = match Task::read(file) {
+        Ok(task) => task,
+        Err(e) => {
+            state.seen_tasks.remove(file);
+            let _ = state.index.upsert(file);
+            eprintln!("loomd: skipped {}: {e}", file.display());
+            return Ok(());
+        }
+    };
+    if state.seen_tasks.get(file) == Some(&task) {
+        return Ok(());
+    }
+    let before = state.seen_tasks.get(file).cloned();
+    let task = match &before {
+        Some(before) if !archived => lock_hand_edits(file, before, task)?,
+        _ => task,
+    };
+    let changed = before.as_ref().map_or_else(Vec::new, |before| {
+        changed_fields(&before.meta, &task.meta, before.body != task.body)
+    });
+    state.task_written(
+        &mut batch,
+        file,
+        before.as_ref(),
+        &task,
+        changed,
+        &categories,
+    )?;
+    state.finish(batch);
+    Ok(())
+}
+
+/// Adds to `locked` the fields a hand edit took from the source: a changed `status`, and a
+/// `category` changed with a `triage.by` of `claude` or `person`.
+fn lock_hand_edits(file: &Path, before: &Task, task: Task) -> Result<Task, RpcError> {
+    let mut lock = Vec::new();
+    if task.meta.status != before.meta.status {
+        lock.push(Lockable::Status);
+    }
+    let by_hand = task
+        .meta
+        .triage
+        .is_some_and(|t| matches!(t.by, TriageBy::Claude | TriageBy::Person));
+    if task.meta.category != before.meta.category && task.meta.category.is_some() && by_hand {
+        lock.push(Lockable::Category);
+    }
+    lock.retain(|field| !task.is_locked(*field));
+    if lock.is_empty() {
+        return Ok(task);
+    }
+    let updated = task::update(file, |task| {
+        let mut task = task.clone();
+        for field in &lock {
+            if !task.is_locked(*field) {
+                task.meta.locked.push(*field);
+            }
+        }
+        task
+    })?;
+    Ok(updated.task)
+}
+
+fn handle_plan(state: &mut State, file: &Path) -> Result<(), RpcError> {
+    if !file.exists() {
+        if let Some(row) = state.index.plan_by_file(file)? {
+            state.plan_deleted(&row)?;
+        }
+        return Ok(());
+    }
+    let plan = match Plan::read(file) {
+        Ok(plan) => plan,
+        Err(e) => {
+            state.seen_plans.remove(file);
+            let _ = state.index.upsert(file);
+            eprintln!("loomd: skipped {}: {e}", file.display());
+            return Ok(());
+        }
+    };
+    if state.seen_plans.get(file) == Some(&plan) {
+        return Ok(());
+    }
+    let before = state.seen_plans.get(file).cloned();
+    state.plan_saved(file, before.as_ref(), &plan)
+}
+
+/// The names of the top-level fields that differ between two frontmatters, in the order `after`
+/// serializes them, then `body` when it changed.
+pub(super) fn changed_fields<M: Serialize>(
+    before: &M,
+    after: &M,
+    body_changed: bool,
+) -> Vec<String> {
+    let mapping = |meta: &M| match serde_yaml::to_value(meta) {
+        Ok(serde_yaml::Value::Mapping(fields)) => fields,
+        _ => unreachable!("frontmatter serializes to a mapping"),
+    };
+    let before = mapping(before);
+    let mut changed: Vec<String> = mapping(after)
+        .into_iter()
+        .filter(|(key, value)| before.get(key) != Some(value))
+        .filter_map(|(key, _)| key.as_str().map(str::to_owned))
+        .collect();
+    if body_changed {
+        changed.push("body".to_owned());
+    }
+    changed
 }

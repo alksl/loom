@@ -8,9 +8,9 @@ The socket is `$XDG_RUNTIME_DIR/loom/loomd.sock` unless loomd was started with `
 Responses on one connection come in request order. An event caused by a request reaches the
 subscriber on that connection before the request's response does.
 
-Tasks and plans (everything below that names `task.*`, `plan.*` or `categories.toml`) are specified
-for loom v2, [`.plans/2026-11-15-loom-tasks.md`](.plans/2026-11-15-loom-tasks.md), and not built
-yet.
+Tasks and plans (everything below that names `task.*`, `plan.*` or `categories.toml`) are loom
+v2, [`.plans/2026-11-15-loom-tasks.md`](.plans/2026-11-15-loom-tasks.md). loomd serves them; the CLI
+and `loom mcp` don't reach them yet.
 
 ## The vault
 
@@ -28,7 +28,8 @@ yet.
 
 loomd creates the directories it writes to, watches all of them, and indexes `notes/`, `tasks/`,
 `plans/` and `archive/`. It writes `docs/` and never reads it back. It never writes
-`categories.toml`; a missing file means no categories and the default threshold.
+`categories.toml`, and reads it afresh for each request that needs it; a missing file means no
+categories and the default threshold.
 
 Every file loomd indexes is YAML front matter between `---` lines, then a markdown body, as a note
 is. A method writes only the fields it changes, and leaves the body and every other field
@@ -46,6 +47,8 @@ title: "Review requested: acme/shop#412"
 status: open             # open | doing | done | dropped
 source: github
 external_id: "9876543210"
+key: "github:acme/shop#412"
+links: []                # other sources' {source, external_id} that joined by key
 url: https://example.com/acme/shop/pull/412
 upstream: open           # open | closed
 repo: acme/shop
@@ -77,8 +80,15 @@ field is `null` when unset, and a list is `[]`.
   `status` is not in `locked`.
 - `source`, string or null, such as `github`. The creator; it never changes.
 - `external_id`, string or null, the item's id at the source. The creator; it never changes. It is
-  set exactly when `source` is, and `(source, external_id)` is unique across `tasks/` and
-  `archive/tasks/`.
+  set exactly when `source` is.
+- `key`, string or null: a canonical id for the upstream item, so upserts from several sources
+  join one task. The source chooses it; for a pull request or issue the recommended form is
+  `<forge>:<owner>/<name>#<number>`, such as `github:acme/shop#412`. An upsert sets it when it
+  creates the task, or fills it on a task that has none while no other task in `tasks/` holds it.
+  It is unique among the tasks in `tasks/` that have one.
+- `links`, list of `{source, external_id}`: the pairs of the other sources that joined this task by
+  `key`. loomd, through `task.upsert`. A task's `(source, external_id)` and its links are the pairs
+  that point at it, and each pair points at one task across `tasks/` and `archive/tasks/`.
 - `url`, string or null. The creator. On a task with a `source`, every upsert that gives it
   rewrites it.
 - `upstream`, `open`, `closed` or null: the item's state at its source. The source, at every
@@ -90,7 +100,8 @@ field is `null` when unset, and a list is `[]`.
 - `worktree`, absolute path or null. The creator or `task.set`. loomd resolves it to the top of its
   git worktree, as `note.add` does.
 - `category`, string or null, a name from `categories.toml`. A source (as a rule), the local model,
-  or a person or agent through `task.set`. Written together with `triage`.
+  or a person or agent through `task.set`. Written together with `triage`. A source's rule only
+  fills an empty category; it never replaces one, whoever set it.
 - `triage`, `{by, confidence}` or null, null exactly when `category` is. `by` is `rule` (written by
   an upsert), `model` (the local model), `claude` (a Claude session) or `person`. `confidence` is
   a number from 0 to 1, or null for certain; only `model` sets one.
@@ -216,7 +227,8 @@ task in `blocked_by` is open or doing; and `archived`, true when the file is in 
 ```json
 {"id": "01JD2F…", "file": "/…/tasks/01JD2F….md", "created": "2026-11-15T09:12:00Z",
  "title": "Review requested: acme/shop#412", "status": "open", "source": "github",
- "external_id": "9876543210", "url": "https://example.com/acme/shop/pull/412",
+ "external_id": "9876543210", "key": "github:acme/shop#412", "links": [],
+ "url": "https://example.com/acme/shop/pull/412",
  "upstream": "open", "repo": "acme/shop", "worktree": null, "category": "review",
  "triage": {"by": "rule", "confidence": null}, "tags": ["review_requested"],
  "priority": "normal", "plan": null, "parent": null, "blocked_by": [], "claimed_by": null,
@@ -291,20 +303,23 @@ the same plan and not make a cycle (`-32602`). In `task.set`, a key left out kee
   triage?, tags?, priority?, plan?, parent?, blocked_by?}`** → Task. For a person or an agent;
   sources use `task.upsert`. loomd fills in `id`, `created` and empty `replies`, and writes
   `tasks/<id>.md`. `status` defaults to `open`. `source` and `external_id` come together or not at
-  all, and an existing pair fails with `-32010`. `triage` defaults to
+  all, and a pair that already points at a task, as its creator's or as a link, fails with
+  `-32010`. `triage` defaults to
   `{by: "person", confidence: null}` when `category` is given; `loom mcp` passes
   `{by: "claude"}`. `plan` must name a plan that exists (`-32001`) and is not archived (`-32013`).
-- **`task.upsert {source, external_id, title, url?, upstream?, body?, repo?, worktree?, category?,
-  tags?, priority?}`** → `{created, changed, task}`: whether the task is new, the names of the
-  fields this call changed, and the Task. Keyed on `(source, external_id)`, so running a source
-  twice adds nothing. A new task gets every field given, `status` from `upstream` (`closed` makes
-  it `done`, anything else `open`), and `triage: {by: "rule"}` when `category` is given. On an
+- **`task.upsert {source, external_id, key?, title, url?, upstream?, body?, repo?, worktree?,
+  category?, tags?, priority?}`** → `{created, changed, task}`: whether the task is new, the names
+  of the fields this call changed, and the Task. It finds its task by the pair first, as creator or
+  link, then by `key` among the tasks in `tasks/`, so running a source twice adds nothing and two
+  sources with one `key` share a task; a task found by `key` adds the pair to its `links`. With no
+  match it creates a task with every field given, `status` from `upstream` (`closed` makes it
+  `done`, anything else `open`), and `triage: {by: "rule"}` when `category` is given. On an
   existing task it rewrites `title`, rewrites `url` and `upstream` when they are given (a key
   left out keeps its value, and `null` clears it), moves `status` with `upstream` while
-  `status` is not locked, adds `tags`, and sets `category` with `triage: {by: "rule"}` while
-  `category` is not locked. It never writes `claimed_by`, `body`, `priority`, `repo`, `worktree` or
-  a locked field after creation. A pair that matches an archived task changes nothing and returns
-  it with `created: false` and `changed: []`.
+  `status` is not locked, adds `tags`, and fills an empty, unlocked `category` with
+  `triage: {by: "rule"}`. It never writes `claimed_by`, `body`, `priority`, `repo`, `worktree` or a
+  locked field after creation. A match on an archived task, which only the pair can find, changes
+  nothing and returns it with `created: false` and `changed: []`.
 - **`task.get {id}`** → Task, archived or not.
 - **`task.list {status?, category?, plan?, source?, repo?, worktree?, claimed_by?, needs_triage?,
   archived?}`** → [TaskEntry], oldest first. `status` is one status or a list of them, and defaults
@@ -383,19 +398,22 @@ the client's: `loom mcp` subscribes to everything and decides what to push.
   `plan.expand` create, and for a task file that appears in `tasks/` from outside loomd.
 - **`task.changed`**, params `{id, file, worktree, plan, status, claimed_by, changed}`, where
   `changed` names the fields that changed, plus `"deleted": true` when the file is gone or
-  `"archived": true` when `plan.archive` moved it (`file` is then the new path). Sent once for
+  `"archived": true` when `plan.archive` moved it (`file` is then the new path); `changed` is `[]`
+  for those two. Sent once for
   each write loomd makes and for each save or delete made outside loomd. A dispatcher following a
   plan watches these for its plan's claims and status. A change that only flips a computed field,
   such as another task's `blocked`, sends nothing.
-- **`task.needs_triage`**, params Task. Sent when an open or doing task comes to need triage: a new
-  one that needs it, or a write that clears its category or lowers its confidence below the
-  threshold. It follows the `task.added` or `task.changed` of the same write. A Claude triager
+- **`task.needs_triage`**, params Task. Sent when a task comes to be open or doing and in need of
+  triage: a new one that needs it, a write that clears its category or lowers its confidence below
+  the threshold, or a reopen of a task that was never triaged. It follows the `task.added` or
+  `task.changed` of the same write. A Claude triager
   follows this event and answers with `task.set`.
 - **`plan.changed`**, params `{slug, file, status, progress, completable, changed}`, plus
   `"added": true` for a new plan, `"deleted": true` when the file is gone, or `"archived": true`
-  when it moved to `archive/plans/`. Sent once for each request that writes the plan file or
-  changes its `progress`, after that request's task events, and for each save or delete made
-  outside loomd.
+  when it moved to `archive/plans/`. `changed` names the plan-file fields written, with
+  `"progress"` when the tree's counts moved, and is `[]` for an added or deleted plan. Sent once for
+  each request that writes the plan file or changes its `progress`, after that request's task
+  events, and for each save or delete made outside loomd.
 
 ## Errors
 
@@ -409,7 +427,7 @@ The error object is `{code, message}`. The message is for people; clients branch
 - `-32603` internal error: the index failed.
 - `-32001` no note or task has that id, or no plan has that slug.
 - `-32002` more than one file has that id or slug, or more than one task file has that
-  `(source, external_id)`; the message names every file.
+  `(source, external_id)` or `key`; the message names every file.
 - `-32003` git: the worktree is not a git worktree, or a `rev` does not resolve.
 - `-32004` a note, task, plan, doc or `categories.toml` file could not be read, parsed or written.
 - `-32005` a file kept changing on disk while loomd tried to write it, three times running.
@@ -420,7 +438,7 @@ The error object is `{code, message}`. The message is for people; clients branch
 - `-32008` plan not complete: `plan.archive` on a plan that isn't `completed`.
 - `-32009` plan has unfinished tasks: `plan.complete` while a task in the tree is open or doing.
 - `-32010` already exists: `plan.add` with a taken slug, or `task.add` with a taken
-  `(source, external_id)`.
+  `(source, external_id)`, a link included.
 - `-32011` plan not proposed: `plan.start` on a plan that isn't `proposed`.
 - `-32012` task closed: `task.claim` on a done or dropped task.
 - `-32013` archived: a write to an archived task or plan.

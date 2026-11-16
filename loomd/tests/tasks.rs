@@ -1,0 +1,818 @@
+//! `task.*` against a real loomd on a temp socket and vault: the methods, their errors, the
+//! events they send, and the watcher and index for task files.
+
+mod common;
+
+use std::path::PathBuf;
+
+use common::{Client, Daemon, Repo};
+use serde_json::{Value, json};
+
+fn file(task: &Value) -> PathBuf {
+    PathBuf::from(task["file"].as_str().unwrap())
+}
+
+fn add(client: &mut Client, params: Value) -> Value {
+    client.ok("task.add", params)
+}
+
+fn upsert(client: &mut Client, params: Value) -> Value {
+    client.ok("task.upsert", params)
+}
+
+fn github(external_id: &str, extra: Value) -> Value {
+    let mut params = json!({"source": "github", "external_id": external_id,
+                            "title": format!("Notification {external_id}")});
+    params
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    params
+}
+
+fn ids(list: &Value) -> Vec<&str> {
+    list.as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect()
+}
+
+const CATEGORIES: &str = "[[category]]\nname = \"review\"\ndescription = \"A review.\"\n\
+                          [[category]]\nname = \"ci\"\ndescription = \"A build.\"\n";
+
+/// A task file as a person might write it in nvim.
+fn task_text(id: &str, status: &str) -> String {
+    format!(
+        "---\nid: {id}\ncreated: 2026-11-15T09:12:00Z\ntitle: By hand\nstatus: {status}\n---\n\
+         Written by hand.\n"
+    )
+}
+
+#[test]
+fn task_add_fills_in_the_task_and_get_and_list_find_it() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+
+    let task = add(
+        &mut client,
+        json!({"title": "Write the docs", "body": "All of them.\n"}),
+    );
+
+    let id = task["id"].as_str().unwrap();
+    assert_eq!(id.len(), 26, "not a ULID: {id}");
+    assert_eq!(file(&task), daemon.vault().join(format!("tasks/{id}.md")));
+    assert!(file(&task).is_file());
+    let created = task["created"].as_str().unwrap();
+    assert!(created.len() == 20 && created.ends_with('Z'), "{created}");
+    assert_eq!(
+        task,
+        json!({
+            "id": id, "file": task["file"], "created": created, "title": "Write the docs",
+            "status": "open", "source": null, "external_id": null, "key": null, "links": [],
+            "url": null, "upstream": null, "repo": null, "worktree": null, "category": null,
+            "triage": null, "tags": [], "priority": "normal", "plan": null, "parent": null,
+            "blocked_by": [], "claimed_by": null, "claimed_at": null, "locked": [],
+            "replies": [], "body": "All of them.\n",
+            "needs_triage": true, "blocked": false, "archived": false,
+        })
+    );
+    assert_eq!(client.ok("task.get", json!({"id": id})), task);
+
+    let mut entry = task.clone();
+    let fields = entry.as_object_mut().unwrap();
+    fields.remove("body");
+    fields.remove("replies");
+    assert_eq!(client.ok("task.list", json!({})), json!([entry]));
+}
+
+#[test]
+fn task_add_locks_the_status_and_category_a_person_gives() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+
+    let by_person = add(
+        &mut client,
+        json!({"title": "t", "status": "doing", "category": "review"}),
+    );
+    let by_claude = add(
+        &mut client,
+        json!({"title": "t", "category": "review", "triage": {"by": "claude"}}),
+    );
+    let by_model = add(
+        &mut client,
+        json!({"title": "t", "category": "review",
+               "triage": {"by": "model", "confidence": 0.4}}),
+    );
+
+    assert_eq!(
+        by_person["triage"],
+        json!({"by": "person", "confidence": null})
+    );
+    assert_eq!(by_person["locked"], json!(["status", "category"]));
+    assert_eq!(by_claude["locked"], json!(["category"]));
+    assert_eq!(by_model["locked"], json!([]));
+    assert_eq!(by_model["needs_triage"], true);
+    assert_eq!(by_claude["needs_triage"], false);
+}
+
+#[test]
+fn task_add_resolves_its_worktree_and_derives_the_repo() {
+    let daemon = Daemon::start();
+    let repo = Repo::new("shop");
+    let mut client = daemon.client();
+
+    let task = add(
+        &mut client,
+        json!({"title": "t", "worktree": repo.path.join("lib")}),
+    );
+    let named = add(
+        &mut client,
+        json!({"title": "t", "worktree": repo.path, "repo": "acme/other"}),
+    );
+
+    assert_eq!(task["worktree"], repo.worktree());
+    assert_eq!(task["repo"], "acme/shop");
+    assert_eq!(named["repo"], "acme/other");
+    let outside = tempfile::tempdir().unwrap();
+    assert_eq!(
+        client.error_code(
+            "task.add",
+            json!({"title": "t", "worktree": outside.path()})
+        ),
+        -32003
+    );
+}
+
+#[test]
+fn task_add_checks_its_ids_pairs_and_category() {
+    let daemon = Daemon::start_with(|vault| {
+        std::fs::write(vault.join("categories.toml"), CATEGORIES).unwrap();
+    });
+    let mut client = daemon.client();
+    add(
+        &mut client,
+        json!({"title": "t", "source": "github", "external_id": "1"}),
+    );
+
+    for (params, code) in [
+        (
+            json!({"title": "t", "source": "github", "external_id": "1"}),
+            -32010,
+        ),
+        (json!({"title": "t", "source": "github"}), -32602),
+        (json!({"title": "t", "external_id": "1"}), -32602),
+        (json!({"title": "t", "category": "chores"}), -32602),
+        (json!({"title": "t", "status": "blocked"}), -32602),
+        (json!({"title": "t", "blocked_by": ["01MISSING"]}), -32001),
+        (json!({"title": "t", "plan": "missing"}), -32001),
+        (json!({"body": "no title"}), -32602),
+    ] {
+        assert_eq!(
+            client.error_code("task.add", params.clone()),
+            code,
+            "{params}"
+        );
+    }
+    assert_eq!(
+        client.ok("task.list", json!({})).as_array().unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn task_upsert_creates_once_and_then_changes_only_what_moved() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let params = github(
+        "9876543210",
+        json!({"url": "https://example.com/pull/412", "upstream": "open",
+               "category": "review", "tags": ["review_requested"], "priority": "high",
+               "body": "From the source.\n"}),
+    );
+
+    let first = upsert(&mut client, params.clone());
+    let again = upsert(&mut client, params.clone());
+
+    assert_eq!(first["created"], true);
+    assert_eq!(first["changed"], json!([]));
+    let task = &first["task"];
+    assert_eq!(
+        (
+            &task["status"],
+            &task["category"],
+            &task["triage"],
+            &task["priority"],
+            &task["body"]
+        ),
+        (
+            &json!("open"),
+            &json!("review"),
+            &json!({"by": "rule", "confidence": null}),
+            &json!("high"),
+            &json!("From the source.\n")
+        )
+    );
+    assert_eq!(
+        again,
+        json!({"created": false, "changed": [], "task": task})
+    );
+    assert_eq!(
+        client.ok("task.list", json!({})).as_array().unwrap().len(),
+        1
+    );
+
+    let mut closed = params;
+    closed["upstream"] = json!("closed");
+    closed["tags"] = json!(["merged"]);
+    let done = upsert(&mut client, closed);
+    assert_eq!(done["changed"], json!(["status", "upstream", "tags"]));
+    assert_eq!(done["task"]["status"], "done");
+    assert_eq!(done["task"]["tags"], json!(["review_requested", "merged"]));
+}
+
+#[test]
+fn task_upsert_leaves_a_status_and_category_locked_by_task_set() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let created = upsert(&mut client, github("1", json!({"upstream": "open"})));
+    let id = &created["task"]["id"];
+    // Setting the value it already has still locks it.
+    let set = client.ok(
+        "task.set",
+        json!({"id": id, "status": "open", "category": "ci"}),
+    );
+    assert_eq!(set["locked"], json!(["status", "category"]));
+
+    let after = upsert(
+        &mut client,
+        github("1", json!({"upstream": "closed", "category": "review"})),
+    );
+
+    assert_eq!(after["changed"], json!(["upstream"]));
+    assert_eq!(after["task"]["status"], "open");
+    assert_eq!(after["task"]["category"], "ci");
+}
+
+#[test]
+fn task_upsert_rejects_a_category_outside_the_file() {
+    let daemon = Daemon::start_with(|vault| {
+        std::fs::write(vault.join("categories.toml"), CATEGORIES).unwrap();
+    });
+    let mut client = daemon.client();
+
+    assert_eq!(
+        client.error_code("task.upsert", github("1", json!({"category": "chores"}))),
+        -32602
+    );
+    assert_eq!(client.ok("task.list", json!({})), json!([]));
+}
+
+#[test]
+fn task_upsert_of_a_pair_in_two_files_names_both() {
+    let daemon = Daemon::start_with(|vault| {
+        std::fs::create_dir_all(vault.join("tasks")).unwrap();
+        for id in ["01A", "01B"] {
+            let text = task_text(id, "open").replace(
+                "status: open\n",
+                "status: open\nsource: github\nexternal_id: \"1\"\n",
+            );
+            std::fs::write(vault.join(format!("tasks/{id}.md")), text).unwrap();
+        }
+    });
+    let mut client = daemon.client();
+
+    let error = client
+        .call("task.upsert", github("1", json!({})))
+        .unwrap_err();
+
+    assert_eq!(error["code"], -32002);
+    let message = error["message"].as_str().unwrap();
+    for id in ["01A", "01B"] {
+        assert!(message.contains(&format!("tasks/{id}.md")), "{message}");
+    }
+}
+
+#[test]
+fn task_upsert_with_a_key_joins_the_task_another_source_made() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let key = "github:acme/shop#412";
+
+    let first = upsert(
+        &mut client,
+        json!({"source": "github", "external_id": "n1", "key": key, "title": "From GitHub",
+               "upstream": "open", "category": "review"}),
+    );
+    let joined = upsert(
+        &mut client,
+        json!({"source": "mail", "external_id": "m1", "key": key, "title": "From mail",
+               "upstream": "closed", "category": "ci", "tags": ["mail"]}),
+    );
+
+    assert_eq!(joined["created"], false);
+    let task = &joined["task"];
+    assert_eq!(task["id"], first["task"]["id"]);
+    assert_eq!(
+        (&task["source"], &task["external_id"], &task["key"]),
+        (&json!("github"), &json!("n1"), &json!(key))
+    );
+    assert_eq!(
+        task["links"],
+        json!([{"source": "mail", "external_id": "m1"}])
+    );
+    assert_eq!(task["title"], "From mail");
+    assert_eq!(task["upstream"], "closed");
+    assert_eq!(task["status"], "done");
+    assert_eq!(
+        task["category"], "review",
+        "a rule replaced another rule's category"
+    );
+    assert_eq!(task["tags"], json!(["mail"]));
+    assert_eq!(
+        client
+            .ok("task.list", json!({"status": ["done"]}))
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Found again through its link, without the key.
+    let by_link = upsert(
+        &mut client,
+        json!({"source": "mail", "external_id": "m1", "title": "From mail", "upstream": "open"}),
+    );
+    assert_eq!(by_link["task"]["id"], first["task"]["id"]);
+    assert_eq!(by_link["task"]["upstream"], "open");
+
+    // A linked pair counts as taken.
+    assert_eq!(
+        client.error_code(
+            "task.add",
+            json!({"title": "t", "source": "mail", "external_id": "m1"})
+        ),
+        -32010
+    );
+}
+
+#[test]
+fn task_upsert_without_a_key_from_a_new_source_makes_its_own_task() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let first = upsert(
+        &mut client,
+        json!({"source": "github", "external_id": "n1", "key": "github:acme/shop#412",
+               "title": "t"}),
+    );
+
+    let other = upsert(
+        &mut client,
+        json!({"source": "mail", "external_id": "m1", "title": "t"}),
+    );
+
+    assert_eq!(other["created"], true);
+    assert_ne!(other["task"]["id"], first["task"]["id"]);
+}
+
+#[test]
+fn task_set_writes_only_the_fields_given_and_locks_status_and_category() {
+    let daemon = Daemon::start();
+    let repo = Repo::new("shop");
+    let mut client = daemon.client();
+    let blocker = add(&mut client, json!({"title": "blocker"}));
+    let task = add(
+        &mut client,
+        json!({"title": "t", "body": "Kept.\n", "tags": ["a"], "url": "https://x"}),
+    );
+    let id = &task["id"];
+
+    let set = client.ok(
+        "task.set",
+        json!({"id": id, "title": "Renamed", "tags": ["b"], "url": null, "priority": "urgent",
+               "worktree": repo.path, "blocked_by": [blocker["id"]],
+               "category": "ci", "triage": {"by": "model", "confidence": 0.9}}),
+    );
+
+    assert_eq!(set["title"], "Renamed");
+    assert_eq!(set["tags"], json!(["b"]));
+    assert_eq!(set["url"], Value::Null);
+    assert_eq!(set["priority"], "urgent");
+    assert_eq!(set["worktree"], repo.worktree());
+    assert_eq!(set["repo"], "acme/shop");
+    assert_eq!(set["body"], "Kept.\n");
+    assert_eq!(set["blocked"], true);
+    assert_eq!(
+        set["locked"],
+        json!([]),
+        "a model triage locked the category"
+    );
+    assert_eq!(client.ok("task.get", json!({"id": id})), set);
+
+    let cleared = client.ok("task.set", json!({"id": id, "category": null}));
+    assert_eq!(
+        (&cleared["category"], &cleared["triage"]),
+        (&Value::Null, &Value::Null)
+    );
+    assert_eq!(cleared["locked"], json!(["category"]));
+
+    client.ok("task.set", json!({"id": blocker["id"], "status": "done"}));
+    assert_eq!(client.ok("task.get", json!({"id": id}))["blocked"], false);
+
+    for params in [
+        json!({"id": id, "status": "blocked"}),
+        json!({"id": id, "parent": id}),
+        json!({"id": id, "triage": {"by": "person"}, "category": null}),
+    ] {
+        assert!(
+            [-32602, -32001].contains(&client.error_code("task.set", params.clone())),
+            "{params}"
+        );
+    }
+    assert_eq!(
+        client.error_code("task.set", json!({"id": "01MISSING"})),
+        -32001
+    );
+    assert_eq!(
+        client.error_code("task.set", json!({"id": id, "blocked_by": ["01MISSING"]})),
+        -32001
+    );
+}
+
+#[test]
+fn task_claim_is_held_by_one_and_released_by_it() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let task = add(&mut client, json!({"title": "t"}));
+    let id = &task["id"];
+
+    let claimed = client.ok("task.claim", json!({"id": id, "by": "claude-1@/src/a"}));
+    assert_eq!(claimed["claimed_by"], "claude-1@/src/a");
+    assert_eq!(claimed["status"], "doing");
+    assert_eq!(claimed["locked"], json!(["status"]));
+    let at = claimed["claimed_at"].as_str().unwrap();
+    assert!(at.len() == 20 && at.ends_with('Z'), "{at}");
+
+    let mut events = daemon.client();
+    events.ok("subscribe", json!({}));
+    assert_eq!(
+        client.ok("task.claim", json!({"id": id, "by": "claude-1@/src/a"})),
+        claimed
+    );
+    events.no_event();
+
+    let error = client
+        .call("task.claim", json!({"id": id, "by": "claude-2@/src/b"}))
+        .unwrap_err();
+    assert_eq!(error["code"], -32006);
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("claude-1@/src/a"),
+        "{error}"
+    );
+    assert_eq!(
+        client.error_code("task.release", json!({"id": id, "by": "claude-2@/src/b"})),
+        -32006
+    );
+
+    let released = client.ok("task.release", json!({"id": id, "by": "claude-1@/src/a"}));
+    assert_eq!(
+        (
+            &released["claimed_by"],
+            &released["claimed_at"],
+            &released["status"]
+        ),
+        (&Value::Null, &Value::Null, &json!("open"))
+    );
+    assert_eq!(client.ok("task.release", json!({"id": id})), released);
+
+    client.ok("task.claim", json!({"id": id, "by": "claude-2@/src/b"}));
+    let forced = client.ok("task.release", json!({"id": id}));
+    assert_eq!(forced["claimed_by"], Value::Null);
+
+    client.ok("task.claim", json!({"id": id, "by": "claude-2@/src/b"}));
+    let done = client.ok("task.set", json!({"id": id, "status": "done"}));
+    assert_eq!(
+        (&done["claimed_by"], &done["claimed_at"]),
+        (&Value::Null, &Value::Null)
+    );
+    assert_eq!(
+        client.error_code("task.claim", json!({"id": id, "by": "claude-1@/src/a"})),
+        -32012
+    );
+}
+
+#[test]
+fn task_claim_race_has_one_winner() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let tasks: Vec<Value> = (0..20)
+        .map(|_| add(&mut client, json!({"title": "t"}))["id"].clone())
+        .collect();
+
+    let racers: Vec<_> = (0..2)
+        .map(|n| {
+            let mut client = daemon.client();
+            let tasks = tasks.clone();
+            std::thread::spawn(move || {
+                tasks
+                    .iter()
+                    .filter(|id| {
+                        client
+                            .call("task.claim", json!({"id": id, "by": format!("racer-{n}")}))
+                            .is_ok()
+                    })
+                    .count()
+            })
+        })
+        .collect();
+    let wins: usize = racers.into_iter().map(|r| r.join().unwrap()).sum();
+
+    assert_eq!(wins, tasks.len());
+}
+
+#[test]
+fn task_reply_appends_a_stamped_reply() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let task = add(&mut client, json!({"title": "t", "body": "Kept.\n"}));
+
+    let replied = client.ok(
+        "task.reply",
+        json!({"id": task["id"], "author": "claude", "body": "Started."}),
+    );
+
+    let reply = &replied["replies"][0];
+    assert_eq!(
+        (&reply["author"], &reply["body"]),
+        (&json!("claude"), &json!("Started."))
+    );
+    assert!(reply["at"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(replied["body"], "Kept.\n");
+}
+
+#[test]
+fn task_list_filters_and_defaults_to_open_and_doing() {
+    let daemon = Daemon::start_with(|vault| {
+        std::fs::write(vault.join("categories.toml"), CATEGORIES).unwrap();
+    });
+    let shop = Repo::new("shop");
+    let mut client = daemon.client();
+    let a = add(
+        &mut client,
+        json!({"title": "a", "category": "review",
+                                    "worktree": shop.path}),
+    )["id"]
+        .clone();
+    let b = upsert(&mut client, github("1", json!({"upstream": "open"})))["task"]["id"].clone();
+    let c = add(
+        &mut client,
+        json!({"title": "c", "status": "done", "category": "ci"}),
+    )["id"]
+        .clone();
+    let d = add(&mut client, json!({"title": "d", "category": "ci"}))["id"].clone();
+    client.ok("task.claim", json!({"id": d, "by": "me"}));
+    let list = |client: &mut Client, filter: Value| {
+        let list = client.ok("task.list", filter);
+        ids(&list).into_iter().map(String::from).collect::<Vec<_>>()
+    };
+    let (a, b, c, d) = (
+        a.as_str().unwrap(),
+        b.as_str().unwrap(),
+        c.as_str().unwrap(),
+        d.as_str().unwrap(),
+    );
+
+    assert_eq!(list(&mut client, json!({})), [a, b, d]);
+    assert_eq!(list(&mut client, json!({"status": "done"})), [c]);
+    assert_eq!(
+        list(&mut client, json!({"status": ["open", "done"]})),
+        [a, b, c]
+    );
+    assert_eq!(list(&mut client, json!({"category": "ci"})), [d]);
+    assert_eq!(list(&mut client, json!({"source": "github"})), [b]);
+    assert_eq!(list(&mut client, json!({"claimed_by": "me"})), [d]);
+    assert_eq!(list(&mut client, json!({"needs_triage": true})), [b]);
+    assert_eq!(list(&mut client, json!({"needs_triage": false})), [a, d]);
+    assert_eq!(list(&mut client, json!({"repo": "acme/shop"})), [a]);
+    assert_eq!(
+        list(&mut client, json!({"worktree": shop.path.join(".")})),
+        [a]
+    );
+    assert_eq!(
+        list(&mut client, json!({"archived": true})),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        client.error_code("task.list", json!({"status": "nope"})),
+        -32602
+    );
+}
+
+#[test]
+fn task_categories_are_reread_when_the_file_changes() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let task = add(&mut client, json!({"title": "t", "category": "chores"}));
+    assert_eq!(task["needs_triage"], false);
+
+    std::fs::write(daemon.vault().join("categories.toml"), CATEGORIES).unwrap();
+
+    assert_eq!(
+        client.ok("task.get", json!({"id": task["id"]}))["needs_triage"],
+        true
+    );
+    assert_eq!(
+        client.error_code("task.set", json!({"id": task["id"], "category": "chores"})),
+        -32602
+    );
+    client.ok("task.set", json!({"id": task["id"], "category": "ci"}));
+
+    std::fs::write(daemon.vault().join("categories.toml"), "[[category]\n").unwrap();
+    assert_eq!(
+        client.error_code("task.get", json!({"id": task["id"]})),
+        -32004
+    );
+}
+
+#[test]
+fn task_events_announce_adds_and_changes_with_the_fields_that_changed() {
+    let daemon = Daemon::start();
+    let shop = Repo::new("shop");
+    let blog = Repo::new("blog");
+    let mut in_shop = daemon.client();
+    in_shop.ok("subscribe", json!({"cwd": shop.path.join("lib")}));
+    let mut in_blog = daemon.client();
+    in_blog.ok("subscribe", json!({"cwd": blog.path}));
+    let mut everywhere = daemon.client();
+    everywhere.ok("subscribe", json!({}));
+    let mut client = daemon.client();
+
+    let task = add(
+        &mut client,
+        json!({"title": "t", "worktree": shop.path, "category": "review"}),
+    );
+    for subscriber in [&mut in_shop, &mut everywhere] {
+        let event = subscriber.event();
+        assert_eq!(event["method"], "task.added");
+        assert_eq!(event["params"], task);
+        subscriber.no_event();
+    }
+
+    client.ok("task.claim", json!({"id": task["id"], "by": "me"}));
+    let changed = json!({"id": task["id"], "file": task["file"], "worktree": shop.worktree(),
+                         "plan": null, "status": "doing", "claimed_by": "me",
+                         "changed": ["status", "claimed_by", "claimed_at", "locked"]});
+    for subscriber in [&mut in_shop, &mut everywhere] {
+        let event = subscriber.event();
+        assert_eq!(event["method"], "task.changed");
+        assert_eq!(event["params"], changed);
+        subscriber.no_event();
+    }
+
+    let loose = add(
+        &mut client,
+        json!({"title": "no worktree", "category": "review"}),
+    );
+    assert_eq!(everywhere.event()["params"]["id"], loose["id"]);
+    everywhere.no_event();
+    in_shop.no_event();
+    in_blog.no_event();
+}
+
+#[test]
+fn task_needs_triage_follows_the_add_or_change_that_caused_it() {
+    let daemon = Daemon::start();
+    let mut events = daemon.client();
+    events.ok("subscribe", json!({}));
+    let mut client = daemon.client();
+
+    let task = upsert(&mut client, github("1", json!({})))["task"].clone();
+    assert_eq!(events.event()["method"], "task.added");
+    let event = events.event();
+    assert_eq!(event["method"], "task.needs_triage");
+    assert_eq!(event["params"], task);
+    events.no_event();
+
+    client.ok(
+        "task.set",
+        json!({"id": task["id"], "category": "ci", "triage": {"by": "claude"}}),
+    );
+    assert_eq!(events.event()["method"], "task.changed");
+    events.no_event();
+
+    client.ok(
+        "task.set",
+        json!({"id": task["id"], "triage": {"by": "model", "confidence": 0.2}}),
+    );
+    assert_eq!(events.event()["method"], "task.changed");
+    assert_eq!(events.event()["method"], "task.needs_triage");
+    events.no_event();
+
+    add(
+        &mut client,
+        json!({"title": "done already", "status": "done"}),
+    );
+    assert_eq!(events.event()["method"], "task.added");
+    events.no_event();
+}
+
+#[test]
+fn task_watcher_announces_hand_edits_and_locks_a_status_changed_by_hand() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let task = upsert(&mut client, github("1", json!({"category": "ci"})))["task"].clone();
+    client.ok("subscribe", json!({}));
+
+    let text = std::fs::read_to_string(file(&task)).unwrap();
+    std::fs::write(file(&task), text.replace("status: open", "status: dropped")).unwrap();
+
+    let event = client.event();
+    assert_eq!(event["method"], "task.changed");
+    assert_eq!(event["params"]["status"], "dropped");
+    assert_eq!(event["params"]["changed"], json!(["status", "locked"]));
+    client.no_event();
+    let reread = client.ok("task.get", json!({"id": task["id"]}));
+    assert_eq!(reread["locked"], json!(["status"]));
+    assert_eq!(
+        upsert(&mut client, github("1", json!({"upstream": "open"})))["task"]["status"],
+        "dropped"
+    );
+    assert_eq!(client.event()["params"]["changed"], json!(["upstream"]));
+
+    std::fs::remove_file(file(&task)).unwrap();
+    let event = client.event();
+    assert_eq!(event["method"], "task.changed");
+    assert_eq!(event["params"]["deleted"], true);
+    assert_eq!(event["params"]["changed"], json!([]));
+    client.no_event();
+    assert_eq!(
+        client.error_code("task.get", json!({"id": task["id"]})),
+        -32001
+    );
+}
+
+#[test]
+fn task_watcher_announces_a_task_file_created_outside_loomd() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    client.ok("subscribe", json!({}));
+    let dir = daemon.vault().join("tasks");
+
+    std::fs::write(dir.join("01HAND.md"), task_text("01HAND", "open")).unwrap();
+
+    let event = client.event();
+    assert_eq!(event["method"], "task.added");
+    assert_eq!(event["params"]["id"], "01HAND");
+    assert_eq!(event["params"]["body"], "Written by hand.\n");
+    assert_eq!(client.event()["method"], "task.needs_triage");
+    client.no_event();
+    assert_eq!(ids(&client.ok("task.list", json!({}))), ["01HAND"]);
+}
+
+#[test]
+fn task_index_is_rebuilt_from_the_files() {
+    let mut daemon = Daemon::start_with(|vault| {
+        std::fs::create_dir_all(vault.join("tasks")).unwrap();
+        std::fs::write(vault.join("tasks/01GOOD.md"), task_text("01GOOD", "open")).unwrap();
+        std::fs::write(vault.join("tasks/broken.md"), "no frontmatter\n").unwrap();
+    });
+    let mut client = daemon.client();
+    assert_eq!(ids(&client.ok("task.list", json!({}))), ["01GOOD"]);
+
+    assert_eq!(
+        client.ok("index.rebuild", json!({})),
+        json!({"indexed": 1, "skipped": 1})
+    );
+    assert_eq!(ids(&client.ok("task.list", json!({}))), ["01GOOD"]);
+    let log = daemon.stderr();
+    assert!(log.contains("tasks/broken.md"), "{log}");
+}
+
+#[test]
+fn task_watcher_locks_a_category_a_person_sets_by_hand() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let task = upsert(&mut client, github("1", json!({})))["task"].clone();
+    client.ok("subscribe", json!({}));
+
+    let text = std::fs::read_to_string(file(&task)).unwrap();
+    let by_hand = text.replace(
+        "category: null\ntriage: null\n",
+        "category: ci\ntriage: {by: person}\n",
+    );
+    assert_ne!(by_hand, text);
+    std::fs::write(file(&task), by_hand).unwrap();
+
+    let event = client.event();
+    assert_eq!(
+        event["params"]["changed"],
+        json!(["category", "triage", "locked"])
+    );
+    client.no_event();
+    let after = upsert(&mut client, github("1", json!({"category": "review"})))["task"].clone();
+    assert_eq!(after["locked"], json!(["category"]));
+    assert_eq!(after["category"], "ci");
+}

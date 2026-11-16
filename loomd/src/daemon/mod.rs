@@ -3,7 +3,9 @@
 //! `PROTOCOL.md` at the repo root documents every method and event. Each connection gets a reader
 //! thread and a writer thread; all state sits behind one lock, which the watcher takes too.
 
+mod plans;
 pub mod repo;
+mod tasks;
 mod watch;
 
 use std::collections::HashMap;
@@ -20,6 +22,8 @@ use serde_json::{Value, json};
 
 use crate::index::{self, Entry, Filter, Index};
 use crate::note::{self, Anchor, Frontmatter, Note, Reply, Repo, Status};
+use crate::plan::Plan;
+use crate::task::Task;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -32,7 +36,7 @@ pub enum Error {
 }
 
 pub struct Config {
-    /// The directory holding `notes/<repo-slug>/*.md`.
+    /// The vault: the directory holding `notes/`, `tasks/`, `plans/` and `archive/`.
     pub vault: PathBuf,
     pub db: PathBuf,
 }
@@ -40,19 +44,30 @@ pub struct Config {
 /// Indexes the vault, then answers connections on `listener` until the process ends.
 pub fn serve(listener: UnixListener, config: &Config) -> Result<(), Error> {
     let vault = std::path::absolute(&config.vault)?;
-    let notes = vault.join("notes");
-    std::fs::create_dir_all(&notes)?;
+    for dir in watch::DIRS
+        .iter()
+        .chain(&["archive/tasks", "archive/plans", "docs"])
+    {
+        std::fs::create_dir_all(vault.join(dir))?;
+    }
     let shared = Arc::new(Shared(Mutex::new(State {
         index: Index::open(&vault, &config.db)?,
-        vault,
+        vault: vault.clone(),
         seen: HashMap::new(),
+        seen_tasks: HashMap::new(),
+        seen_plans: HashMap::new(),
+        ids: ulid::Generator::new(),
         subscribers: Vec::new(),
     })));
     // Watch before syncing, so a save made during the sync is not missed.
-    let _watcher = watch::spawn(Arc::clone(&shared), &notes)?;
-    let report = shared.lock().index.sync()?;
-    for skipped in &report.skipped {
-        eprintln!("loomd: skipped {skipped}");
+    let _watcher = watch::spawn(Arc::clone(&shared), &vault)?;
+    {
+        let mut state = shared.lock();
+        let report = state.index.sync()?;
+        for skipped in &report.skipped {
+            eprintln!("loomd: skipped {skipped}");
+        }
+        state.load_seen()?;
     }
 
     for (conn, stream) in listener.incoming().enumerate() {
@@ -83,30 +98,38 @@ struct State {
     /// The note each file held when loomd last wrote or announced it. A watcher event for a file
     /// that still parses to the same note is loomd's own write, or a repeat, and stays quiet.
     seen: HashMap<PathBuf, Note>,
+    /// As `seen`, for task files. Loaded at start, so a hand edit can name the fields it changed.
+    seen_tasks: HashMap<PathBuf, Task>,
+    seen_plans: HashMap<PathBuf, Plan>,
+    /// Monotonic, so tasks created in one request sort in the order they were made.
+    ids: ulid::Generator,
     subscribers: Vec<Subscriber>,
 }
 
 struct Subscriber {
     conn: usize,
-    /// Events go only to notes whose worktree contains this; `None` takes every event.
+    /// Events go only to notes and tasks whose worktree contains this; `None` takes every event.
     cwd: Option<PathBuf>,
     tx: Sender<String>,
 }
 
 impl State {
-    /// Sends an event to every subscriber whose cwd is inside `worktree`.
-    fn emit(&mut self, method: &str, worktree: &str, params: Value) {
+    /// Sends an event to every subscriber whose cwd is inside `worktree`, and to every subscriber
+    /// without a cwd. An event without a worktree reaches only the latter.
+    fn emit(&mut self, method: &str, worktree: Option<&str>, params: Value) {
         let line = json!({"jsonrpc": "2.0", "method": method, "params": params}).to_string();
-        let worktree = Path::new(worktree);
-        self.subscribers.retain(|subscriber| match &subscriber.cwd {
-            Some(cwd) if !cwd.starts_with(worktree) => true,
-            _ => subscriber.tx.send(line.clone()).is_ok(),
-        });
+        let worktree = worktree.map(Path::new);
+        self.subscribers
+            .retain(|subscriber| match (&subscriber.cwd, worktree) {
+                (Some(cwd), Some(worktree)) if !cwd.starts_with(worktree) => true,
+                (Some(_), None) => true,
+                _ => subscriber.tx.send(line.clone()).is_ok(),
+            });
     }
 
     fn emit_added(&mut self, note: &Note, file: &Path) {
         let worktree = note.meta.repo.worktree.clone();
-        self.emit("note.added", &worktree, note_json(note, file));
+        self.emit("note.added", Some(&worktree), note_json(note, file));
     }
 
     fn emit_changed(&mut self, id: &str, file: &Path, worktree: &str, deleted: bool) {
@@ -114,7 +137,32 @@ impl State {
         if deleted {
             params["deleted"] = json!(true);
         }
-        self.emit("note.changed", worktree, params);
+        self.emit("note.changed", Some(worktree), params);
+    }
+
+    /// Reads every indexed task and plan file into `seen_tasks` and `seen_plans`.
+    fn load_seen(&mut self) -> Result<(), index::Error> {
+        self.seen_tasks.clear();
+        for row in self.index.tasks()? {
+            if let Ok(task) = Task::read(&row.file) {
+                self.seen_tasks.insert(row.file, task);
+            }
+        }
+        self.seen_plans.clear();
+        for row in self.index.plans()? {
+            if let Ok(plan) = Plan::read(&row.file) {
+                self.seen_plans.insert(row.file, plan);
+            }
+        }
+        Ok(())
+    }
+
+    fn next_id(&mut self) -> String {
+        match self.ids.generate() {
+            Ok(id) => id,
+            Err(overflow) => overflow.commit_overflow_increment(),
+        }
+        .to_string()
     }
 
     /// Rewrites the owned fields of `file`, then indexes and announces the result.
@@ -227,6 +275,23 @@ fn call(
         "note.refresh" => refresh(&mut shared.lock(), parse(params)?),
         "subscribe" => subscribe(&mut shared.lock(), conn, tx, parse(params)?),
         "index.rebuild" => rebuild(&mut shared.lock()),
+        "task.add" => tasks::add(&mut shared.lock(), parse(params)?),
+        "task.upsert" => tasks::upsert(&mut shared.lock(), parse(params)?),
+        "task.get" => tasks::get(&shared.lock(), parse(params)?),
+        "task.list" => tasks::list(&shared.lock(), parse(params)?),
+        "task.set" => tasks::set(&mut shared.lock(), parse(params)?),
+        "task.claim" => tasks::claim(&mut shared.lock(), parse(params)?),
+        "task.release" => tasks::release(&mut shared.lock(), parse(params)?),
+        "task.reply" => tasks::reply(&mut shared.lock(), parse(params)?),
+        "plan.add" => plans::add(&mut shared.lock(), parse(params)?),
+        "plan.get" => plans::get(&shared.lock(), parse(params)?),
+        "plan.list" => plans::list(&shared.lock(), parse(params)?),
+        "plan.set" => plans::set(&mut shared.lock(), parse(params)?),
+        "plan.reply" => plans::reply(&mut shared.lock(), parse(params)?),
+        "plan.expand" => plans::expand(&mut shared.lock(), parse(params)?),
+        "plan.start" => plans::start(&mut shared.lock(), parse(params)?),
+        "plan.complete" => plans::complete(&mut shared.lock(), parse(params)?),
+        "plan.archive" => plans::archive(&mut shared.lock(), parse(params)?),
         _ => Err(RpcError::new(
             METHOD_NOT_FOUND,
             format!("no method {method}"),
@@ -440,6 +505,7 @@ fn rebuild(state: &mut State) -> Result<Value, RpcError> {
     for skipped in &report.skipped {
         eprintln!("loomd: skipped {skipped}");
     }
+    state.load_seen()?;
     Ok(json!({"indexed": report.indexed, "skipped": report.skipped.len()}))
 }
 
@@ -471,6 +537,14 @@ const DUPLICATE_ID: i64 = -32002;
 const GIT_ERROR: i64 = -32003;
 const NOTE_FILE_ERROR: i64 = -32004;
 const CONTENDED: i64 = -32005;
+const ALREADY_CLAIMED: i64 = -32006;
+const PLAN_NOT_IN_PROGRESS: i64 = -32007;
+const PLAN_NOT_COMPLETE: i64 = -32008;
+const PLAN_UNFINISHED: i64 = -32009;
+const ALREADY_EXISTS: i64 = -32010;
+const PLAN_NOT_PROPOSED: i64 = -32011;
+const TASK_CLOSED: i64 = -32012;
+const ARCHIVED: i64 = -32013;
 
 #[derive(Debug)]
 struct RpcError {
@@ -500,10 +574,22 @@ impl From<note::Error> for RpcError {
 impl From<index::Error> for RpcError {
     fn from(e: index::Error) -> RpcError {
         let code = match e {
-            index::Error::Note { .. } => NOTE_FILE_ERROR,
+            index::Error::File { .. } => NOTE_FILE_ERROR,
             _ => INTERNAL_ERROR,
         };
         RpcError::new(code, e)
+    }
+}
+
+impl From<crate::categories::Error> for RpcError {
+    fn from(e: crate::categories::Error) -> RpcError {
+        RpcError::new(NOTE_FILE_ERROR, e)
+    }
+}
+
+impl From<std::io::Error> for RpcError {
+    fn from(e: std::io::Error) -> RpcError {
+        RpcError::new(NOTE_FILE_ERROR, e)
     }
 }
 

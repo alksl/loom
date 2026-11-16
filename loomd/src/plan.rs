@@ -82,9 +82,15 @@ pub struct Updated {
 
 /// Rewrites the plan at `path` to what `edit` makes of it as it is on disk now, splicing only the
 /// fields that changed, as [`crate::task::update`] does.
-pub fn update(path: &Path, mut edit: impl FnMut(&Plan) -> Plan) -> Result<Updated> {
-    let changes = note::write_changes(
+pub fn update(path: &Path, edit: impl FnMut(&Plan) -> Plan) -> Result<Updated> {
+    update_to(path, path, edit)
+}
+
+/// [`update`], writing the result to `dest` and leaving the file at `path` as it was.
+pub fn update_to(path: &Path, dest: &Path, mut edit: impl FnMut(&Plan) -> Plan) -> Result<Updated> {
+    let changes = note::write_changes_to(
         path,
+        dest,
         |meta: &Frontmatter, body: &str| {
             let plan = edit(&Plan {
                 meta: meta.clone(),
@@ -204,6 +210,32 @@ The overview: why the plan exists and how its steps fit together.
             )
         );
         assert_eq!(Plan::read(&path).unwrap(), updated.plan);
+    }
+
+    #[test]
+    fn plan_update_to_writes_the_spliced_plan_at_another_path_and_keeps_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plan.md");
+        let dest = dir.path().join("archive/plan.md");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&path, EXAMPLE).unwrap();
+
+        let updated = update_to(&path, &dest, |plan| {
+            let mut plan = plan.clone();
+            plan.meta.status = Status::Archived;
+            plan
+        })
+        .unwrap();
+
+        assert_eq!(updated.changed, ["status"]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), EXAMPLE);
+        assert_eq!(
+            std::fs::read_to_string(&dest).unwrap(),
+            EXAMPLE.replace(
+                "status: proposed         # proposed | in_progress | completed | archived\n",
+                "status: archived\n"
+            )
+        );
     }
 
     #[test]

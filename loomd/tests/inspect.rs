@@ -231,6 +231,8 @@ fn task_inspect_prints_every_field_of_a_task_as_json() {
             "status": "doing",
             "source": "github",
             "external_id": "9876543210",
+            "key": null,
+            "links": [],
             "url": "https://example.com/acme/shop/pull/412",
             "upstream": "open",
             "repo": "acme/shop",

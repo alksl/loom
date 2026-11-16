@@ -197,6 +197,16 @@ pub(crate) struct Changes<M> {
 /// [`OWNED_WRITE_ATTEMPTS`] times, so a merge that depends on the file is redone, not lost.
 pub(crate) fn write_changes<M: Serialize + DeserializeOwned>(
     path: &Path,
+    edit: impl FnMut(&M, &str) -> (M, String),
+    before_rename: impl FnMut(),
+) -> Result<Changes<M>> {
+    write_changes_to(path, path, edit, before_rename)
+}
+
+/// [`write_changes`], renaming the result to `dest` and leaving the file at `path` as it was.
+pub(crate) fn write_changes_to<M: Serialize + DeserializeOwned>(
+    path: &Path,
+    dest: &Path,
     mut edit: impl FnMut(&M, &str) -> (M, String),
     mut before_rename: impl FnMut(),
 ) -> Result<Changes<M>> {
@@ -230,12 +240,12 @@ pub(crate) fn write_changes<M: Serialize + DeserializeOwned>(
 
         let close_line = &text[parts.close..text.len() - parts.body.len()];
         let new_text = format!("{}{frontmatter}{close_line}{body}", parts.head);
-        let staged = stage(path, &new_text)?;
+        let staged = stage(dest, &new_text)?;
         before_rename();
         if std::fs::metadata(path)?.modified()? != mtime {
             continue;
         }
-        staged.persist(path).map_err(|e| e.error)?;
+        staged.persist(dest).map_err(|e| e.error)?;
         return Ok(Changes {
             meta,
             body,

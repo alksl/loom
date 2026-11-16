@@ -33,6 +33,12 @@ pub struct Frontmatter {
     pub source: Option<String>,
     #[serde(default)]
     pub external_id: Option<String>,
+    /// The upstream item's canonical id, which joins the upserts of several sources into one task.
+    #[serde(default)]
+    pub key: Option<String>,
+    /// The other sources' `(source, external_id)` pairs that joined this task by `key`.
+    #[serde(default)]
+    pub links: Vec<Link>,
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
@@ -72,6 +78,12 @@ pub enum Status {
     Doing,
     Done,
     Dropped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Link {
+    pub source: String,
+    pub external_id: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +153,21 @@ impl Task {
     pub fn is_locked(&self, field: Lockable) -> bool {
         self.meta.locked.contains(&field)
     }
+
+    /// Every `(source, external_id)` that points at this task: its creator's, then its links.
+    pub fn pairs(&self) -> impl Iterator<Item = (&str, &str)> {
+        let creator = self
+            .meta
+            .source
+            .as_deref()
+            .zip(self.meta.external_id.as_deref());
+        creator.into_iter().chain(
+            self.meta
+                .links
+                .iter()
+                .map(|link| (link.source.as_str(), link.external_id.as_str())),
+        )
+    }
 }
 
 /// Writes a whole task, replacing any file at `path`.
@@ -184,6 +211,8 @@ pub fn update(path: &Path, mut edit: impl FnMut(&Task) -> Task) -> Result<Update
 pub struct Upsert {
     pub source: String,
     pub external_id: String,
+    #[serde(default)]
+    pub key: Option<String>,
     pub title: String,
     /// `None` when the key is left out, `Some(None)` when it is `null`.
     #[serde(default, deserialize_with = "present")]
@@ -205,7 +234,9 @@ pub struct Upsert {
 }
 
 /// Reads a key that is present, `null` included, as `Some`, so a left-out key stays `None`.
-fn present<'de, T, D>(deserializer: D) -> std::result::Result<Option<Option<T>>, D::Error>
+pub(crate) fn present<'de, T, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<T>>, D::Error>
 where
     T: Deserialize<'de>,
     D: serde::Deserializer<'de>,
@@ -227,6 +258,8 @@ impl Upsert {
                 },
                 source: Some(self.source.clone()),
                 external_id: Some(self.external_id.clone()),
+                key: self.key.clone(),
+                links: vec![],
                 url: self.url.clone().flatten(),
                 upstream: self.upstream.flatten(),
                 repo: self.repo.clone(),
@@ -250,11 +283,22 @@ impl Upsert {
     /// The task an upsert leaves behind on an existing task.
     ///
     /// It rewrites `title`, and `url` and `upstream` when given (`null` clears them), moves
-    /// `status` with a change of `upstream`, adds `tags`, and sets a given `category` as a rule.
-    /// `status` and `category` move only while not locked.
+    /// `status` with a change of `upstream` while `status` is not locked, adds `tags`, and fills
+    /// an empty `category` as a rule. A pair the task does not know yet joins its `links`, and a
+    /// `key` fills an empty one.
     pub fn apply(&self, task: &Task) -> Task {
         let mut task = task.clone();
+        let pair = (self.source.as_str(), self.external_id.as_str());
+        if !task.pairs().any(|known| known == pair) {
+            task.meta.links.push(Link {
+                source: self.source.clone(),
+                external_id: self.external_id.clone(),
+            });
+        }
         let meta = &mut task.meta;
+        if meta.key.is_none() {
+            meta.key = self.key.clone();
+        }
         meta.title = self.title.clone();
         if let Some(url) = &self.url {
             meta.url = url.clone();
@@ -275,6 +319,7 @@ impl Upsert {
             }
         }
         if let Some(category) = &self.category
+            && meta.category.is_none()
             && !meta.locked.contains(&Lockable::Category)
         {
             meta.category = Some(category.clone());
@@ -335,6 +380,7 @@ Someone asked for a review of the discount change.
         Upsert {
             source: "github".into(),
             external_id: "9876543210".into(),
+            key: None,
             title: "Review requested: acme/shop#412".into(),
             url: Some(Some("https://example.com/acme/shop/pull/412".into())),
             upstream: Some(Some(Upstream::Open)),
@@ -363,6 +409,8 @@ Someone asked for a review of the discount change.
                 status: Status::Open,
                 source: Some("github".into()),
                 external_id: Some("9876543210".into()),
+                key: None,
+                links: vec![],
                 url: Some("https://example.com/acme/shop/pull/412".into()),
                 upstream: Some(Upstream::Open),
                 repo: Some("acme/shop".into()),
@@ -683,24 +731,64 @@ Someone asked for a review of the discount change.
     }
 
     #[test]
-    fn upsert_sets_category_as_a_rule_while_category_is_unlocked() {
-        let mut modelled = example();
-        modelled.meta.category = Some("ci".into());
-        modelled.meta.triage = Some(Triage {
-            by: TriageBy::Model,
-            confidence: Some(0.4),
-        });
+    fn upsert_fills_an_empty_category_as_a_rule() {
+        let mut uncategorized = example();
+        uncategorized.meta.category = None;
+        uncategorized.meta.triage = None;
 
-        let task = upsert().apply(&modelled).meta;
+        let task = upsert().apply(&uncategorized).meta;
 
         assert_eq!(task.category.as_deref(), Some("review"));
+        assert_eq!(task.triage, Some(Triage::RULE));
+    }
+
+    #[test]
+    fn upsert_never_replaces_a_category_already_set() {
+        for by in [TriageBy::Rule, TriageBy::Model] {
+            let mut set = example();
+            set.meta.category = Some("ci".into());
+            set.meta.triage = Some(Triage {
+                by,
+                confidence: None,
+            });
+            assert_eq!(upsert().apply(&set), set, "replaced a {by:?} category");
+        }
+    }
+
+    #[test]
+    fn upsert_from_another_source_adds_a_link_once() {
+        let mut mail = upsert();
+        mail.source = "mail".into();
+        mail.external_id = "m1".into();
+
+        let linked = mail.apply(&example());
+        let again = mail.apply(&linked);
+
+        let link = Link {
+            source: "mail".into(),
+            external_id: "m1".into(),
+        };
+        assert_eq!(linked.meta.links, [link.clone()]);
+        assert_eq!(again.meta.links, [link]);
+        assert_eq!(upsert().apply(&example()).meta.links, []);
+    }
+
+    #[test]
+    fn upsert_records_its_key_only_on_a_task_without_one() {
+        let mut keyed = upsert();
+        keyed.key = Some("github:acme/shop#412".into());
         assert_eq!(
-            task.triage,
-            Some(Triage {
-                by: TriageBy::Rule,
-                confidence: None
-            })
+            keyed.create("id", "now").meta.key.as_deref(),
+            Some("github:acme/shop#412")
         );
+        assert_eq!(
+            keyed.apply(&example()).meta.key.as_deref(),
+            Some("github:acme/shop#412")
+        );
+
+        let mut other = example();
+        other.meta.key = Some("github:acme/shop#1".into());
+        assert_eq!(keyed.apply(&other), other);
     }
 
     #[test]

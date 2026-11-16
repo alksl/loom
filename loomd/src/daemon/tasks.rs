@@ -1,0 +1,870 @@
+//! The `task.*` methods, and what the plan methods and the watcher share with them: a task's JSON,
+//! the checks every task write makes, and the write that indexes and announces a task.
+
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::plans::Batch;
+use super::{
+    ALREADY_CLAIMED, ALREADY_EXISTS, ARCHIVED, DUPLICATE_ID, INVALID_PARAMS, NOT_FOUND,
+    PLAN_NOT_IN_PROGRESS, RpcError, State, TASK_CLOSED, canonical, now, repo,
+};
+use crate::categories::Categories;
+use crate::index::{Kind, TaskRow};
+use crate::note::Reply;
+use crate::plan;
+use crate::task::{
+    self, Frontmatter, Lockable, Priority, Status, Task, Triage, TriageBy, Upsert, present,
+};
+
+/// One value or a list of them, as `task.list` and `plan.list` take `status`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum OneOrMany<T> {
+    One(T),
+    Many(Vec<T>),
+}
+
+impl<T> OneOrMany<T> {
+    pub(super) fn into_vec(self) -> Vec<T> {
+        match self {
+            OneOrMany::One(one) => vec![one],
+            OneOrMany::Many(many) => many,
+        }
+    }
+}
+
+/// `categories.toml` as it is now. It is read for each request, so a change applies at once.
+pub(super) fn categories(state: &State) -> Result<Categories, RpcError> {
+    Ok(Categories::load(&state.vault.join("categories.toml"))?)
+}
+
+/// Whether the task is open or doing and needs triage: the state `task.needs_triage` announces.
+fn active_needs(meta: &Frontmatter, categories: &Categories) -> bool {
+    matches!(meta.status, Status::Open | Status::Doing) && task::needs_triage(meta, categories)
+}
+
+fn lock(meta: &mut Frontmatter, field: Lockable) {
+    if !meta.locked.contains(&field) {
+        meta.locked.push(field);
+    }
+}
+
+pub(super) fn invalid(message: impl ToString) -> RpcError {
+    RpcError::new(INVALID_PARAMS, message)
+}
+
+/// Writes `category` with its `triage`, which defaults to a person's. A category set by a person
+/// or Claude, or cleared, is locked against upserts.
+fn set_category(
+    meta: &mut Frontmatter,
+    categories: &Categories,
+    category: Option<String>,
+    triage: Option<Triage>,
+) -> Result<(), RpcError> {
+    let Some(name) = category else {
+        if triage.is_some() {
+            return Err(invalid("triage is null exactly when category is"));
+        }
+        meta.category = None;
+        meta.triage = None;
+        lock(meta, Lockable::Category);
+        return Ok(());
+    };
+    if !categories.accepts(&name) {
+        return Err(invalid(format!(
+            "category {name:?} is not in categories.toml"
+        )));
+    }
+    let triage = triage.unwrap_or(Triage {
+        by: TriageBy::Person,
+        confidence: None,
+    });
+    check_confidence(triage)?;
+    meta.category = Some(name);
+    meta.triage = Some(triage);
+    if matches!(triage.by, TriageBy::Claude | TriageBy::Person) {
+        lock(meta, Lockable::Category);
+    }
+    Ok(())
+}
+
+fn check_confidence(triage: Triage) -> Result<(), RpcError> {
+    match triage.confidence {
+        Some(c) if !(0.0..=1.0).contains(&c) => Err(invalid("confidence is from 0 to 1")),
+        _ => Ok(()),
+    }
+}
+
+/// A worktree resolved to the top of its git worktree, and the `<owner>/<name>` of its default
+/// remote when it has one.
+pub(super) struct Worktree {
+    path: String,
+    repo: Option<String>,
+}
+
+pub(super) fn resolve_worktree(path: &Path) -> Result<Worktree, RpcError> {
+    let info = repo::info(path)?;
+    let segments: Vec<&str> = info
+        .remote
+        .trim_end_matches('/')
+        .trim_end_matches(".git")
+        .split(['/', ':'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    let repo = match segments[..] {
+        [.., owner, name] => Some(format!("{owner}/{name}")),
+        _ => None,
+    };
+    Ok(Worktree {
+        path: info.worktree.to_string_lossy().into_owned(),
+        repo,
+    })
+}
+
+fn set_worktree(meta: &mut Frontmatter, worktree: Option<&Worktree>) {
+    match worktree {
+        Some(worktree) => {
+            meta.worktree = Some(worktree.path.clone());
+            if meta.repo.is_none() {
+                meta.repo = worktree.repo.clone();
+            }
+        }
+        None => meta.worktree = None,
+    }
+}
+
+impl State {
+    pub(super) fn find_task(&self, id: &str) -> Result<TaskRow, RpcError> {
+        let mut rows = self.index.tasks_by_id(id)?;
+        match rows.len() {
+            0 => Err(RpcError::new(NOT_FOUND, format!("no task has id {id}"))),
+            1 => Ok(rows.remove(0)),
+            _ => Err(duplicates(&format!("task id {id}"), &rows)),
+        }
+    }
+
+    /// The task with `id`, unless it is archived.
+    fn writable_task(&self, id: &str) -> Result<TaskRow, RpcError> {
+        let row = self.find_task(id)?;
+        if row.archived {
+            return Err(RpcError::new(ARCHIVED, format!("task {id} is archived")));
+        }
+        Ok(row)
+    }
+
+    fn is_archived_task(&self, file: &Path) -> bool {
+        self.index.kind(file) == Some(Kind::Task { archived: true })
+    }
+
+    /// Whether a task in `blocked_by` is open or doing.
+    fn blocked(&self, meta: &Frontmatter) -> Result<bool, RpcError> {
+        for id in &meta.blocked_by {
+            let rows = self.index.tasks_by_id(id)?;
+            if rows
+                .iter()
+                .any(|row| matches!(row.meta.status, Status::Open | Status::Doing))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn add_task_computed(
+        &self,
+        value: &mut Value,
+        meta: &Frontmatter,
+        file: &Path,
+        archived: bool,
+        categories: &Categories,
+    ) -> Result<(), RpcError> {
+        value["file"] = json!(file);
+        value["needs_triage"] = json!(task::needs_triage(meta, categories));
+        value["blocked"] = json!(self.blocked(meta)?);
+        value["archived"] = json!(archived);
+        Ok(())
+    }
+
+    /// A task as the protocol's Task shape.
+    pub(super) fn task_json(
+        &self,
+        task: &Task,
+        file: &Path,
+        categories: &Categories,
+    ) -> Result<Value, RpcError> {
+        let mut value = serde_json::to_value(task).expect("a task serializes to JSON");
+        let archived = self.is_archived_task(file);
+        self.add_task_computed(&mut value, &task.meta, file, archived, categories)?;
+        Ok(value)
+    }
+
+    /// A task as the protocol's TaskEntry shape.
+    pub(super) fn task_entry_json(
+        &self,
+        row: &TaskRow,
+        categories: &Categories,
+    ) -> Result<Value, RpcError> {
+        let mut value = serde_json::to_value(&row.meta).expect("a task serializes to JSON");
+        value.as_object_mut().unwrap().remove("replies");
+        self.add_task_computed(&mut value, &row.meta, &row.file, row.archived, categories)?;
+        Ok(value)
+    }
+
+    /// Checks the ids a task names: every `blocked_by` exists, and a `parent` is in the same plan
+    /// and makes no cycle. When the task leaves the plan `old_plan`, its children must not stay.
+    fn check_tree(&self, meta: &Frontmatter, old_plan: Option<&str>) -> Result<(), RpcError> {
+        for id in &meta.blocked_by {
+            if self.index.tasks_by_id(id)?.is_empty() {
+                return Err(RpcError::new(NOT_FOUND, format!("no task has id {id}")));
+            }
+        }
+        if let Some(parent) = &meta.parent {
+            if *parent == meta.id {
+                return Err(invalid("a task can't be its own parent"));
+            }
+            let row = self.find_task(parent)?;
+            if meta.plan.is_none() || row.meta.plan != meta.plan {
+                return Err(invalid(format!(
+                    "parent {parent} is not in the task's plan"
+                )));
+            }
+            let mut next = row.meta.parent;
+            while let Some(id) = next {
+                if id == meta.id {
+                    return Err(invalid(format!("parent {parent} makes a cycle")));
+                }
+                next = self
+                    .index
+                    .tasks_by_id(&id)?
+                    .into_iter()
+                    .next()
+                    .and_then(|row| row.meta.parent);
+            }
+        }
+        if let Some(old_plan) = old_plan
+            && meta.plan.as_deref() != Some(old_plan)
+        {
+            let children = self.index.tasks_in_plan(old_plan)?;
+            if let Some(child) = children
+                .iter()
+                .find(|row| row.meta.parent.as_deref() == Some(&meta.id))
+            {
+                return Err(invalid(format!(
+                    "task {} has the child {} in plan {old_plan}",
+                    meta.id, child.meta.id
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The task `task.add` would write, checked but not written.
+    pub(super) fn prepare_task(
+        &mut self,
+        categories: &Categories,
+        params: AddParams,
+    ) -> Result<Task, RpcError> {
+        if params.source.is_some() != params.external_id.is_some() {
+            return Err(invalid(
+                "source and external_id come together or not at all",
+            ));
+        }
+        if let (Some(source), Some(external_id)) = (&params.source, &params.external_id)
+            && !self.index.tasks_by_pair(source, external_id)?.is_empty()
+        {
+            return Err(RpcError::new(
+                ALREADY_EXISTS,
+                format!("a task already has source {source} and external_id {external_id}"),
+            ));
+        }
+        let worktree = params
+            .worktree
+            .as_deref()
+            .map(resolve_worktree)
+            .transpose()?;
+        let mut meta = Frontmatter {
+            id: self.next_id(),
+            created: now(),
+            title: params.title,
+            status: params.status.unwrap_or(Status::Open),
+            source: params.source,
+            external_id: params.external_id,
+            key: None,
+            links: vec![],
+            url: params.url,
+            upstream: None,
+            repo: params.repo,
+            worktree: None,
+            category: None,
+            triage: None,
+            tags: params.tags,
+            priority: params.priority.unwrap_or_default(),
+            plan: params.plan,
+            parent: params.parent,
+            blocked_by: params.blocked_by,
+            claimed_by: None,
+            claimed_at: None,
+            locked: vec![],
+            replies: vec![],
+        };
+        if params.status.is_some() {
+            lock(&mut meta, Lockable::Status);
+        }
+        match params.category {
+            Some(category) => set_category(&mut meta, categories, Some(category), params.triage)?,
+            None if params.triage.is_some() => {
+                return Err(invalid("triage is null exactly when category is"));
+            }
+            None => {}
+        }
+        set_worktree(&mut meta, worktree.as_ref());
+        self.check_tree(&meta, None)?;
+        Ok(Task {
+            meta,
+            body: params.body,
+        })
+    }
+
+    /// Writes a new task file, then indexes and announces it.
+    pub(super) fn create_task(
+        &mut self,
+        batch: &mut Batch,
+        categories: &Categories,
+        task: Task,
+    ) -> Result<(Task, PathBuf), RpcError> {
+        let dir = self.vault.join("tasks");
+        let file = dir.join(format!("{}.md", task.meta.id));
+        task::write(&file, &task)?;
+        self.task_written(batch, &file, None, &task, vec![], categories)?;
+        Ok((task, file))
+    }
+
+    /// Rewrites the task at `file` to what `edit` makes of it, then indexes and announces it if
+    /// anything changed.
+    pub(super) fn write_task(
+        &mut self,
+        batch: &mut Batch,
+        file: &Path,
+        categories: &Categories,
+        mut edit: impl FnMut(&Task) -> Task,
+    ) -> Result<task::Updated, RpcError> {
+        let mut before = None;
+        let updated = task::update(file, |task| {
+            before = Some(task.clone());
+            edit(task)
+        })?;
+        if !updated.changed.is_empty() {
+            let before = before.expect("update reads the task before editing it");
+            let changed = updated.changed.clone();
+            self.task_written(
+                batch,
+                file,
+                Some(&before),
+                &updated.task,
+                changed,
+                categories,
+            )?;
+        }
+        Ok(updated)
+    }
+
+    /// Indexes and announces a task file that loomd or a person just wrote: `task.added` when
+    /// there is no `before`, `task.changed` naming `changed` otherwise, then `task.needs_triage`
+    /// when the write made it need triage. The plans it was and is in join `batch`.
+    pub(super) fn task_written(
+        &mut self,
+        batch: &mut Batch,
+        file: &Path,
+        before: Option<&Task>,
+        task: &Task,
+        changed: Vec<String>,
+        categories: &Categories,
+    ) -> Result<(), RpcError> {
+        let plans = [
+            before.and_then(|b| b.meta.plan.clone()),
+            task.meta.plan.clone(),
+        ];
+        for plan in plans.iter().flatten() {
+            batch.touch(self, plan)?;
+        }
+        self.seen_tasks.insert(file.to_owned(), task.clone());
+        self.index.upsert(file)?;
+        let worktree = task.meta.worktree.as_deref();
+        match before {
+            None => {
+                let value = self.task_json(task, file, categories)?;
+                self.emit("task.added", worktree, value);
+            }
+            Some(_) => self.emit_task_changed(&task.meta, file, changed, None),
+        }
+        let needed = before.is_some_and(|before| active_needs(&before.meta, categories));
+        if !needed && active_needs(&task.meta, categories) {
+            let value = self.task_json(task, file, categories)?;
+            self.emit("task.needs_triage", worktree, value);
+        }
+        Ok(())
+    }
+
+    /// Sends `task.changed`, with `flag` (`deleted` or `archived`) set to true when given.
+    pub(super) fn emit_task_changed(
+        &mut self,
+        meta: &Frontmatter,
+        file: &Path,
+        changed: Vec<String>,
+        flag: Option<&str>,
+    ) {
+        let mut params = json!({
+            "id": meta.id, "file": file, "worktree": meta.worktree, "plan": meta.plan,
+            "status": meta.status, "claimed_by": meta.claimed_by, "changed": changed,
+        });
+        if let Some(flag) = flag {
+            params[flag] = json!(true);
+        }
+        self.emit("task.changed", meta.worktree.as_deref(), params);
+    }
+
+    /// The task an upsert writes to: the one its `(source, external_id)` points at, else the live
+    /// task with its `key`, else none.
+    fn upsert_target(&self, upsert: &Upsert) -> Result<Option<TaskRow>, RpcError> {
+        let mut rows = self
+            .index
+            .tasks_by_pair(&upsert.source, &upsert.external_id)?;
+        if rows.is_empty()
+            && let Some(key) = &upsert.key
+        {
+            rows = self.index.live_tasks_by_key(key)?;
+        }
+        match rows.len() {
+            0 => Ok(None),
+            1 => Ok(rows.pop()),
+            _ => Err(duplicates(
+                &format!(
+                    "source {} and external_id {}",
+                    upsert.source, upsert.external_id
+                ),
+                &rows,
+            )),
+        }
+    }
+}
+
+/// `-32002`, naming every file that claims `what`.
+fn duplicates(what: &str, rows: &[TaskRow]) -> RpcError {
+    let files: Vec<_> = rows.iter().map(|r| r.file.display().to_string()).collect();
+    RpcError::new(
+        DUPLICATE_ID,
+        format!("{what} is in more than one file: {}", files.join(", ")),
+    )
+}
+
+#[derive(Deserialize)]
+pub(super) struct AddParams {
+    title: String,
+    #[serde(default)]
+    body: String,
+    status: Option<Status>,
+    source: Option<String>,
+    external_id: Option<String>,
+    url: Option<String>,
+    repo: Option<String>,
+    worktree: Option<PathBuf>,
+    category: Option<String>,
+    triage: Option<Triage>,
+    #[serde(default)]
+    tags: Vec<String>,
+    priority: Option<Priority>,
+    plan: Option<String>,
+    parent: Option<String>,
+    #[serde(default)]
+    blocked_by: Vec<String>,
+}
+
+/// What `plan.add` and `plan.expand` take for each new task.
+#[derive(Deserialize)]
+pub(super) struct Step {
+    title: String,
+    #[serde(default)]
+    body: String,
+    category: Option<String>,
+    triage: Option<Triage>,
+    #[serde(default)]
+    tags: Vec<String>,
+    priority: Option<Priority>,
+    repo: Option<String>,
+    worktree: Option<PathBuf>,
+    #[serde(default)]
+    blocked_by: Vec<String>,
+}
+
+impl Step {
+    pub(super) fn into_add(self, plan: &str, parent: Option<String>) -> AddParams {
+        AddParams {
+            title: self.title,
+            body: self.body,
+            status: None,
+            source: None,
+            external_id: None,
+            url: None,
+            repo: self.repo,
+            worktree: self.worktree,
+            category: self.category,
+            triage: self.triage,
+            tags: self.tags,
+            priority: self.priority,
+            plan: Some(plan.to_owned()),
+            parent,
+            blocked_by: self.blocked_by,
+        }
+    }
+}
+
+pub(super) fn add(state: &mut State, params: AddParams) -> Result<Value, RpcError> {
+    let categories = categories(state)?;
+    if let Some(plan) = &params.plan {
+        state.writable_plan(plan)?;
+    }
+    let task = state.prepare_task(&categories, params)?;
+    let mut batch = Batch::default();
+    let (task, file) = state.create_task(&mut batch, &categories, task)?;
+    state.finish(batch);
+    state.task_json(&task, &file, &categories)
+}
+
+pub(super) fn upsert(state: &mut State, mut params: Upsert) -> Result<Value, RpcError> {
+    let categories = categories(state)?;
+    if let Some(category) = &params.category
+        && !categories.accepts(category)
+    {
+        return Err(invalid(format!(
+            "category {category:?} is not in categories.toml"
+        )));
+    }
+    let mut batch = Batch::default();
+    let result = match state.upsert_target(&params)? {
+        Some(row) if row.archived => {
+            let task = Task::read(&row.file)?;
+            let task = state.task_json(&task, &row.file, &categories)?;
+            json!({"created": false, "changed": [], "task": task})
+        }
+        Some(row) => {
+            // A key another task holds stays with that task.
+            if let Some(key) = &params.key
+                && row.meta.key.is_none()
+                && !state.index.live_tasks_by_key(key)?.is_empty()
+            {
+                params.key = None;
+            }
+            let updated = state.write_task(&mut batch, &row.file, &categories, |task| {
+                params.apply(task)
+            })?;
+            let task = state.task_json(&updated.task, &row.file, &categories)?;
+            json!({"created": false, "changed": updated.changed, "task": task})
+        }
+        None => {
+            let worktree = params
+                .worktree
+                .as_deref()
+                .map(|w| resolve_worktree(Path::new(w)))
+                .transpose()?;
+            let id = state.next_id();
+            let mut task = params.create(&id, &now());
+            set_worktree(&mut task.meta, worktree.as_ref());
+            let (task, file) = state.create_task(&mut batch, &categories, task)?;
+            let task = state.task_json(&task, &file, &categories)?;
+            json!({"created": true, "changed": [], "task": task})
+        }
+    };
+    state.finish(batch);
+    Ok(result)
+}
+
+#[derive(Deserialize)]
+pub(super) struct IdParams {
+    id: String,
+}
+
+pub(super) fn get(state: &State, params: IdParams) -> Result<Value, RpcError> {
+    let row = state.find_task(&params.id)?;
+    let task = Task::read(&row.file)?;
+    state.task_json(&task, &row.file, &categories(state)?)
+}
+
+#[derive(Deserialize)]
+pub(super) struct ListParams {
+    status: Option<OneOrMany<Status>>,
+    category: Option<String>,
+    plan: Option<String>,
+    source: Option<String>,
+    repo: Option<String>,
+    worktree: Option<PathBuf>,
+    claimed_by: Option<String>,
+    needs_triage: Option<bool>,
+    #[serde(default)]
+    archived: bool,
+}
+
+pub(super) fn list(state: &State, params: ListParams) -> Result<Value, RpcError> {
+    let categories = categories(state)?;
+    let statuses = match params.status {
+        Some(status) => status.into_vec(),
+        None if params.archived => vec![Status::Open, Status::Doing, Status::Done, Status::Dropped],
+        None => vec![Status::Open, Status::Doing],
+    };
+    let worktree = params
+        .worktree
+        .map(|w| canonical(&w).to_string_lossy().into_owned());
+    let matches = |want: &Option<String>, have: &Option<String>| {
+        want.is_none() || want.as_deref() == have.as_deref()
+    };
+    let mut entries = Vec::new();
+    for row in state.index.tasks()? {
+        let meta = &row.meta;
+        if row.archived == params.archived
+            && statuses.contains(&meta.status)
+            && matches(&params.category, &meta.category)
+            && matches(&params.plan, &meta.plan)
+            && matches(&params.source, &meta.source)
+            && matches(&params.repo, &meta.repo)
+            && matches(&worktree, &meta.worktree)
+            && matches(&params.claimed_by, &meta.claimed_by)
+            && params
+                .needs_triage
+                .is_none_or(|needs| needs == task::needs_triage(meta, &categories))
+        {
+            entries.push(state.task_entry_json(&row, &categories)?);
+        }
+    }
+    Ok(Value::Array(entries))
+}
+
+#[derive(Deserialize)]
+pub(super) struct SetParams {
+    id: String,
+    title: Option<String>,
+    body: Option<String>,
+    status: Option<Status>,
+    #[serde(default, deserialize_with = "present")]
+    url: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    repo: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    worktree: Option<Option<PathBuf>>,
+    #[serde(default, deserialize_with = "present")]
+    category: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    triage: Option<Option<Triage>>,
+    tags: Option<Vec<String>>,
+    priority: Option<Priority>,
+    #[serde(default, deserialize_with = "present")]
+    plan: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    parent: Option<Option<String>>,
+    blocked_by: Option<Vec<String>>,
+}
+
+/// `task` with the fields of `params` written, the given `worktree` already resolved.
+fn apply_set(
+    task: &Task,
+    params: &SetParams,
+    worktree: Option<Option<&Worktree>>,
+    categories: &Categories,
+) -> Result<Task, RpcError> {
+    let mut task = task.clone();
+    let meta = &mut task.meta;
+    if let Some(title) = &params.title {
+        meta.title = title.clone();
+    }
+    if let Some(body) = &params.body {
+        task.body = body.clone();
+    }
+    if let Some(url) = &params.url {
+        meta.url = url.clone();
+    }
+    if let Some(repo) = &params.repo {
+        meta.repo = repo.clone();
+    }
+    if let Some(worktree) = worktree {
+        set_worktree(meta, worktree);
+    }
+    if let Some(status) = params.status {
+        meta.status = status;
+        lock(meta, Lockable::Status);
+        if status != Status::Doing {
+            meta.claimed_by = None;
+            meta.claimed_at = None;
+        }
+    }
+    match (&params.category, params.triage) {
+        (Some(category), triage) => {
+            set_category(meta, categories, category.clone(), triage.flatten())?
+        }
+        (None, Some(Some(triage))) => {
+            if meta.category.is_none() {
+                return Err(invalid("triage is null exactly when category is"));
+            }
+            check_confidence(triage)?;
+            meta.triage = Some(triage);
+        }
+        (None, Some(None)) if meta.category.is_some() => {
+            return Err(invalid("triage is null exactly when category is"));
+        }
+        (None, _) => {}
+    }
+    if let Some(tags) = &params.tags {
+        meta.tags = tags.clone();
+    }
+    if let Some(priority) = params.priority {
+        meta.priority = priority;
+    }
+    if let Some(plan) = &params.plan {
+        meta.plan = plan.clone();
+    }
+    if let Some(parent) = &params.parent {
+        meta.parent = parent.clone();
+    }
+    if let Some(blocked_by) = &params.blocked_by {
+        meta.blocked_by = blocked_by.clone();
+    }
+    Ok(task)
+}
+
+pub(super) fn set(state: &mut State, params: SetParams) -> Result<Value, RpcError> {
+    let row = state.writable_task(&params.id)?;
+    let categories = categories(state)?;
+    let worktree = match &params.worktree {
+        Some(Some(path)) => Some(Some(resolve_worktree(path)?)),
+        Some(None) => Some(None),
+        None => None,
+    };
+    let worktree = worktree.as_ref().map(Option::as_ref);
+    let current = Task::read(&row.file)?;
+    let checked = apply_set(&current, &params, worktree, &categories)?;
+    if checked.meta.plan != current.meta.plan
+        && let Some(plan) = &checked.meta.plan
+    {
+        state.writable_plan(plan)?;
+    }
+    state.check_tree(&checked.meta, current.meta.plan.as_deref())?;
+
+    let mut batch = Batch::default();
+    let updated = state.write_task(&mut batch, &row.file, &categories, |task| {
+        apply_set(task, &params, worktree, &categories).unwrap_or_else(|_| task.clone())
+    })?;
+    state.finish(batch);
+    state.task_json(&updated.task, &row.file, &categories)
+}
+
+#[derive(Deserialize)]
+pub(super) struct ClaimParams {
+    id: String,
+    by: String,
+}
+
+pub(super) fn claim(state: &mut State, params: ClaimParams) -> Result<Value, RpcError> {
+    let row = state.writable_task(&params.id)?;
+    let categories = categories(state)?;
+    let task = Task::read(&row.file)?;
+    let meta = &task.meta;
+    if meta.claimed_by.as_deref() == Some(params.by.as_str()) {
+        return state.task_json(&task, &row.file, &categories);
+    }
+    if matches!(meta.status, Status::Done | Status::Dropped) {
+        return Err(RpcError::new(
+            TASK_CLOSED,
+            format!("task {} is {}", meta.id, json!(meta.status)),
+        ));
+    }
+    if let Some(slug) = &meta.plan {
+        let plan = state.find_plan(slug)?;
+        if plan.meta.status != plan::Status::InProgress {
+            return Err(RpcError::new(
+                PLAN_NOT_IN_PROGRESS,
+                format!("plan {slug} is not in progress"),
+            ));
+        }
+    }
+    if let Some(holder) = &meta.claimed_by {
+        return Err(RpcError::new(
+            ALREADY_CLAIMED,
+            format!("task {} is claimed by {holder}", meta.id),
+        ));
+    }
+
+    let at = now();
+    let mut batch = Batch::default();
+    let updated = state.write_task(&mut batch, &row.file, &categories, |task| {
+        let mut task = task.clone();
+        task.meta.claimed_by = Some(params.by.clone());
+        task.meta.claimed_at = Some(at.clone());
+        task.meta.status = Status::Doing;
+        lock(&mut task.meta, Lockable::Status);
+        task
+    })?;
+    state.finish(batch);
+    state.task_json(&updated.task, &row.file, &categories)
+}
+
+#[derive(Deserialize)]
+pub(super) struct ReleaseParams {
+    id: String,
+    by: Option<String>,
+}
+
+pub(super) fn release(state: &mut State, params: ReleaseParams) -> Result<Value, RpcError> {
+    let row = state.writable_task(&params.id)?;
+    let categories = categories(state)?;
+    let task = Task::read(&row.file)?;
+    let Some(holder) = &task.meta.claimed_by else {
+        return state.task_json(&task, &row.file, &categories);
+    };
+    if let Some(by) = &params.by
+        && by != holder
+    {
+        return Err(RpcError::new(
+            ALREADY_CLAIMED,
+            format!("task {} is claimed by {holder}, not {by}", task.meta.id),
+        ));
+    }
+
+    let mut batch = Batch::default();
+    let updated = state.write_task(&mut batch, &row.file, &categories, |task| {
+        let mut task = task.clone();
+        task.meta.claimed_by = None;
+        task.meta.claimed_at = None;
+        if task.meta.status == Status::Doing {
+            task.meta.status = Status::Open;
+        }
+        lock(&mut task.meta, Lockable::Status);
+        task
+    })?;
+    state.finish(batch);
+    state.task_json(&updated.task, &row.file, &categories)
+}
+
+#[derive(Deserialize)]
+pub(super) struct ReplyParams {
+    id: String,
+    author: String,
+    body: String,
+}
+
+pub(super) fn reply(state: &mut State, params: ReplyParams) -> Result<Value, RpcError> {
+    let row = state.writable_task(&params.id)?;
+    let categories = categories(state)?;
+    let reply = Reply {
+        author: params.author,
+        at: now(),
+        body: params.body,
+    };
+    let mut batch = Batch::default();
+    let updated = state.write_task(&mut batch, &row.file, &categories, |task| {
+        let mut task = task.clone();
+        task.meta.replies.push(reply.clone());
+        task
+    })?;
+    state.finish(batch);
+    state.task_json(&updated.task, &row.file, &categories)
+}
