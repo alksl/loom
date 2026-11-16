@@ -7,17 +7,18 @@
 use std::io::Write as _;
 use std::path::Path;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("note has no frontmatter: it must open with a `---` line and close with another")]
+    #[error("no frontmatter: the file must open with a `---` line and close with another")]
     NoFrontmatter,
     #[error("bad frontmatter: {0}")]
     Yaml(#[from] serde_yaml::Error),
     #[error(transparent)]
     Io(#[from] std::io::Error),
-    #[error("the note kept changing on disk while loomd tried to write it")]
+    #[error("the file kept changing on disk while loomd tried to write it")]
     Contended,
 }
 
@@ -178,6 +179,95 @@ fn write_owned_racing(path: &Path, owned: &Owned, mut before_rename: impl FnMut(
         return Ok(note);
     }
     Err(Error::Contended)
+}
+
+/// A file rewritten by [`write_changes`]: its frontmatter and body as written, and the names of
+/// the fields that changed, `body` included. Nothing is written when `changed` is empty.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Changes<M> {
+    pub meta: M,
+    pub body: String,
+    pub changed: Vec<String>,
+}
+
+/// Rewrites the file at `path` to what `edit` makes of its current frontmatter and body, splicing
+/// only the top-level fields whose value changed and leaving every other byte as it was.
+///
+/// `edit` runs again against the new content when a save lands before the rename, up to
+/// [`OWNED_WRITE_ATTEMPTS`] times, so a merge that depends on the file is redone, not lost.
+pub(crate) fn write_changes<M: Serialize + DeserializeOwned>(
+    path: &Path,
+    mut edit: impl FnMut(&M, &str) -> (M, String),
+    mut before_rename: impl FnMut(),
+) -> Result<Changes<M>> {
+    for _ in 0..OWNED_WRITE_ATTEMPTS {
+        let mtime = std::fs::metadata(path)?.modified()?;
+        let text = std::fs::read_to_string(path)?;
+        let parts = split(&text)?;
+        let old_meta: M = serde_yaml::from_str(parts.frontmatter)?;
+        let (meta, body) = edit(&old_meta, parts.body);
+
+        let old_fields = to_mapping(&old_meta)?;
+        let mut frontmatter = parts.frontmatter.to_owned();
+        let mut changed = Vec::new();
+        for (key, value) in to_mapping(&meta)? {
+            if old_fields.get(&key) != Some(&value) {
+                let key = key.as_str().expect("frontmatter keys are strings");
+                set_field(&mut frontmatter, key, &value)?;
+                changed.push(key.to_owned());
+            }
+        }
+        if body != parts.body {
+            changed.push("body".to_owned());
+        }
+        if changed.is_empty() {
+            return Ok(Changes {
+                meta,
+                body,
+                changed,
+            });
+        }
+
+        let close_line = &text[parts.close..text.len() - parts.body.len()];
+        let new_text = format!("{}{frontmatter}{close_line}{body}", parts.head);
+        let staged = stage(path, &new_text)?;
+        before_rename();
+        if std::fs::metadata(path)?.modified()? != mtime {
+            continue;
+        }
+        staged.persist(path).map_err(|e| e.error)?;
+        return Ok(Changes {
+            meta,
+            body,
+            changed,
+        });
+    }
+    Err(Error::Contended)
+}
+
+fn to_mapping<M: Serialize>(meta: &M) -> Result<serde_yaml::Mapping> {
+    match serde_yaml::to_value(meta)? {
+        serde_yaml::Value::Mapping(fields) => Ok(fields),
+        _ => unreachable!("frontmatter serializes to a mapping"),
+    }
+}
+
+/// Writes a whole frontmatter-and-body file, replacing any file at `path`.
+pub(crate) fn write_file<M: Serialize>(path: &Path, meta: &M, body: &str) -> Result<()> {
+    replace_file(path, &render_file(meta, body)?)
+}
+
+pub(crate) fn render_file<M: Serialize>(meta: &M, body: &str) -> Result<String> {
+    Ok(format!("---\n{}---\n{body}", serde_yaml::to_string(meta)?))
+}
+
+/// Splits a frontmatter-and-body file and parses its frontmatter.
+pub(crate) fn parse_file<M: DeserializeOwned>(text: &str) -> Result<(M, String)> {
+    let parts = split(text)?;
+    Ok((
+        serde_yaml::from_str(parts.frontmatter)?,
+        parts.body.to_owned(),
+    ))
 }
 
 fn splice_owned(text: &str, owned: &Owned) -> Result<String> {

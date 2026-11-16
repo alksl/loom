@@ -79,10 +79,11 @@ field is `null` when unset, and a list is `[]`.
 - `external_id`, string or null, the item's id at the source. The creator; it never changes. It is
   set exactly when `source` is, and `(source, external_id)` is unique across `tasks/` and
   `archive/tasks/`.
-- `url`, string or null. The creator. On a task with a `source`, every upsert rewrites it.
+- `url`, string or null. The creator. On a task with a `source`, every upsert that gives it
+  rewrites it.
 - `upstream`, `open`, `closed` or null: the item's state at its source. The source, at every
-  upsert. While `status` is not in `locked`, an upsert that changes `upstream` also sets `status`:
-  `open` to `open`, `closed` to `done`.
+  upsert that gives it. While `status` is not in `locked`, an upsert that changes `upstream` also
+  sets `status`: `open` to `open`, `closed` to `done`.
 - `repo`, string or null, `<owner>/<name>` as the forge shows it, such as `acme/shop`. The creator
   or `task.set`. When a task is given a `worktree` and no `repo`, loomd derives it from the last
   two path segments of the worktree's default remote, without `.git`.
@@ -169,9 +170,10 @@ local model and the Claude triager all read this list. loomd rereads the file wh
 the file defines categories, every method that writes `category` rejects a name not in it with
 `-32602`. When it is missing, any name is accepted.
 
-A task **needs triage** when it has no `category`, when its `category` is not in the file, or when
-`triage.confidence` is below `threshold`. loomd computes this when it is asked, from the file as it
-is now; changing the threshold fires no events.
+A task **needs triage** when it has no `category`, when the file defines categories and its
+`category` is not one of them, or when `triage.confidence` is below `threshold`. With no
+categories defined, any category counts as triaged. loomd computes this when it is asked, from the
+file as it is now; changing the threshold fires no events.
 
 ## Shapes
 
@@ -297,7 +299,8 @@ the same plan and not make a cycle (`-32602`). In `task.set`, a key left out kee
   fields this call changed, and the Task. Keyed on `(source, external_id)`, so running a source
   twice adds nothing. A new task gets every field given, `status` from `upstream` (`closed` makes
   it `done`, anything else `open`), and `triage: {by: "rule"}` when `category` is given. On an
-  existing task it rewrites `title`, `url` and `upstream`, moves `status` with `upstream` while
+  existing task it rewrites `title`, rewrites `url` and `upstream` when they are given (a key
+  left out keeps its value, and `null` clears it), moves `status` with `upstream` while
   `status` is not locked, adds `tags`, and sets `category` with `triage: {by: "rule"}` while
   `category` is not locked. It never writes `claimed_by`, `body`, `priority`, `repo`, `worktree` or
   a locked field after creation. A pair that matches an archived task changes nothing and returns

@@ -8,6 +8,9 @@ use loomd::client::Client;
 use loomd::daemon::repo;
 use loomd::note::Note;
 use loomd::paths;
+use loomd::plan::Plan;
+use loomd::task::Task;
+use serde::Serialize;
 use serde_json::{Value, json};
 
 #[derive(Parser)]
@@ -28,6 +31,12 @@ enum Command {
     /// Work with notes
     #[command(subcommand)]
     Note(NoteCommand),
+    /// Work with tasks
+    #[command(subcommand)]
+    Task(TaskCommand),
+    /// Work with plans
+    #[command(subcommand)]
+    Plan(PlanCommand),
     /// Rebuild loomd's index from the note files
     Reindex,
     /// Serve MCP on stdio for a Claude session, bridging to loomd
@@ -76,6 +85,24 @@ enum NoteCommand {
     },
 }
 
+#[derive(Subcommand)]
+enum TaskCommand {
+    /// Print how loom parses task files, as JSON
+    Inspect {
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum PlanCommand {
+    /// Print how loom parses plan files, as JSON
+    Inspect {
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum StatusArg {
     Open,
@@ -85,7 +112,9 @@ enum StatusArg {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
-        Command::Note(NoteCommand::Inspect { paths }) => return inspect(&paths),
+        Command::Note(NoteCommand::Inspect { paths }) => return inspect(&paths, Note::read),
+        Command::Task(TaskCommand::Inspect { paths }) => return inspect(&paths, Task::read),
+        Command::Plan(PlanCommand::Inspect { paths }) => return inspect(&paths, Plan::read),
         Command::Note(command) => note(cli.socket, cli.json, command),
         Command::Reindex => reindex(cli.socket, cli.json),
         Command::Mcp => loomd::mcp::run(cli.socket).map(|()| ExitCode::SUCCESS),
@@ -365,13 +394,16 @@ fn print_json(value: &Value) {
     let _ = writeln!(std::io::stdout().lock(), "{json}");
 }
 
-fn inspect(paths: &[PathBuf]) -> ExitCode {
+fn inspect<T: Serialize, E: std::fmt::Display>(
+    paths: &[PathBuf],
+    read: impl Fn(&Path) -> std::result::Result<T, E>,
+) -> ExitCode {
     let mut failed = false;
     let mut stdout = std::io::stdout().lock();
     for path in paths {
-        match Note::read(path) {
-            Ok(note) => {
-                let json = serde_json::to_string_pretty(&note).expect("a note serializes to JSON");
+        match read(path) {
+            Ok(file) => {
+                let json = serde_json::to_string_pretty(&file).expect("a file serializes to JSON");
                 let _ = writeln!(stdout, "{json}");
             }
             Err(e) => {

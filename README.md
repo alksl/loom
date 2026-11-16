@@ -4,7 +4,7 @@ loom is a knowledge vault shared by Neovim and Claude Code. One daemon, `loomd`,
 and a unix socket. Editors talk to it directly, and Claude sessions reach it through MCP.
 Review notes on code are the first thing it holds. The newest plan is
 [`.plans/2026-11-15-loom-tasks.md`](.plans/2026-11-15-loom-tasks.md): tasks and plans are specified
-in [`PROTOCOL.md`](PROTOCOL.md) but not built yet.
+in [`PROTOCOL.md`](PROTOCOL.md), and only their file formats are built so far.
 
 - `loomd/` is the Rust crate with two binaries: the `loomd` daemon and the `loom` CLI.
   `loom mcp` (`loomd/src/mcp.rs`) is the stdio MCP server Claude spawns per session. Its tools
@@ -20,6 +20,11 @@ in [`PROTOCOL.md`](PROTOCOL.md) but not built yet.
   CLI shares with `loom mcp`; one connection carries responses and events.
   Anchor refresh, which relocates a note's anchor against its worktree's git history, is in
   `loomd/src/anchor.rs`.
+  `loomd/src/task.rs`, `plan.rs` and `categories.rs` parse and write the v2 task and plan files
+  and `categories.toml`. They hold the upsert's field-ownership rules and `needs_triage` as pure
+  functions over a parsed file, and `update` splices only the fields that changed, sharing
+  `note::write_changes` with its mtime retry. `loom task inspect` and `loom plan inspect` print a
+  parse as JSON, like `loom note inspect`. Nothing in loomd serves tasks or plans yet.
   `loomd/src/index.rs` is the SQLite index over the note files. It can be deleted at any time and
   is rebuilt from the files.
   `loomd` itself is in `loomd/src/daemon/`, and [`PROTOCOL.md`](PROTOCOL.md) documents its
