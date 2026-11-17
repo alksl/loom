@@ -350,11 +350,30 @@ impl State {
         categories: &Categories,
         mut edit: impl FnMut(&Task) -> Task,
     ) -> Result<task::Updated, RpcError> {
+        self.write_task_checked(batch, file, categories, |_, task| Ok(edit(task)))
+    }
+
+    /// As `write_task`, but `edit` may refuse; it reruns on each retry and refusing writes nothing.
+    fn write_task_checked(
+        &mut self,
+        batch: &mut Batch,
+        file: &Path,
+        categories: &Categories,
+        mut edit: impl FnMut(&State, &Task) -> Result<Task, RpcError>,
+    ) -> Result<task::Updated, RpcError> {
         let mut before = None;
+        let mut refused = None;
         let updated = task::update(file, |task| {
             before = Some(task.clone());
-            edit(task)
+            refused = None;
+            edit(self, task).unwrap_or_else(|error| {
+                refused = Some(error);
+                task.clone()
+            })
         })?;
+        if let Some(error) = refused {
+            return Err(error);
+        }
         if !updated.changed.is_empty() {
             let before = before.expect("update reads the task before editing it");
             let changed = updated.changed.clone();
@@ -739,19 +758,19 @@ pub(super) fn set(state: &mut State, params: SetParams) -> Result<Value, RpcErro
         None => None,
     };
     let worktree = worktree.as_ref().map(Option::as_ref);
-    let current = Task::read(&row.file)?;
-    let checked = apply_set(&current, &params, worktree, &categories)?;
-    if checked.meta.plan != current.meta.plan
-        && let Some(plan) = &checked.meta.plan
-    {
-        state.writable_plan(plan)?;
-    }
-    state.check_tree(&checked.meta, current.meta.plan.as_deref())?;
 
     let mut batch = Batch::default();
-    let updated = state.write_task(&mut batch, &row.file, &categories, |task| {
-        apply_set(task, &params, worktree, &categories).unwrap_or_else(|_| task.clone())
-    })?;
+    let updated =
+        state.write_task_checked(&mut batch, &row.file, &categories, |state, current| {
+            let checked = apply_set(current, &params, worktree, &categories)?;
+            if checked.meta.plan != current.meta.plan
+                && let Some(plan) = &checked.meta.plan
+            {
+                state.writable_plan(plan)?;
+            }
+            state.check_tree(&checked.meta, current.meta.plan.as_deref())?;
+            Ok(checked)
+        })?;
     state.finish(batch);
     state.task_json(&updated.task, &row.file, &categories)
 }
@@ -765,42 +784,40 @@ pub(super) struct ClaimParams {
 pub(super) fn claim(state: &mut State, params: ClaimParams) -> Result<Value, RpcError> {
     let row = state.writable_task(&params.id)?;
     let categories = categories(state)?;
-    let task = Task::read(&row.file)?;
-    let meta = &task.meta;
-    if meta.claimed_by.as_deref() == Some(params.by.as_str()) {
-        return state.task_json(&task, &row.file, &categories);
-    }
-    if matches!(meta.status, Status::Done | Status::Dropped) {
-        return Err(RpcError::new(
-            TASK_CLOSED,
-            format!("task {} is {}", meta.id, json!(meta.status)),
-        ));
-    }
-    if let Some(slug) = &meta.plan {
-        let plan = state.find_plan(slug)?;
-        if plan.meta.status != plan::Status::InProgress {
-            return Err(RpcError::new(
-                PLAN_NOT_IN_PROGRESS,
-                format!("plan {slug} is not in progress"),
-            ));
-        }
-    }
-    if let Some(holder) = &meta.claimed_by {
-        return Err(RpcError::new(
-            ALREADY_CLAIMED,
-            format!("task {} is claimed by {holder}", meta.id),
-        ));
-    }
-
     let at = now();
     let mut batch = Batch::default();
-    let updated = state.write_task(&mut batch, &row.file, &categories, |task| {
+    let updated = state.write_task_checked(&mut batch, &row.file, &categories, |state, task| {
+        let meta = &task.meta;
+        if meta.claimed_by.as_deref() == Some(params.by.as_str()) {
+            return Ok(task.clone());
+        }
+        if matches!(meta.status, Status::Done | Status::Dropped) {
+            return Err(RpcError::new(
+                TASK_CLOSED,
+                format!("task {} is {}", meta.id, json!(meta.status)),
+            ));
+        }
+        if let Some(slug) = &meta.plan {
+            let plan = state.find_plan(slug)?;
+            if plan.meta.status != plan::Status::InProgress {
+                return Err(RpcError::new(
+                    PLAN_NOT_IN_PROGRESS,
+                    format!("plan {slug} is not in progress"),
+                ));
+            }
+        }
+        if let Some(holder) = &meta.claimed_by {
+            return Err(RpcError::new(
+                ALREADY_CLAIMED,
+                format!("task {} is claimed by {holder}", meta.id),
+            ));
+        }
         let mut task = task.clone();
         task.meta.claimed_by = Some(params.by.clone());
         task.meta.claimed_at = Some(at.clone());
         task.meta.status = Status::Doing;
         lock(&mut task.meta, Lockable::Status);
-        task
+        Ok(task)
     })?;
     state.finish(batch);
     state.task_json(&updated.task, &row.file, &categories)

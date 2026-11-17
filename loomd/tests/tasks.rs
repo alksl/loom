@@ -4,6 +4,7 @@
 mod common;
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use common::{Client, Daemon, Repo};
 use serde_json::{Value, json};
@@ -40,6 +41,19 @@ fn ids(list: &Value) -> Vec<&str> {
 
 const CATEGORIES: &str = "[[category]]\nname = \"review\"\ndescription = \"A review.\"\n\
                           [[category]]\nname = \"ci\"\ndescription = \"A build.\"\n";
+
+/// Renames `text` over `path` after `delay`, so a sweep of delays lands one save mid-request.
+fn save_after(path: PathBuf, text: String, delay: Duration) -> std::thread::JoinHandle<()> {
+    let staged = path.parent().unwrap().with_file_name("staged.md");
+    std::fs::write(&staged, text).unwrap();
+    let start = Instant::now();
+    std::thread::spawn(move || {
+        while start.elapsed() < delay {
+            std::hint::spin_loop();
+        }
+        std::fs::rename(staged, path).unwrap();
+    })
+}
 
 /// A task file as a person might write it in nvim.
 fn task_text(id: &str, status: &str) -> String {
@@ -548,6 +562,58 @@ fn task_claim_race_has_one_winner() {
     let wins: usize = racers.into_iter().map(|r| r.join().unwrap()).sum();
 
     assert_eq!(wins, tasks.len());
+}
+
+#[test]
+fn task_claim_never_lands_on_a_claim_saved_by_hand_while_it_ran() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+
+    for step in 0..150 {
+        let task = add(&mut client, json!({"title": "t"}));
+        let text = std::fs::read_to_string(file(&task)).unwrap();
+        let by_hand = text.replace("claimed_by: null", "claimed_by: other") + "Saved by hand.\n";
+        let save = save_after(file(&task), by_hand, Duration::from_micros(step * 20));
+
+        let claim = client.call("task.claim", json!({"id": task["id"], "by": "me"}));
+
+        save.join().unwrap();
+        if let Err(error) = &claim {
+            assert_eq!(error["code"], -32006, "{error}");
+        }
+        let text = std::fs::read_to_string(file(&task)).unwrap();
+        // A save in the instant between the write's mtime check and its rename is lost whole.
+        assert!(
+            text.contains("claimed_by: other") || !text.contains("Saved by hand."),
+            "step {step}: {text}"
+        );
+    }
+}
+
+#[test]
+fn task_set_rechecks_a_task_saved_by_hand_while_it_ran() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+
+    for step in 0..150 {
+        let task = add(&mut client, json!({"title": "t", "category": "ci"}));
+        let text = std::fs::read_to_string(file(&task)).unwrap();
+        let by_hand = text
+            .replace("category: ci", "category: null")
+            .replace("triage:\n  by: person\n  confidence: null", "triage: null");
+        let save = save_after(file(&task), by_hand, Duration::from_micros(step * 20));
+
+        let set = client.call(
+            "task.set",
+            json!({"id": task["id"], "triage": {"by": "claude"}}),
+        );
+
+        save.join().unwrap();
+        match set {
+            Ok(task) => assert_eq!(task["category"], "ci", "step {step}: {task}"),
+            Err(error) => assert_eq!(error["code"], -32602, "step {step}: {error}"),
+        }
+    }
 }
 
 #[test]
