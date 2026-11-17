@@ -2,10 +2,9 @@
 
 loom is a knowledge vault shared by Neovim and Claude Code. One daemon, `loomd`, owns the vault
 and a unix socket. Editors talk to it directly, and Claude sessions reach it through MCP.
-Review notes on code are the first thing it holds. The newest plan is
-[`.plans/2026-11-15-loom-tasks.md`](.plans/2026-11-15-loom-tasks.md): tasks and plans are specified
-in [`PROTOCOL.md`](PROTOCOL.md), and loomd serves them, but the CLI, `loom mcp` and nvim don't reach
-them yet.
+It holds review notes on code, and tasks and plans for agents to claim and work. The newest plan is
+[`.plans/2026-11-15-loom-tasks.md`](.plans/2026-11-15-loom-tasks.md); tasks and plans are specified
+in [`PROTOCOL.md`](PROTOCOL.md). The CLI and `loom mcp` reach them, and nvim doesn't yet.
 
 - `loomd/` is the Rust crate with two binaries: the `loomd` daemon and the `loom` CLI.
   `loom mcp` (`loomd/src/mcp.rs`) is the stdio MCP server Claude spawns per session. Its tools
@@ -14,11 +13,22 @@ them yet.
   arrives as a `notifications/claude/channel` notification, and so does each note added in a
   worktree the session follows with `notes_follow`, until `notes_unfollow`. The followed set lives
   in the `loom mcp` process and ends with the session.
-  `loom note add|list|show|rm|refresh` and `loom reindex` are thin wrappers over loomd's methods,
-  and `--json` prints a method's raw result. `loom note add lib/cart.rb:39-40 -m <body>` anchors a
-  note to those lines, and `--rev` pins it to a commit. `loom note inspect <path>...` prints how
-  loom parses a note file, as JSON, without loomd. `loomd/src/client.rs` is the socket client the
-  CLI shares with `loom mcp`; one connection carries responses and events.
+  The task tools `tasks_list`, `task_get`, `task_add`, `task_set`, `task_claim`, `task_release`,
+  `task_done` and `task_reply`, and the plan tools `plans_list`, `plan_get`, `plan_add`,
+  `plan_expand`, `plan_start`, `plan_complete` and `plan_archive`, forward to loomd the same way. A
+  session claims as `claude-<ULID>@<its worktree>` and releases its claims when stdin closes or it
+  gets SIGINT or SIGTERM.
+  `tasks_follow {category | needs_triage | plan}` adds a task stream to the followed set, until
+  `tasks_unfollow`: tasks added or triaged into a category, tasks that need triage, or each change
+  to a plan's steps and the plan becoming completable.
+  `loom note add|list|show|rm|refresh`, `loom task add|list|show|set|claim|release|done|reply`,
+  `loom plan add|list|show|set|expand|start|complete|archive` and `loom reindex` are thin wrappers
+  over loomd's methods, and `--json` prints a method's raw result. `loom task upsert` reads one
+  `task.upsert` params object as JSON on stdin and prints the result as JSON, for source scripts.
+  `loom note add lib/cart.rb:39-40 -m <body>` anchors a note to those lines, and `--rev` pins it to
+  a commit. `loom note inspect <path>...` prints how loom parses a note file, as JSON, without
+  loomd. `loomd/src/client.rs` is the socket client the CLI shares with `loom mcp`; one connection
+  carries responses and events.
   Anchor refresh, which relocates a note's anchor against its worktree's git history, is in
   `loomd/src/anchor.rs`.
   `loomd/src/task.rs`, `plan.rs` and `categories.rs` parse and write the v2 task and plan files
@@ -43,9 +53,9 @@ them yet.
   editing its file.
   `loom.nvim/test/run [spec]` builds loomd and runs the specs headless against it on a temp
   socket and vault.
-- `claude/` is the Claude Code plugin. `.mcp.json` runs `loom mcp` as the server `loom`, and the
-  `review-notes` skill teaches Claude the tools and the plan's three rules. One skill is enough:
-  the tools form one flow, and the rules have to be in context whichever tool is used.
+- `claude/` is the Claude Code plugin. `.mcp.json` runs `loom mcp` as the server `loom`. The
+  `review-notes` skill teaches Claude the note tools and their three rules, and the `tasks` skill
+  the task and plan tools and their two rules.
   `.claude-plugin/marketplace.json` at the repo root lists the plugin, so the repo is its own
   marketplace.
 - `systemd/` holds the user units that start `loomd` on the first connection. `loomd.socket`

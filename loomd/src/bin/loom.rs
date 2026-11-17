@@ -1,4 +1,4 @@
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -87,6 +87,82 @@ enum NoteCommand {
 
 #[derive(Subcommand)]
 enum TaskCommand {
+    /// Read one task.upsert params object as JSON on stdin and print the result as JSON
+    Upsert,
+    /// Add a task
+    Add {
+        title: String,
+        /// The task's body
+        #[arg(short = 'm', long = "message")]
+        body: Option<String>,
+        #[arg(long)]
+        status: Option<TaskStatus>,
+        #[command(flatten)]
+        fields: TaskFields,
+    },
+    /// List tasks, open and doing unless --status says otherwise, one per line
+    List {
+        /// Only tasks with this status; repeat for several
+        #[arg(long)]
+        status: Vec<TaskStatus>,
+        #[arg(long)]
+        category: Option<String>,
+        #[arg(long)]
+        plan: Option<String>,
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        worktree: Option<PathBuf>,
+        #[arg(long)]
+        claimed_by: Option<String>,
+        /// Only tasks that need triage
+        #[arg(long)]
+        needs_triage: bool,
+        /// List archived tasks instead
+        #[arg(long)]
+        archived: bool,
+    },
+    /// Print a task
+    Show { id: String },
+    /// Change a task's fields; those not given keep their value
+    Set {
+        id: String,
+        #[arg(long)]
+        title: Option<String>,
+        /// The task's body
+        #[arg(short = 'm', long = "message")]
+        body: Option<String>,
+        #[arg(long)]
+        status: Option<TaskStatus>,
+        #[command(flatten)]
+        fields: TaskFields,
+    },
+    /// Claim a task, which moves it to doing
+    Claim {
+        id: String,
+        /// Who claims it [default: $USER@<worktree>]
+        #[arg(long)]
+        by: Option<String>,
+    },
+    /// Release a task's claim, anyone's unless --by names the holder
+    Release {
+        id: String,
+        #[arg(long)]
+        by: Option<String>,
+    },
+    /// Mark a task done
+    Done { id: String },
+    /// Append a reply to a task
+    Reply {
+        id: String,
+        #[arg(short = 'm', long = "message")]
+        body: String,
+        /// [default: $USER]
+        #[arg(long)]
+        author: Option<String>,
+    },
     /// Print how loom parses task files, as JSON
     Inspect {
         #[arg(required = true)]
@@ -94,13 +170,130 @@ enum TaskCommand {
     },
 }
 
+/// The task fields `task add` and `task set` share.
+#[derive(clap::Args)]
+struct TaskFields {
+    #[arg(long)]
+    url: Option<String>,
+    /// `<owner>/<name>`
+    #[arg(long)]
+    repo: Option<String>,
+    /// Any directory in the task's git worktree
+    #[arg(long)]
+    worktree: Option<PathBuf>,
+    #[arg(long)]
+    category: Option<String>,
+    #[arg(long)]
+    priority: Option<Priority>,
+    /// The slug of the plan the task is a step of
+    #[arg(long)]
+    plan: Option<String>,
+    /// The id of the step this task is under
+    #[arg(long)]
+    parent: Option<String>,
+    /// A tag; repeat for several. On `set` the tags given replace the list
+    #[arg(long = "tag")]
+    tags: Vec<String>,
+    /// The id of a task this one waits on; repeat for several
+    #[arg(long)]
+    blocked_by: Vec<String>,
+}
+
 #[derive(Subcommand)]
 enum PlanCommand {
+    /// Add a proposed plan, with its top-level steps
+    Add {
+        slug: String,
+        title: String,
+        /// The plan's overview
+        #[arg(short = 'm', long = "message")]
+        body: Option<String>,
+        /// A repo the plan touches, `<owner>/<name>`; repeat for several
+        #[arg(long = "repo")]
+        repos: Vec<String>,
+        /// The absolute path its doc goes to when archived [default: the vault's docs/<slug>.md]
+        #[arg(long)]
+        doc: Option<PathBuf>,
+        /// A top-level step's title; repeat for several, in order
+        #[arg(long = "step")]
+        steps: Vec<String>,
+    },
+    /// List plans, all but archived ones unless --status says otherwise, one per line
+    List {
+        /// Only plans with this status; repeat for several
+        #[arg(long)]
+        status: Vec<PlanStatus>,
+        /// Only plans touching this repo
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    /// Print a plan's overview and its tree of steps
+    Show { slug: String },
+    /// Change a plan's fields; those not given keep their value
+    Set {
+        slug: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(short = 'm', long = "message")]
+        body: Option<String>,
+        /// The repos the plan touches, replacing the list; repeat for several
+        #[arg(long = "repo")]
+        repos: Vec<String>,
+        #[arg(long)]
+        doc: Option<PathBuf>,
+    },
+    /// Add steps to a plan, under --parent or at the top level
+    Expand {
+        slug: String,
+        #[arg(long)]
+        parent: Option<String>,
+        /// A step's title; repeat for several, in order
+        #[arg(long = "step", required = true)]
+        steps: Vec<String>,
+    },
+    /// Move a proposed plan to in_progress, which makes its tasks claimable
+    Start { slug: String },
+    /// Move an in-progress plan whose tasks are all done or dropped to completed
+    Complete { slug: String },
+    /// Write a completed plan's doc and move the plan and its tasks to the archive
+    Archive {
+        slug: String,
+        /// The doc's markdown [default: read from stdin]
+        #[arg(short = 'm', long = "message")]
+        body: Option<String>,
+    },
     /// Print how loom parses plan files, as JSON
     Inspect {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
     },
+}
+
+#[derive(Clone, Copy, ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum TaskStatus {
+    Open,
+    Doing,
+    Done,
+    Dropped,
+}
+
+#[derive(Clone, Copy, ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Priority {
+    Low,
+    Normal,
+    High,
+    Urgent,
+}
+
+#[derive(Clone, Copy, ValueEnum, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PlanStatus {
+    Proposed,
+    InProgress,
+    Completed,
+    Archived,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -116,6 +309,9 @@ fn main() -> ExitCode {
         Command::Task(TaskCommand::Inspect { paths }) => return inspect(&paths, Task::read),
         Command::Plan(PlanCommand::Inspect { paths }) => return inspect(&paths, Plan::read),
         Command::Note(command) => note(cli.socket, cli.json, command),
+        Command::Task(TaskCommand::Upsert) => upsert(cli.socket),
+        Command::Task(command) => task(cli.socket, cli.json, command),
+        Command::Plan(command) => plan(cli.socket, cli.json, command),
         Command::Reindex => reindex(cli.socket, cli.json),
         Command::Mcp => loomd::mcp::run(cli.socket).map(|()| ExitCode::SUCCESS),
         Command::Init { shell } => init(cli.socket, shell),
@@ -186,6 +382,331 @@ fn note(socket: Option<PathBuf>, json: bool, command: NoteCommand) -> Result<Exi
     } else {
         ExitCode::SUCCESS
     })
+}
+
+fn upsert(socket: Option<PathBuf>) -> Result<ExitCode> {
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input)?;
+    let params: Value =
+        serde_json::from_str(&input).map_err(|e| format!("stdin is not a JSON object: {e}"))?;
+    if !params.is_object() {
+        return Err("stdin is not a JSON object".into());
+    }
+    print_json(&connect(socket)?.call("task.upsert", params)?);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn task(socket: Option<PathBuf>, json: bool, command: TaskCommand) -> Result<ExitCode> {
+    let (method, params) = match command {
+        TaskCommand::Add {
+            title,
+            body,
+            status,
+            fields,
+        } => {
+            let mut params = fields.params()?;
+            params.insert("title".into(), json!(title));
+            if let Some(body) = body {
+                params.insert("body".into(), json!(markdown(body)));
+            }
+            if let Some(status) = status {
+                params.insert("status".into(), json!(status));
+            }
+            ("task.add", Value::Object(params))
+        }
+        TaskCommand::List {
+            status,
+            category,
+            plan,
+            source,
+            repo,
+            worktree,
+            claimed_by,
+            needs_triage,
+            archived,
+        } => {
+            let mut params = json!({"category": category, "plan": plan, "source": source,
+                                    "repo": repo, "claimed_by": claimed_by,
+                                    "archived": archived});
+            if !status.is_empty() {
+                params["status"] = json!(status);
+            }
+            if let Some(worktree) = worktree {
+                params["worktree"] = json!(std::path::absolute(worktree)?);
+            }
+            if needs_triage {
+                params["needs_triage"] = json!(true);
+            }
+            ("task.list", without_nulls(params))
+        }
+        TaskCommand::Show { id } => ("task.get", json!({"id": id})),
+        TaskCommand::Set {
+            id,
+            title,
+            body,
+            status,
+            fields,
+        } => {
+            let mut params = fields.params()?;
+            params.insert("id".into(), json!(id));
+            if let Some(title) = title {
+                params.insert("title".into(), json!(title));
+            }
+            if let Some(body) = body {
+                params.insert("body".into(), json!(markdown(body)));
+            }
+            if let Some(status) = status {
+                params.insert("status".into(), json!(status));
+            }
+            ("task.set", Value::Object(params))
+        }
+        TaskCommand::Claim { id, by } => {
+            let by = match by {
+                Some(by) => by,
+                None => {
+                    let cwd = std::env::current_dir()?;
+                    let place = repo::info(&cwd).map(|info| info.worktree).unwrap_or(cwd);
+                    format!("{}@{}", user(), place.display())
+                }
+            };
+            ("task.claim", json!({"id": id, "by": by}))
+        }
+        TaskCommand::Release { id, by } => {
+            ("task.release", without_nulls(json!({"id": id, "by": by})))
+        }
+        TaskCommand::Done { id } => ("task.set", json!({"id": id, "status": "done"})),
+        TaskCommand::Reply { id, body, author } => {
+            let author = author.unwrap_or_else(user);
+            (
+                "task.reply",
+                json!({"id": id, "author": author, "body": body}),
+            )
+        }
+        TaskCommand::Upsert | TaskCommand::Inspect { .. } => unreachable!("handled in main"),
+    };
+    let result = connect(socket)?.call(method, params)?;
+    if json {
+        print_json(&result);
+    } else if method == "task.list" {
+        let lines: String = result
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(task_line)
+            .collect();
+        print!("{lines}");
+    } else if method == "task.get" {
+        print!("{}", show_task(&result));
+    } else {
+        print!("{}", task_line(&result));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+impl TaskFields {
+    /// The fields given, as `task.add` or `task.set` params.
+    fn params(self) -> Result<serde_json::Map<String, Value>> {
+        let mut params = json!({"url": self.url, "repo": self.repo, "category": self.category,
+                                "priority": self.priority, "plan": self.plan,
+                                "parent": self.parent});
+        if let Some(worktree) = self.worktree {
+            params["worktree"] = json!(std::path::absolute(worktree)?);
+        }
+        if !self.tags.is_empty() {
+            params["tags"] = json!(self.tags);
+        }
+        if !self.blocked_by.is_empty() {
+            params["blocked_by"] = json!(self.blocked_by);
+        }
+        match without_nulls(params) {
+            Value::Object(map) => Ok(map),
+            _ => unreachable!("an object stays an object"),
+        }
+    }
+}
+
+fn plan(socket: Option<PathBuf>, json: bool, command: PlanCommand) -> Result<ExitCode> {
+    let steps = |titles: Vec<String>| -> Vec<Value> {
+        titles
+            .into_iter()
+            .map(|title| json!({"title": title}))
+            .collect()
+    };
+    let (method, params) = match command {
+        PlanCommand::Add {
+            slug,
+            title,
+            body,
+            repos,
+            doc,
+            steps: titles,
+        } => {
+            let params = json!({"slug": slug, "title": title, "body": body.map(markdown),
+                                "repos": repos, "doc": doc, "steps": steps(titles)});
+            ("plan.add", without_nulls(params))
+        }
+        PlanCommand::List { status, repo } => {
+            let mut params = json!({"repo": repo});
+            if !status.is_empty() {
+                params["status"] = json!(status);
+            }
+            ("plan.list", without_nulls(params))
+        }
+        PlanCommand::Show { slug } => ("plan.get", json!({"slug": slug})),
+        PlanCommand::Set {
+            slug,
+            title,
+            body,
+            repos,
+            doc,
+        } => {
+            let mut params = without_nulls(
+                json!({"slug": slug, "title": title, "body": body.map(markdown),
+                                     "doc": doc}),
+            );
+            if !repos.is_empty() {
+                params["repos"] = json!(repos);
+            }
+            ("plan.set", params)
+        }
+        PlanCommand::Expand {
+            slug,
+            parent,
+            steps: titles,
+        } => {
+            let params = json!({"slug": slug, "parent": parent, "steps": steps(titles)});
+            ("plan.expand", without_nulls(params))
+        }
+        PlanCommand::Start { slug } => ("plan.start", json!({"slug": slug})),
+        PlanCommand::Complete { slug } => ("plan.complete", json!({"slug": slug})),
+        PlanCommand::Archive { slug, body } => {
+            let body = match body {
+                Some(body) => body,
+                None => {
+                    let mut body = String::new();
+                    std::io::stdin().read_to_string(&mut body)?;
+                    body
+                }
+            };
+            ("plan.archive", json!({"slug": slug, "body": body}))
+        }
+        PlanCommand::Inspect { .. } => unreachable!("handled in main"),
+    };
+    let result = connect(socket)?.call(method, params)?;
+    if json {
+        print_json(&result);
+    } else if method == "plan.list" {
+        let lines: String = result
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(plan_line)
+            .collect();
+        print!("{lines}");
+    } else if method == "plan.get" {
+        print!("{}", show_plan(&result));
+    } else {
+        print!("{}", plan_line(&result));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `value` without its null fields, so loomd sees them as left out rather than cleared.
+fn without_nulls(mut value: Value) -> Value {
+    if let Some(map) = value.as_object_mut() {
+        map.retain(|_, v| !v.is_null());
+    }
+    value
+}
+
+/// A body as a markdown file holds it, ending in a newline.
+fn markdown(mut body: String) -> String {
+    if !body.ends_with('\n') {
+        body.push('\n');
+    }
+    body
+}
+
+fn user() -> String {
+    std::env::var("USER").unwrap_or_else(|_| "person".to_owned())
+}
+
+/// `<id>  <status>  <category>  <title>`, for a Task or TaskEntry.
+fn task_line(task: &Value) -> String {
+    format!(
+        "{}  {:<7}  {:<10}  {}\n",
+        text(&task["id"]),
+        text(&task["status"]),
+        task["category"].as_str().unwrap_or("-"),
+        text(&task["title"]),
+    )
+}
+
+/// A task as people read it: its line, where it belongs and who holds it, the body, the replies.
+fn show_task(task: &Value) -> String {
+    let mut out = task_line(task);
+    for field in ["url", "repo", "worktree", "plan", "parent", "claimed_by"] {
+        if let Some(value) = task[field].as_str() {
+            out += &format!("{field}: {value}\n");
+        }
+    }
+    for field in ["tags", "blocked_by"] {
+        let values: Vec<&str> = task[field]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(text)
+            .collect();
+        if !values.is_empty() {
+            out += &format!("{field}: {}\n", values.join(", "));
+        }
+    }
+    out += &format!("\n{}", text(&task["body"]));
+    out + &replies(task)
+}
+
+/// `<slug>  <status>  <done>/<total>  <title>`, for a Plan or PlanEntry.
+fn plan_line(plan: &Value) -> String {
+    let progress = &plan["progress"];
+    let count = |status: &str| progress[status].as_u64().unwrap_or_default();
+    let finished = count("done") + count("dropped");
+    let total = finished + count("open") + count("doing");
+    format!(
+        "{}  {:<11}  {finished}/{total}  {}\n",
+        text(&plan["slug"]),
+        text(&plan["status"]),
+        text(&plan["title"]),
+    )
+}
+
+/// A plan as people read it: its line, the overview, the tree of steps, then the replies.
+fn show_plan(plan: &Value) -> String {
+    fn steps(out: &mut String, list: &Value, depth: usize) {
+        for step in list.as_array().into_iter().flatten() {
+            *out += &format!("{}- {}", "  ".repeat(depth), task_line(step));
+            steps(out, &step["children"], depth + 1);
+        }
+    }
+    let mut out = plan_line(plan);
+    if let Some(doc) = plan["doc"].as_str() {
+        out += &format!("doc: {doc}\n");
+    }
+    out += &format!("\n{}\n", text(&plan["body"]).trim_end());
+    steps(&mut out, &plan["tree"], 0);
+    out + &replies(plan)
+}
+
+fn replies(value: &Value) -> String {
+    let mut out = String::new();
+    for reply in value["replies"].as_array().into_iter().flatten() {
+        out += &format!(
+            "\n{} at {}:\n{}\n",
+            text(&reply["author"]),
+            text(&reply["at"]),
+            text(&reply["body"]).trim_end()
+        );
+    }
+    out
 }
 
 fn reindex(socket: Option<PathBuf>, json: bool) -> Result<ExitCode> {
@@ -265,7 +786,7 @@ fn export(shell: Shell, var: &str, value: &str) -> String {
 
 /// The `note.add` params for a `range` anchor on `location`, with its snippet read from the
 /// working tree, or from `rev` when given.
-fn add_params(location: &str, rev: Option<&str>, mut body: String) -> Result<Value> {
+fn add_params(location: &str, rev: Option<&str>, body: String) -> Result<Value> {
     let (path, lines) = location
         .rsplit_once(':')
         .ok_or_else(|| format!("{location}: expected <path>:<start>-<end>"))?;
@@ -300,15 +821,12 @@ fn add_params(location: &str, rev: Option<&str>, mut body: String) -> Result<Val
     let snippet = loomd::anchor::lines(&text, start, end)
         .ok_or_else(|| format!("{path}: has no lines {start}-{end}"))?;
 
-    if !body.ends_with('\n') {
-        body.push('\n');
-    }
     let mut anchor =
         json!({"type": "range", "path": path, "start": start, "end": end, "snippet": snippet});
     if let Some(rev) = rev {
         anchor["rev"] = json!(rev);
     }
-    Ok(json!({"worktree": top, "anchor": anchor, "body": body}))
+    Ok(json!({"worktree": top, "anchor": anchor, "body": markdown(body)}))
 }
 
 /// The top of the worktree holding the current directory.
@@ -374,15 +892,7 @@ fn show(note: &Value) -> String {
         }
     }
     out += &format!("\n{}", text(&note["body"]));
-    for reply in note["replies"].as_array().into_iter().flatten() {
-        out += &format!(
-            "\n{} at {}:\n{}\n",
-            text(&reply["author"]),
-            text(&reply["at"]),
-            text(&reply["body"]).trim_end()
-        );
-    }
-    out
+    out + &replies(note)
 }
 
 fn text(value: &Value) -> &str {

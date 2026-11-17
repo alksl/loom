@@ -65,7 +65,7 @@ fn loomd_call(dir: &Path, method: &str, params: Value) -> Value {
 /// `loom mcp` in `cwd`, finding loomd at `<dir>/loomd.sock`.
 struct Bridge {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     lines: mpsc::Receiver<Value>,
     next_id: u64,
 }
@@ -103,7 +103,7 @@ impl Bridge {
         });
         Bridge {
             child,
-            stdin,
+            stdin: Some(stdin),
             lines,
             next_id: 0,
         }
@@ -132,6 +132,8 @@ impl Bridge {
 
     fn send(&mut self, message: Value) {
         self.stdin
+            .as_mut()
+            .expect("stdin is open")
             .write_all(format!("{message}\n").as_bytes())
             .unwrap();
     }
@@ -167,6 +169,35 @@ impl Bridge {
         let message = self.lines.recv_timeout(WAIT).expect("no notification");
         assert!(message.get("id").is_none(), "not a notification: {message}");
         message
+    }
+
+    /// Closes stdin, as Claude Code does when the session ends, and waits for a clean exit.
+    fn close(&mut self) {
+        self.stdin = None;
+        self.wait_for_exit();
+    }
+
+    /// Sends `signal` by name, as Claude Code may stop a server, and waits for a clean exit.
+    fn kill(&mut self, signal: &str) {
+        let pid = self.child.id().to_string();
+        let status = Command::new("kill")
+            .args(["-s", signal, &pid])
+            .status()
+            .unwrap();
+        assert!(status.success(), "kill -s {signal} {pid}");
+        self.wait_for_exit();
+    }
+
+    fn wait_for_exit(&mut self) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                assert!(status.success(), "loom mcp exited with {status}");
+                return;
+            }
+            assert!(Instant::now() < deadline, "loom mcp kept running");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn no_notification(&mut self) {
@@ -253,6 +284,23 @@ fn mcp_lists_the_tools_and_each_forwards_to_loomd() {
         "notes_list",
         "notes_refresh",
         "notes_unfollow",
+        "plan_add",
+        "plan_archive",
+        "plan_complete",
+        "plan_expand",
+        "plan_get",
+        "plan_start",
+        "plans_list",
+        "task_add",
+        "task_claim",
+        "task_done",
+        "task_get",
+        "task_release",
+        "task_reply",
+        "task_set",
+        "tasks_follow",
+        "tasks_list",
+        "tasks_unfollow",
     ];
     assert_eq!(names, BTreeSet::from(expected));
 
@@ -500,4 +548,341 @@ fn mcp_refuses_to_follow_a_directory_outside_any_worktree() {
         bridge.ok("notes_unfollow", json!({"worktree": shop})),
         json!([])
     );
+}
+
+#[test]
+fn mcp_task_tools_forward_to_loomd_as_claude() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop.join("lib"));
+    let mut rival = Bridge::start(dir.path(), &shop);
+
+    let added = bridge.ok(
+        "task_add",
+        json!({"title": "Fix the cart", "body": "It drops discounts.\n", "category": "bug",
+               "tags": ["cart"], "priority": "high"}),
+    );
+    let id = added["id"].as_str().unwrap();
+    assert_eq!(added["triage"], json!({"by": "claude", "confidence": null}));
+    assert_eq!(added["priority"], "high");
+    let untriaged = bridge.ok("task_add", json!({"title": "Write the docs"}));
+    assert_eq!(untriaged["needs_triage"], true);
+
+    let listed = bridge.ok("tasks_list", json!({"needs_triage": true}));
+    assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed[0]["id"], untriaged["id"]);
+    assert_eq!(
+        bridge.ok("task_get", json!({"id": id}))["body"],
+        "It drops discounts.\n"
+    );
+
+    let triaged = bridge.ok(
+        "task_set",
+        json!({"id": untriaged["id"], "category": "docs"}),
+    );
+    assert_eq!(triaged["triage"]["by"], "claude");
+    assert_eq!(triaged["locked"], json!(["category"]));
+
+    let claimed = bridge.ok("task_claim", json!({"id": id}));
+    let by = claimed["claimed_by"].as_str().unwrap();
+    assert!(by.starts_with("claude-"), "{by}");
+    assert!(by.ends_with(&format!("@{}", shop.display())), "{by}");
+    assert_eq!(claimed["status"], "doing");
+    assert_eq!(bridge.ok("task_claim", json!({"id": id}))["claimed_by"], by);
+
+    let taken = rival.tool("task_claim", json!({"id": id})).unwrap_err();
+    assert!(taken.contains(by), "{taken}");
+    let refused = rival.tool("task_release", json!({"id": id})).unwrap_err();
+    assert!(refused.contains(by), "{refused}");
+    let released = bridge.ok("task_release", json!({"id": id}));
+    assert_eq!(released["claimed_by"], Value::Null);
+    assert_eq!(released["status"], "open");
+
+    let replied = bridge.ok("task_reply", json!({"id": id, "body": "Staged a fix."}));
+    assert_eq!(replied["replies"][0]["author"], "claude");
+    assert_eq!(replied["replies"][0]["body"], "Staged a fix.");
+    let done = bridge.ok("task_done", json!({"id": id}));
+    assert_eq!(done["status"], "done");
+    assert_eq!(
+        bridge.ok("tasks_list", json!({"status": ["done"]}))[0]["id"],
+        id
+    );
+}
+
+#[test]
+fn mcp_plan_tools_run_a_plan_from_proposal_to_archived_doc() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+
+    let added = bridge.ok(
+        "plan_add",
+        json!({"slug": "cart-fix", "title": "Fix the cart", "body": "Why.\n",
+               "repos": ["acme/shop"], "steps": [{"title": "Contract"},
+                                                 {"title": "Code", "category": "bug"}]}),
+    );
+    assert_eq!(added["status"], "proposed");
+    let code = added["tree"][1]["id"].as_str().unwrap().to_owned();
+    assert_eq!(added["tree"][1]["triage"]["by"], "claude", "{added}");
+    let error = bridge.tool("task_claim", json!({"id": code})).unwrap_err();
+    assert!(error.contains("not in progress"), "{error}");
+
+    let expanded = bridge.ok(
+        "plan_expand",
+        json!({"slug": "cart-fix", "parent": code, "steps": [{"title": "Tests"}]}),
+    );
+    let tests = expanded["tree"][1]["children"][0]["id"].clone();
+    assert_eq!(bridge.ok("plans_list", json!({}))[0]["slug"], "cart-fix");
+    assert_eq!(
+        bridge.ok("plan_get", json!({"slug": "cart-fix"}))["body"],
+        "Why.\n"
+    );
+
+    assert_eq!(
+        bridge.ok("plan_start", json!({"slug": "cart-fix"}))["status"],
+        "in_progress"
+    );
+    bridge.ok("task_claim", json!({"id": tests}));
+    for step in [added["tree"][0]["id"].clone(), json!(code), tests] {
+        bridge.ok("task_done", json!({"id": step}));
+    }
+    assert_eq!(
+        bridge.ok("plan_complete", json!({"slug": "cart-fix"}))["status"],
+        "completed"
+    );
+
+    let archived = bridge.ok(
+        "plan_archive",
+        json!({"slug": "cart-fix", "body": "# Cart fix\n\nDone.\n"}),
+    );
+    assert_eq!(archived["status"], "archived");
+    let doc = dir.path().join("vault/docs/cart-fix.md");
+    assert_eq!(
+        std::fs::read_to_string(doc).unwrap(),
+        "# Cart fix\n\nDone.\n"
+    );
+    assert_eq!(bridge.ok("plans_list", json!({})), json!([]));
+    let listed = bridge.ok("plans_list", json!({"status": ["archived"]}));
+    assert_eq!(listed[0]["slug"], "cart-fix", "{listed}");
+}
+
+#[test]
+fn mcp_releases_its_own_claims_when_the_session_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    let mut other = Bridge::start(dir.path(), &shop);
+    let mine = bridge.ok("task_add", json!({"title": "Mine"}));
+    let theirs = other.ok("task_add", json!({"title": "Theirs"}));
+    bridge.ok("task_claim", json!({"id": mine["id"]}));
+    let held = other.ok("task_claim", json!({"id": theirs["id"]}));
+
+    bridge.close();
+
+    let mine = loomd_call(dir.path(), "task.get", json!({"id": mine["id"]}));
+    assert_eq!(mine["claimed_by"], Value::Null, "{mine}");
+    assert_eq!(mine["status"], "open");
+    let theirs = loomd_call(dir.path(), "task.get", json!({"id": theirs["id"]}));
+    assert_eq!(theirs["claimed_by"], held["claimed_by"]);
+}
+
+#[test]
+fn mcp_releases_its_own_claims_when_stopped_by_sigint_or_sigterm() {
+    for signal in ["INT", "TERM"] {
+        let dir = tempfile::tempdir().unwrap();
+        let _daemon = Daemon::start(dir.path());
+        let shop = repo(dir.path(), "shop");
+        let mut bridge = Bridge::start(dir.path(), &shop);
+        let task = bridge.ok("task_add", json!({"title": "Mine"}));
+        bridge.ok("task_claim", json!({"id": task["id"]}));
+
+        bridge.kill(signal);
+
+        let task = loomd_call(dir.path(), "task.get", json!({"id": task["id"]}));
+        assert_eq!(task["claimed_by"], Value::Null, "SIG{signal}: {task}");
+    }
+}
+
+fn task_add(dir: &Path, params: Value) -> Value {
+    loomd_call(dir, "task.add", params)
+}
+
+#[test]
+fn mcp_tasks_follow_needs_triage_pushes_each_task_that_needs_it_until_unfollowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+
+    task_add(dir.path(), json!({"title": "Unheard", "worktree": shop}));
+    bridge.no_notification();
+
+    let followed = bridge.ok("tasks_follow", json!({"needs_triage": true}));
+    assert_eq!(followed, json!([{"needs_triage": true}]));
+    task_add(dir.path(), json!({"title": "Sorted", "category": "ci"}));
+    bridge.no_notification();
+    let task = task_add(
+        dir.path(),
+        json!({"title": "Cart is slow", "body": "Since Monday.\n", "tags": ["perf"]}),
+    );
+
+    let notification = bridge.notification();
+    assert_eq!(notification["method"], "notifications/claude/channel");
+    let params = &notification["params"];
+    assert_eq!(
+        params["meta"],
+        json!({"kind": "task", "event": "needs_triage", "id": task["id"]})
+    );
+    let content = params["content"].as_str().unwrap();
+    for part in [
+        task["id"].as_str().unwrap(),
+        "needs triage",
+        "Cart is slow",
+        "perf",
+        "Since Monday.",
+    ] {
+        assert!(content.contains(part), "{part} missing from {content}");
+    }
+    bridge.no_notification();
+
+    assert_eq!(
+        bridge.ok("tasks_unfollow", json!({"needs_triage": true})),
+        json!([])
+    );
+    task_add(dir.path(), json!({"title": "Unheard again"}));
+    bridge.no_notification();
+    assert!(bridge.tool("tasks_follow", json!({})).is_err());
+}
+
+#[test]
+fn mcp_tasks_follow_category_pushes_tasks_added_or_triaged_into_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+
+    let followed = bridge.ok("tasks_follow", json!({"category": "review"}));
+    assert_eq!(followed, json!([{"category": "review"}]));
+    task_add(
+        dir.path(),
+        json!({"title": "Build broke", "category": "ci"}),
+    );
+    bridge.no_notification();
+
+    let added = task_add(
+        dir.path(),
+        json!({"title": "Review shop#412", "category": "review"}),
+    );
+    let params = bridge.notification()["params"].clone();
+    assert_eq!(
+        params["meta"],
+        json!({"kind": "task", "event": "added", "id": added["id"], "category": "review"})
+    );
+    assert!(
+        params["content"]
+            .as_str()
+            .unwrap()
+            .contains("Review shop#412"),
+        "{params}"
+    );
+
+    let later = task_add(dir.path(), json!({"title": "Review shop#413"}));
+    bridge.no_notification();
+    loomd_call(
+        dir.path(),
+        "task.set",
+        json!({"id": later["id"], "category": "review"}),
+    );
+    let params = bridge.notification()["params"].clone();
+    assert_eq!(params["meta"]["id"], later["id"], "{params}");
+    assert_eq!(params["meta"]["event"], "changed", "{params}");
+    assert!(
+        params["content"]
+            .as_str()
+            .unwrap()
+            .contains("Review shop#413"),
+        "{params}"
+    );
+    loomd_call(
+        dir.path(),
+        "task.set",
+        json!({"id": later["id"], "priority": "high"}),
+    );
+    bridge.no_notification();
+}
+
+#[test]
+fn mcp_tasks_follow_plan_pushes_each_step_change_and_when_the_plan_is_completable() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut dispatcher = Bridge::start(dir.path(), &shop);
+    let mut worker = Bridge::start(dir.path(), &shop);
+    let plan = loomd_call(
+        dir.path(),
+        "plan.add",
+        json!({"slug": "cart-fix", "title": "Fix the cart",
+               "steps": [{"title": "Contract"}, {"title": "Code"}]}),
+    );
+    loomd_call(
+        dir.path(),
+        "plan.add",
+        json!({"slug": "other", "title": "Other", "steps": [{"title": "Elsewhere"}]}),
+    );
+    loomd_call(dir.path(), "plan.start", json!({"slug": "cart-fix"}));
+    loomd_call(dir.path(), "plan.start", json!({"slug": "other"}));
+    let contract = plan["tree"][0]["id"].clone();
+    let code = plan["tree"][1]["id"].clone();
+
+    let followed = dispatcher.ok("tasks_follow", json!({"plan": "cart-fix"}));
+    assert_eq!(followed, json!([{"plan": "cart-fix"}]));
+    let elsewhere =
+        loomd_call(dir.path(), "plan.get", json!({"slug": "other"}))["tree"][0]["id"].clone();
+    worker.ok("task_claim", json!({"id": elsewhere}));
+    dispatcher.no_notification();
+
+    let claimed = worker.ok("task_claim", json!({"id": code}));
+    let params = dispatcher.notification()["params"].clone();
+    let meta = &params["meta"];
+    assert_eq!(meta["kind"], "task", "{params}");
+    assert_eq!(meta["event"], "changed", "{params}");
+    assert_eq!(meta["id"], code, "{params}");
+    assert_eq!(meta["plan"], "cart-fix", "{params}");
+    assert_eq!(meta["status"], "doing", "{params}");
+    let content = params["content"].as_str().unwrap();
+    for part in [
+        "Code",
+        "cart-fix",
+        "doing",
+        claimed["claimed_by"].as_str().unwrap(),
+    ] {
+        assert!(content.contains(part), "{part} missing from {content}");
+    }
+    dispatcher.no_notification();
+
+    worker.ok("task_set", json!({"id": code, "blocked_by": [contract]}));
+    let content = dispatcher.notification()["params"]["content"].clone();
+    assert!(content.as_str().unwrap().contains("blocked"), "{content}");
+
+    worker.ok("task_done", json!({"id": contract}));
+    assert_eq!(dispatcher.notification()["params"]["meta"]["id"], contract);
+    dispatcher.no_notification();
+    worker.ok("task_done", json!({"id": code}));
+    assert_eq!(dispatcher.notification()["params"]["meta"]["id"], code);
+    let params = dispatcher.notification()["params"].clone();
+    assert_eq!(
+        params["meta"],
+        json!({"kind": "plan", "event": "completable", "slug": "cart-fix"})
+    );
+    assert!(
+        params["content"]
+            .as_str()
+            .unwrap()
+            .contains("plan_complete"),
+        "{params}"
+    );
+    dispatcher.no_notification();
 }

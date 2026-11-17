@@ -9,8 +9,8 @@ Responses on one connection come in request order. An event caused by a request 
 subscriber on that connection before the request's response does.
 
 Tasks and plans (everything below that names `task.*`, `plan.*` or `categories.toml`) are loom
-v2, [`.plans/2026-11-15-loom-tasks.md`](.plans/2026-11-15-loom-tasks.md). loomd serves them; the CLI
-and `loom mcp` don't reach them yet.
+v2, [`.plans/2026-11-15-loom-tasks.md`](.plans/2026-11-15-loom-tasks.md), and the `loom` CLI and
+`loom mcp` reach them as well as notes.
 
 ## The vault
 

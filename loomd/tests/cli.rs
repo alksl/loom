@@ -1,6 +1,7 @@
 //! Runs the real `loom` CLI against the real `loomd` on a temp socket, vault and database, from
 //! inside a temp git repo.
 
+use std::io::Write as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -68,6 +69,24 @@ impl Daemon {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// `loom` run in `cwd` with `input` on its stdin.
+    fn loom_stdin(&self, cwd: &Path, args: &[&str], input: &str) -> Output {
+        let mut child = loom(cwd, args)
+            .env("LOOM_SOCKET", &self.socket)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
     }
 
     fn json(&self, cwd: &Path, args: &[&str]) -> Value {
@@ -326,4 +345,255 @@ fn cli_names_the_socket_it_cannot_reach() {
         "{}",
         stderr(&out)
     );
+}
+
+fn stdout_json(out: &Output) -> Value {
+    assert!(out.status.success(), "{}", stderr(out));
+    serde_json::from_slice(&out.stdout).expect("prints JSON")
+}
+
+#[test]
+fn cli_task_upsert_reads_params_on_stdin_and_prints_the_result_as_json() {
+    let daemon = Daemon::start();
+    let repo = Repo::new();
+    let params = r#"{"source": "github", "external_id": "9001", "title": "Review shop#412",
+                     "upstream": "open", "category": "review", "tags": ["review_requested"]}"#;
+
+    let first = stdout_json(&daemon.loom_stdin(&repo.path, &["task", "upsert"], params));
+    let again = stdout_json(&daemon.loom_stdin(&repo.path, &["task", "upsert"], params));
+
+    assert_eq!(first["created"], true, "{first}");
+    assert_eq!(first["task"]["title"], "Review shop#412");
+    assert_eq!(first["task"]["triage"]["by"], "rule");
+    assert_eq!(again["created"], false, "{again}");
+    assert_eq!(again["changed"], json!([]));
+    assert_eq!(again["task"]["id"], first["task"]["id"]);
+
+    let out = daemon.loom_stdin(&repo.path, &["task", "upsert"], "not json");
+    assert!(!out.status.success());
+    let out = daemon.loom_stdin(&repo.path, &["task", "upsert"], r#"{"title": "x"}"#);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("source"), "{}", stderr(&out));
+}
+
+#[test]
+fn cli_task_commands_add_list_set_claim_release_reply_and_finish_a_task() {
+    let daemon = Daemon::start();
+    let repo = Repo::new();
+    let cwd = &repo.path;
+
+    let added = daemon.json(
+        cwd,
+        &[
+            "task",
+            "add",
+            "Fix the cart",
+            "-m",
+            "It drops discounts.",
+            "--category",
+            "bug",
+            "--priority",
+            "high",
+            "--tag",
+            "cart",
+            "--tag",
+            "money",
+        ],
+    );
+    let id = added["id"].as_str().unwrap();
+    assert_eq!(added["body"], "It drops discounts.\n");
+    assert_eq!(added["category"], "bug");
+    assert_eq!(added["triage"]["by"], "person");
+    assert_eq!(added["priority"], "high");
+    assert_eq!(added["tags"], json!(["cart", "money"]));
+    let other = daemon.json(cwd, &["task", "add", "Write the docs"]);
+
+    let listed = daemon.ok(cwd, &["task", "list"]);
+    let lines: Vec<&str> = listed.lines().collect();
+    assert_eq!(lines.len(), 2, "{listed}");
+    for part in [id, "open", "bug", "Fix the cart"] {
+        assert!(lines[0].contains(part), "{part} missing from {listed}");
+    }
+    let bugs = daemon.json(cwd, &["task", "list", "--category", "bug"]);
+    assert_eq!(bugs.as_array().unwrap().len(), 1, "{bugs}");
+    let untriaged = daemon.json(cwd, &["task", "list", "--needs-triage"]);
+    assert_eq!(untriaged[0]["id"], other["id"], "{untriaged}");
+
+    let set = daemon.json(cwd, &["task", "set", id, "--title", "Fix the cart total"]);
+    assert_eq!(set["title"], "Fix the cart total");
+    assert_eq!(set["category"], "bug");
+
+    let claimed = daemon.json(cwd, &["task", "claim", id, "--by", "me@/src/shop"]);
+    assert_eq!(claimed["claimed_by"], "me@/src/shop");
+    assert_eq!(claimed["status"], "doing");
+    let out = daemon.loom(cwd, &["task", "claim", id, "--by", "you@/src/shop"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("me@/src/shop"), "{}", stderr(&out));
+    let doing = daemon.json(cwd, &["task", "list", "--status", "doing"]);
+    assert_eq!(doing.as_array().unwrap().len(), 1, "{doing}");
+    let released = daemon.json(cwd, &["task", "release", id]);
+    assert_eq!(released["claimed_by"], Value::Null);
+    assert_eq!(released["status"], "open");
+
+    let replied = daemon.json(
+        cwd,
+        &["task", "reply", id, "-m", "Staged.", "--author", "anton"],
+    );
+    assert_eq!(replied["replies"][0]["author"], "anton");
+    assert_eq!(replied["replies"][0]["body"], "Staged.");
+
+    let done = daemon.ok(cwd, &["task", "done", id]);
+    assert!(done.contains("done"), "{done}");
+    let shown = daemon.ok(cwd, &["task", "show", id]);
+    for part in [
+        id,
+        "done",
+        "Fix the cart total",
+        "It drops discounts.",
+        "anton",
+        "Staged.",
+    ] {
+        assert!(shown.contains(part), "{part} missing from {shown}");
+    }
+    assert_eq!(daemon.json(cwd, &["task", "show", id])["status"], "done");
+    let open = daemon.json(cwd, &["task", "list"]);
+    assert_eq!(open.as_array().unwrap().len(), 1, "{open}");
+    let all = daemon.json(
+        cwd,
+        &["task", "list", "--status", "open", "--status", "done"],
+    );
+    assert_eq!(all.as_array().unwrap().len(), 2, "{all}");
+}
+
+#[test]
+fn cli_plan_commands_run_a_plan_from_proposal_to_archived_doc() {
+    let daemon = Daemon::start();
+    let repo = Repo::new();
+    let cwd = &repo.path;
+
+    let added = daemon.json(
+        cwd,
+        &[
+            "plan",
+            "add",
+            "cart-fix",
+            "Fix the cart",
+            "-m",
+            "Why.",
+            "--repo",
+            "acme/shop",
+            "--step",
+            "Contract",
+            "--step",
+            "Code",
+        ],
+    );
+    assert_eq!(added["status"], "proposed");
+    assert_eq!(added["repos"], json!(["acme/shop"]));
+    let tree = added["tree"].as_array().unwrap();
+    assert_eq!(tree.len(), 2, "{added}");
+    let code = tree[1]["id"].as_str().unwrap();
+
+    let expanded = daemon.json(
+        cwd,
+        &[
+            "plan", "expand", "cart-fix", "--parent", code, "--step", "Tests",
+        ],
+    );
+    let tests = expanded["tree"][1]["children"][0]["id"].as_str().unwrap();
+    let set = daemon.json(
+        cwd,
+        &["plan", "set", "cart-fix", "--title", "Fix the cart total"],
+    );
+    assert_eq!(set["title"], "Fix the cart total");
+
+    let listed = daemon.ok(cwd, &["plan", "list"]);
+    for part in ["cart-fix", "proposed", "Fix the cart total"] {
+        assert!(listed.contains(part), "{part} missing from {listed}");
+    }
+    let shown = daemon.ok(cwd, &["plan", "show", "cart-fix"]);
+    for part in ["Why.", "Contract", "Code", "Tests", tests] {
+        assert!(shown.contains(part), "{part} missing from {shown}");
+    }
+
+    assert_eq!(
+        daemon.json(cwd, &["plan", "start", "cart-fix"])["status"],
+        "in_progress"
+    );
+    for step in [tree[0]["id"].as_str().unwrap(), code, tests] {
+        daemon.ok(cwd, &["task", "done", step]);
+    }
+    let completed = daemon.json(cwd, &["plan", "complete", "cart-fix"]);
+    assert_eq!(completed["status"], "completed");
+
+    let out = daemon.loom_stdin(
+        cwd,
+        &["plan", "archive", "cart-fix"],
+        "# Cart fix\n\nDone.\n",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let doc = daemon.vault().join("docs/cart-fix.md");
+    assert_eq!(
+        std::fs::read_to_string(doc).unwrap(),
+        "# Cart fix\n\nDone.\n"
+    );
+    assert_eq!(daemon.json(cwd, &["plan", "list"]), json!([]));
+    let archived = daemon.json(cwd, &["plan", "list", "--status", "archived"]);
+    assert_eq!(archived[0]["slug"], "cart-fix", "{archived}");
+}
+
+#[test]
+fn cli_github_source_upserts_one_task_per_thread_into_a_real_loomd() {
+    let daemon = Daemon::start();
+    let repo = Repo::new();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sources/github");
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::os::unix::fs::symlink(source.join("testdata/bin/gh"), bin.join("gh")).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_loom"), bin.join("loom")).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let expected = std::fs::read_to_string(source.join("testdata/upserts.jsonl")).unwrap();
+
+    for _ in 0..2 {
+        let out = Command::new(source.join("loom-github"))
+            .current_dir(&repo.path)
+            .env("PATH", &path)
+            .env("HOME", tmp.path())
+            .env("XDG_STATE_HOME", tmp.path().join("state"))
+            .env("LOOM_SOCKET", &daemon.socket)
+            .env("LOOM_GITHUB_ORGS", "other-org ACME")
+            .env("GH_STUB_LOG", tmp.path().join("gh.log"))
+            .env("GH_STUB_API", source.join("testdata/api"))
+            .env(
+                "GH_STUB_NOTIFICATIONS",
+                source.join("testdata/notifications.json"),
+            )
+            .env_remove("LOOM_GITHUB_STATE")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "loom-github: {}", stderr(&out));
+    }
+
+    let tasks = daemon.json(
+        &repo.path,
+        &[
+            "task", "list", "--source", "github", "--status", "open", "--status", "done",
+        ],
+    );
+    let ids: Vec<&str> = tasks
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["external_id"].as_str().unwrap())
+        .collect();
+    let mut wanted: Vec<String> = expected
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["external_id"].to_string())
+        .map(|id| id.trim_matches('"').to_owned())
+        .collect();
+    let mut got: Vec<String> = ids.iter().map(|id| (*id).to_owned()).collect();
+    wanted.sort();
+    got.sort();
+    assert_eq!(got, wanted);
 }

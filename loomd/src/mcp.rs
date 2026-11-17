@@ -1,14 +1,15 @@
 //! `loom mcp`: the stdio MCP server Claude spawns per session, bridging to loomd.
 //!
-//! It keeps no state beyond its loomd connection and the worktrees the session follows. Tools
-//! forward to protocol methods. The bridge subscribes to every note, and a `note.added` event for
-//! a note in the session's worktree, or in one it follows, becomes a `notifications/claude/channel`
-//! notification. When loomd is down, tools fail naming the socket and the next call reconnects.
+//! It keeps no state beyond its loomd connection, the name it claims tasks as, and what the session
+//! follows. Tools forward to protocol methods. The bridge subscribes to every event, and pushes as
+//! a `notifications/claude/channel` notification each new note in the session's worktree or one
+//! it follows, and each task event in a task stream it follows. When loomd is down, tools fail
+//! naming the socket and the next call reconnects.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -20,6 +21,7 @@ use rmcp::service::{Peer, RoleServer};
 use rmcp::{ErrorData, ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::signal::unix::{SignalKind, signal};
 
 use crate::anchor;
 use crate::client::Client;
@@ -30,11 +32,13 @@ use crate::paths;
 /// Serves MCP on stdin and stdout until the client goes away.
 pub fn run(socket: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Runtime::new()?;
+    let cwd = std::env::current_dir()?;
     let bridge = Bridge {
         inner: Arc::new(Inner {
             socket: paths::socket(socket).map_err(|e| e.to_string()),
-            cwd: std::env::current_dir()?,
-            followed: Arc::new(Mutex::new(BTreeSet::new())),
+            session: session(&cwd),
+            cwd,
+            followed: Arc::new(Mutex::new(Follows::default())),
             conn: Mutex::new(None),
             peer: OnceLock::new(),
             runtime: runtime.handle().clone(),
@@ -44,16 +48,36 @@ pub fn run(socket: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
     // Subscribe before the handshake, so a note added just after it is not missed. A failure is
     // reported by the first tool call instead.
     let _ = bridge.inner.client();
-    runtime.block_on(async {
+    let served = runtime.block_on(async {
+        // Installed before the handshake, so a client that stops the server with SIGINT or
+        // SIGTERM instead of closing stdin still gets its claims released.
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
         let service = bridge.clone().serve(rmcp::transport::stdio()).await?;
         let _ = bridge.inner.peer.set(service.peer().clone());
         let current = lock(&bridge.inner.conn).clone();
         if let Some(client) = current {
             bridge.inner.forward(&client);
         }
-        service.waiting().await?;
-        Ok(())
-    })
+        tokio::select! {
+            waited = service.waiting() => { waited?; }
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    });
+    bridge.inner.release_claims();
+    // After a signal the stdin reader is still blocked in a read, and a plain drop would wait on it.
+    runtime.shutdown_background();
+    served
+}
+
+/// `claude-<a fresh ULID>@<the cwd's worktree top>`, the `by` of this session's claims.
+fn session(cwd: &Path) -> String {
+    let place = repo::info(cwd)
+        .map(|info| info.worktree)
+        .unwrap_or_else(|_| cwd.to_owned());
+    format!("claude-{}@{}", ulid::Ulid::generate(), place.display())
 }
 
 #[derive(Clone)]
@@ -65,12 +89,45 @@ pub struct Bridge {
 struct Inner {
     socket: Result<PathBuf, String>,
     cwd: PathBuf,
-    /// The worktree tops, besides the cwd's, whose new notes this session is pushed.
-    followed: Arc<Mutex<BTreeSet<PathBuf>>>,
+    /// The `by` this session claims tasks as.
+    session: String,
+    followed: Arc<Mutex<Follows>>,
     conn: Mutex<Option<Arc<Client>>>,
     /// Set once the MCP handshake is done; events are forwarded only after that.
     peer: OnceLock<Peer<RoleServer>>,
     runtime: tokio::runtime::Handle,
+}
+
+/// What the session is pushed besides its own worktree's new notes.
+#[derive(Default)]
+struct Follows {
+    /// The worktree tops, besides the cwd's, whose new notes this session is pushed.
+    worktrees: BTreeSet<PathBuf>,
+    tasks: BTreeSet<Stream>,
+}
+
+/// A task stream `tasks_follow` subscribes to.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Stream {
+    NeedsTriage,
+    Category(String),
+    Plan(String),
+}
+
+impl Stream {
+    fn json(&self) -> Value {
+        match self {
+            Stream::NeedsTriage => json!({"needs_triage": true}),
+            Stream::Category(category) => json!({"category": category}),
+            Stream::Plan(plan) => json!({"plan": plan}),
+        }
+    }
+}
+
+impl Follows {
+    fn tasks_json(&self) -> Value {
+        Value::Array(self.tasks.iter().map(Stream::json).collect())
+    }
 }
 
 impl Inner {
@@ -96,9 +153,9 @@ impl Inner {
             .map_err(|e| e.to_string())
     }
 
-    /// Turns `client`'s `note.added` events in the cwd's worktree or a followed one into channel
-    /// notifications, once there is a peer.
-    fn forward(&self, client: &Client) {
+    /// Turns `client`'s events into channel notifications, once there is a peer: new notes in the
+    /// cwd's worktree or a followed one, and events in a followed task stream.
+    fn forward(&self, client: &Arc<Client>) {
         let Some(peer) = self.peer.get().cloned() else {
             return;
         };
@@ -108,21 +165,17 @@ impl Inner {
         let runtime = self.runtime.clone();
         let cwd = self.cwd.clone();
         let followed = Arc::clone(&self.followed);
+        // Weak, so a connection loomd has dropped is not kept open by its own reader.
+        let client = Arc::downgrade(client);
         std::thread::spawn(move || {
             for event in events {
-                if event["method"] != "note.added" {
-                    continue;
-                }
-                let note = &event["params"];
-                let worktree = Path::new(note["repo"]["worktree"].as_str().unwrap_or_default());
-                let from = if cwd.starts_with(worktree) {
-                    None
-                } else if lock(&followed).contains(worktree) {
-                    Some(worktree)
+                let pushed = if event["method"] == "note.added" {
+                    note_push(&event["params"], &cwd, &followed)
                 } else {
-                    continue;
+                    task_push(&event, &followed, &client)
                 };
-                let notification = ServerNotification::CustomNotification(channel(note, from));
+                let Some(pushed) = pushed else { continue };
+                let notification = ServerNotification::CustomNotification(pushed);
                 if runtime
                     .block_on(peer.send_notification(notification))
                     .is_err()
@@ -133,12 +186,205 @@ impl Inner {
         });
     }
 
+    /// Releases every task this session holds, as it ends.
+    fn release_claims(&self) {
+        let Ok(held) = self.call("task.list", json!({"claimed_by": self.session})) else {
+            return;
+        };
+        for task in held.as_array().into_iter().flatten() {
+            let _ = self.call(
+                "task.release",
+                json!({"id": task["id"], "by": self.session}),
+            );
+        }
+    }
+
     /// The top of the worktree containing `dir`, or the cwd's when `dir` is `None`.
     fn worktree(&self, dir: Option<&Path>) -> Result<PathBuf, String> {
         repo::info(dir.unwrap_or(&self.cwd))
             .map(|info| info.worktree)
             .map_err(|e| e.to_string())
     }
+}
+
+/// The channel notification for a new note in the cwd's worktree or a followed one.
+fn note_push(note: &Value, cwd: &Path, followed: &Mutex<Follows>) -> Option<CustomNotification> {
+    let worktree = Path::new(note["repo"]["worktree"].as_str().unwrap_or_default());
+    if cwd.starts_with(worktree) {
+        Some(channel(note, None))
+    } else if lock(followed).worktrees.contains(worktree) {
+        Some(channel(note, Some(worktree)))
+    } else {
+        None
+    }
+}
+
+/// The channel notification for a task or plan event in a stream the session follows: a task
+/// that needs triage, a task added or triaged into a followed category, a change to a step of a
+/// followed plan, or a followed plan becoming completable.
+fn task_push(
+    event: &Value,
+    followed: &Mutex<Follows>,
+    client: &Weak<Client>,
+) -> Option<CustomNotification> {
+    let params = &event["params"];
+    let follows = |stream: Stream| lock(followed).tasks.contains(&stream);
+    let get = |id: &Value| client.upgrade()?.call("task.get", json!({"id": id})).ok();
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    match event["method"].as_str()? {
+        "task.needs_triage" if follows(Stream::NeedsTriage) => {
+            let content = format!(
+                "Task {} needs triage: {}",
+                text(&params["id"]),
+                describe(params)
+            );
+            let meta = json!({"kind": "task", "event": "needs_triage", "id": params["id"]});
+            Some(push(content, meta))
+        }
+        "task.added" => {
+            let category = params["category"].as_str()?;
+            if !follows(Stream::Category(category.to_owned())) {
+                return None;
+            }
+            let content = format!(
+                "New task {} in category {category}: {}",
+                text(&params["id"]),
+                describe(params)
+            );
+            let meta = json!({"kind": "task", "event": "added", "id": params["id"],
+                              "category": category});
+            Some(push(content, meta))
+        }
+        "task.changed" => {
+            let changed: Vec<&str> = params["changed"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let gone = params["deleted"] == true || params["archived"] == true;
+            if let Some(plan) = params["plan"].as_str()
+                && follows(Stream::Plan(plan.to_owned()))
+                && (gone || !changed.is_empty())
+            {
+                return Some(step_push(
+                    params,
+                    plan,
+                    &changed,
+                    get(&params["id"]).as_ref(),
+                ));
+            }
+            if !changed.contains(&"category") {
+                return None;
+            }
+            let task = get(&params["id"])?;
+            let category = task["category"].as_str()?;
+            if !follows(Stream::Category(category.to_owned())) {
+                return None;
+            }
+            let content = format!(
+                "Task {} was triaged into category {category}: {}",
+                text(&task["id"]),
+                describe(&task)
+            );
+            let meta = json!({"kind": "task", "event": "changed", "id": task["id"],
+                              "category": category});
+            Some(push(content, meta))
+        }
+        "plan.changed" => {
+            let slug = params["slug"].as_str()?;
+            let progressed = params["changed"]
+                .as_array()
+                .is_some_and(|changed| changed.contains(&json!("progress")));
+            if params["completable"] != true || !progressed || !follows(Stream::Plan(slug.into())) {
+                return None;
+            }
+            let content = format!(
+                "Plan {slug} is completable: every step is done or dropped. Confirm it with \
+                 plan_complete, then archive it into a doc with plan_archive.\n"
+            );
+            let meta = json!({"kind": "plan", "event": "completable", "slug": slug});
+            Some(push(content, meta))
+        }
+        _ => None,
+    }
+}
+
+/// A change to a step of a followed plan: where it stands now, and what changed. `task` is the
+/// step as it is now, or `None` when it could not be read, as after a delete.
+fn step_push(
+    params: &Value,
+    plan: &str,
+    changed: &[&str],
+    task: Option<&Value>,
+) -> CustomNotification {
+    let id = params["id"].as_str().unwrap_or_default();
+    let status = params["status"].as_str().unwrap_or_default();
+    let mut content = format!("Step {id} of plan {plan}");
+    if let Some(title) = task.and_then(|task| task["title"].as_str()) {
+        content += &format!(", \"{title}\",");
+    }
+    if params["deleted"] == true {
+        content += " was deleted.\n";
+    } else if params["archived"] == true {
+        content += " was archived.\n";
+    } else {
+        content += &format!(" is {status}");
+        if let Some(by) = params["claimed_by"].as_str() {
+            content += &format!(", claimed by {by}");
+        }
+        if let Some(task) = task.filter(|task| task["blocked"] == true) {
+            let ids: Vec<&str> = task["blocked_by"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            content += &format!(", blocked by {}", ids.join(", "));
+        }
+        content += &format!(".\nChanged: {}\n", changed.join(", "));
+    }
+    let meta = json!({"kind": "task", "event": "changed", "id": id, "plan": plan,
+                      "status": status, "changed": changed.join(",")});
+    push(content, meta)
+}
+
+/// A task's title, then where it came from and how it is triaged, then its body when known.
+fn describe(task: &Value) -> String {
+    let mut out = format!("{}\n", task["title"].as_str().unwrap_or_default());
+    for field in ["source", "url", "repo", "worktree", "plan", "priority"] {
+        if let Some(value) = task[field].as_str() {
+            out += &format!("{field}: {value}\n");
+        }
+    }
+    let tags: Vec<&str> = task["tags"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if !tags.is_empty() {
+        out += &format!("tags: {}\n", tags.join(", "));
+    }
+    if let Some(category) = task["category"].as_str() {
+        let by = task["triage"]["by"].as_str().unwrap_or("unknown");
+        out += &format!("category: {category} (by {by}");
+        if let Some(confidence) = task["triage"]["confidence"].as_f64() {
+            out += &format!(", confidence {confidence}");
+        }
+        out += ")\n";
+    }
+    if let Some(body) = task["body"].as_str().filter(|body| !body.is_empty()) {
+        out += &format!("\n{body}");
+    }
+    out
+}
+
+fn push(content: String, meta: Value) -> CustomNotification {
+    CustomNotification::new(
+        "notifications/claude/channel",
+        Some(json!({"content": content, "meta": meta})),
+    )
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -190,6 +436,224 @@ struct RefreshArgs {
     worktree: Option<PathBuf>,
 }
 
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+struct TasksListArgs {
+    /// Statuses to list: open, doing, done, dropped [default: open and doing]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    category: Option<String>,
+    /// A plan's slug
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+    /// `<owner>/<name>`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repo: Option<String>,
+    /// A worktree's top, matched exactly
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worktree: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claimed_by: Option<String>,
+    /// Only tasks that need triage, or with false only those that don't
+    #[serde(skip_serializing_if = "Option::is_none")]
+    needs_triage: Option<bool>,
+    /// List archived tasks instead
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archived: Option<bool>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+struct TaskAddArgs {
+    title: String,
+    /// Markdown
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body: Option<String>,
+    /// open, doing, done or dropped [default: open]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    /// `<owner>/<name>`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repo: Option<String>,
+    /// Any directory in the task's git worktree
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worktree: Option<PathBuf>,
+    /// A name from the vault's categories.toml
+    #[serde(skip_serializing_if = "Option::is_none")]
+    category: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tags: Option<Vec<String>>,
+    /// low, normal, high or urgent [default: normal]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    priority: Option<String>,
+    /// The slug of the plan this task is a step of
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan: Option<String>,
+    /// The id of the step in the same plan this task is under
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent: Option<String>,
+    /// Ids of tasks this one waits on
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocked_by: Option<Vec<String>>,
+}
+
+/// `task_set`'s fields. A key left out keeps its value.
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+struct TaskSetArgs {
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    /// Markdown, replacing the body
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body: Option<String>,
+    /// open, doing, done or dropped; open, done and dropped clear the claim
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    /// `<owner>/<name>`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repo: Option<String>,
+    /// Any directory in the task's git worktree
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worktree: Option<PathBuf>,
+    /// A name from the vault's categories.toml; recorded as triaged by Claude
+    #[serde(skip_serializing_if = "Option::is_none")]
+    category: Option<String>,
+    /// Replaces the list
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tags: Option<Vec<String>>,
+    /// low, normal, high or urgent
+    #[serde(skip_serializing_if = "Option::is_none")]
+    priority: Option<String>,
+    /// The slug of the plan this task is a step of
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan: Option<String>,
+    /// The id of the step in the same plan this task is under
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent: Option<String>,
+    /// Ids of tasks this one waits on
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocked_by: Option<Vec<String>>,
+}
+
+/// A new step of a plan.
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+struct StepArgs {
+    title: String,
+    /// Markdown, for detail that outgrows the title
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    category: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tags: Option<Vec<String>>,
+    /// low, normal, high or urgent
+    #[serde(skip_serializing_if = "Option::is_none")]
+    priority: Option<String>,
+    /// `<owner>/<name>`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repo: Option<String>,
+    /// Any directory in the step's git worktree
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worktree: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocked_by: Option<Vec<String>>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+struct PlansListArgs {
+    /// Statuses to list: proposed, in_progress, completed, archived [default: all but archived]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<Vec<String>>,
+    /// Only plans touching this `<owner>/<name>`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repo: Option<String>,
+}
+
+/// The task streams `tasks_follow` and `tasks_unfollow` take; at least one.
+#[derive(Deserialize, schemars::JsonSchema)]
+struct TasksFollowArgs {
+    /// Tasks added with this category, or triaged into it later
+    category: Option<String>,
+    /// Every task that comes to need triage
+    #[serde(default)]
+    needs_triage: bool,
+    /// A plan's slug: each change to one of its steps, and when it becomes completable
+    plan: Option<String>,
+}
+
+impl TasksFollowArgs {
+    fn streams(self) -> Result<Vec<Stream>, String> {
+        let mut streams = Vec::new();
+        if self.needs_triage {
+            streams.push(Stream::NeedsTriage);
+        }
+        streams.extend(self.category.map(Stream::Category));
+        streams.extend(self.plan.map(Stream::Plan));
+        if streams.is_empty() {
+            return Err("name a stream: category, needs_triage or plan".to_owned());
+        }
+        Ok(streams)
+    }
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct SlugArgs {
+    slug: String,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+struct PlanAddArgs {
+    /// Lowercase words joined by hyphens, at most 64 bytes
+    slug: String,
+    title: String,
+    /// The overview, as markdown
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body: Option<String>,
+    /// The `<owner>/<name>` repos the plan touches
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repos: Option<Vec<String>>,
+    /// The absolute path its doc goes to when archived [default: the vault's docs/<slug>.md]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    doc: Option<PathBuf>,
+    /// The top-level steps, in order
+    #[serde(default, skip_serializing)]
+    steps: Vec<StepArgs>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct PlanExpandArgs {
+    slug: String,
+    /// The id of the step to add children to; the top level when left out
+    parent: Option<String>,
+    /// The new steps, in order
+    steps: Vec<StepArgs>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct PlanArchiveArgs {
+    slug: String,
+    /// The doc's markdown, distilled from the overview and the decisions in the replies
+    body: String,
+}
+
+/// `args` as params, recording a category given as Claude's triage.
+fn params(args: impl Serialize) -> Value {
+    let mut params = serde_json::to_value(args).expect("tool arguments serialize");
+    if params["category"].is_string() {
+        params["triage"] = json!({"by": "claude"});
+    }
+    params
+}
+
+fn steps(steps: Vec<StepArgs>) -> Value {
+    Value::Array(steps.into_iter().map(params).collect())
+}
+
 #[tool_router]
 impl Bridge {
     #[tool(
@@ -232,8 +696,8 @@ impl Bridge {
                 })?
                 .worktree;
             let mut followed = lock(&inner.followed);
-            followed.insert(worktree);
-            Ok(json!(*followed))
+            followed.worktrees.insert(worktree);
+            Ok(json!(followed.worktrees))
         })
         .await
     }
@@ -249,8 +713,8 @@ impl Bridge {
                 .map(|info| info.worktree)
                 .unwrap_or(args.worktree);
             let mut followed = lock(&inner.followed);
-            followed.remove(&worktree);
-            Ok(json!(*followed))
+            followed.worktrees.remove(&worktree);
+            Ok(json!(followed.worktrees))
         })
         .await
     }
@@ -296,6 +760,170 @@ impl Bridge {
         self.blocking(move |inner| {
             let worktree = inner.worktree(args.worktree.as_deref())?;
             inner.call("note.refresh", json!({"worktree": worktree}))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "List tasks, oldest first: open and doing unless `status` says otherwise. \
+                       Each filter left out matches everything."
+    )]
+    async fn tasks_list(&self, Parameters(args): Parameters<TasksListArgs>) -> ToolResult {
+        self.blocking(move |inner| inner.call("task.list", params(args)))
+            .await
+    }
+
+    #[tool(
+        description = "Push this session a task stream: tasks that come to need triage, tasks \
+                       added or triaged into a category, or the changes to a plan's steps and \
+                       its becoming completable. Returns the followed streams."
+    )]
+    async fn tasks_follow(&self, Parameters(args): Parameters<TasksFollowArgs>) -> ToolResult {
+        self.blocking(move |inner| {
+            let streams = args.streams()?;
+            let mut followed = lock(&inner.followed);
+            followed.tasks.extend(streams);
+            Ok(followed.tasks_json())
+        })
+        .await
+    }
+
+    #[tool(description = "Stop pushing this session a task stream. Returns the followed streams.")]
+    async fn tasks_unfollow(&self, Parameters(args): Parameters<TasksFollowArgs>) -> ToolResult {
+        self.blocking(move |inner| {
+            let streams = args.streams()?;
+            let mut followed = lock(&inner.followed);
+            for stream in &streams {
+                followed.tasks.remove(stream);
+            }
+            Ok(followed.tasks_json())
+        })
+        .await
+    }
+
+    #[tool(description = "Get a task, with its body and replies.")]
+    async fn task_get(&self, Parameters(args): Parameters<IdArgs>) -> ToolResult {
+        self.blocking(move |inner| inner.call("task.get", json!({"id": args.id})))
+            .await
+    }
+
+    #[tool(description = "Add a task. A category given is recorded as triaged by Claude.")]
+    async fn task_add(&self, Parameters(args): Parameters<TaskAddArgs>) -> ToolResult {
+        self.blocking(move |inner| inner.call("task.add", params(args)))
+            .await
+    }
+
+    #[tool(
+        description = "Change a task's fields: a key left out keeps its value. Setting a \
+                       category records it as triaged by Claude."
+    )]
+    async fn task_set(&self, Parameters(args): Parameters<TaskSetArgs>) -> ToolResult {
+        self.blocking(move |inner| inner.call("task.set", params(args)))
+            .await
+    }
+
+    #[tool(
+        description = "Claim a task for this session, which moves it to doing. Fails naming the \
+                       holder when someone else has claimed it."
+    )]
+    async fn task_claim(&self, Parameters(args): Parameters<IdArgs>) -> ToolResult {
+        self.blocking(move |inner| {
+            inner.call("task.claim", json!({"id": args.id, "by": inner.session}))
+        })
+        .await
+    }
+
+    #[tool(description = "Release this session's claim on a task, moving it back to open.")]
+    async fn task_release(&self, Parameters(args): Parameters<IdArgs>) -> ToolResult {
+        self.blocking(move |inner| {
+            inner.call("task.release", json!({"id": args.id, "by": inner.session}))
+        })
+        .await
+    }
+
+    #[tool(description = "Mark a task done, which clears its claim.")]
+    async fn task_done(&self, Parameters(args): Parameters<IdArgs>) -> ToolResult {
+        self.blocking(move |inner| inner.call("task.set", json!({"id": args.id, "status": "done"})))
+            .await
+    }
+
+    #[tool(description = "Append a reply from Claude to a task.")]
+    async fn task_reply(&self, Parameters(args): Parameters<ReplyArgs>) -> ToolResult {
+        self.blocking(move |inner| {
+            let params = json!({"id": args.id, "author": "claude", "body": args.body});
+            inner.call("task.reply", params)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "List plans, oldest first, with their progress: every status but archived \
+                       unless `status` says otherwise."
+    )]
+    async fn plans_list(&self, Parameters(args): Parameters<PlansListArgs>) -> ToolResult {
+        self.blocking(move |inner| inner.call("plan.list", params(args)))
+            .await
+    }
+
+    #[tool(
+        description = "Get a plan: its overview, replies, progress, and the tree of steps with \
+                       their status, claims and blockers."
+    )]
+    async fn plan_get(&self, Parameters(args): Parameters<SlugArgs>) -> ToolResult {
+        self.blocking(move |inner| inner.call("plan.get", json!({"slug": args.slug})))
+            .await
+    }
+
+    #[tool(description = "Add a proposed plan with its top-level steps.")]
+    async fn plan_add(&self, Parameters(args): Parameters<PlanAddArgs>) -> ToolResult {
+        self.blocking(move |inner| {
+            let mut params = params(&args);
+            params["steps"] = steps(args.steps);
+            inner.call("plan.add", params)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Add steps to a proposed or in-progress plan, as children of `parent` or \
+                       at the top level."
+    )]
+    async fn plan_expand(&self, Parameters(args): Parameters<PlanExpandArgs>) -> ToolResult {
+        self.blocking(move |inner| {
+            let mut params = json!({"slug": args.slug, "steps": steps(args.steps)});
+            if let Some(parent) = args.parent {
+                params["parent"] = json!(parent);
+            }
+            inner.call("plan.expand", params)
+        })
+        .await
+    }
+
+    #[tool(description = "Start a proposed plan, which makes its tasks claimable.")]
+    async fn plan_start(&self, Parameters(args): Parameters<SlugArgs>) -> ToolResult {
+        self.blocking(move |inner| inner.call("plan.start", json!({"slug": args.slug})))
+            .await
+    }
+
+    #[tool(
+        description = "Complete an in-progress plan whose tasks are all done or dropped, as its \
+                       `completable` suggests."
+    )]
+    async fn plan_complete(&self, Parameters(args): Parameters<SlugArgs>) -> ToolResult {
+        self.blocking(move |inner| inner.call("plan.complete", json!({"slug": args.slug})))
+            .await
+    }
+
+    #[tool(
+        description = "Archive a completed plan: write `body` as its doc, then move the plan \
+                       and its tasks to the archive. Returns the plan, its `doc` the path written."
+    )]
+    async fn plan_archive(&self, Parameters(args): Parameters<PlanArchiveArgs>) -> ToolResult {
+        self.blocking(move |inner| {
+            inner.call(
+                "plan.archive",
+                json!({"slug": args.slug, "body": args.body}),
+            )
         })
         .await
     }
@@ -424,10 +1052,7 @@ fn channel(note: &Value, from: Option<&Path>) -> CustomNotification {
         content += "```\n";
     }
     content += &format!("\n{}", text(&note["body"]));
-    CustomNotification::new(
-        "notifications/claude/channel",
-        Some(json!({"content": content, "meta": meta})),
-    )
+    push(content, meta)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
