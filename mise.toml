@@ -1,0 +1,3 @@
+[tasks.install]
+description = "Build and install loom from this checkout, and restart loomd"
+run = "scripts/install"

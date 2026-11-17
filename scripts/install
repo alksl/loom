@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Install loom from this checkout: binaries, systemd units, the Claude Code plugin and, when
+# sources/github/github.env exists, the GitHub source. Rerunnable.
+set -euo pipefail
+repo=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+bin=${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin
+units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
+github=$repo/sources/github
+github_env=$github/github.env
+
+# --force replaces the binaries even when the crate version has not moved.
+cargo install --locked --force --path "$repo/loomd"
+
+install -Dm 644 -t "$units" "$repo/systemd/loomd.socket" "$repo/systemd/loomd.service"
+if [[ -f $github_env ]]; then
+  lib=$HOME/.local/lib/loom-github
+  install -Dm 755 -t "$lib" "$github/loom-github"
+  install -Dm 644 -t "$lib" "$github"/*.jq
+  mkdir -p "$HOME/.local/bin"
+  ln -sf "$lib/loom-github" "$HOME/.local/bin/loom-github"
+  # The unit reads %h/.config/loom/github.env, whatever XDG_CONFIG_HOME says.
+  install -Dm 600 "$github_env" "$HOME/.config/loom/github.env"
+  install -Dm 644 -t "$units" "$github/loom-github.service" "$github/loom-github.timer"
+fi
+systemctl --user daemon-reload
+systemctl --user enable --now loomd.socket
+# Only the service restarts, so the socket keeps accepting connections meanwhile.
+systemctl --user restart loomd.service
+if [[ -f $github_env ]]; then systemctl --user enable --now loom-github.timer; fi
+
+if ! command claude plugin marketplace list --json | jq -e 'any(.name == "loom")' >/dev/null; then
+  command claude plugin marketplace add "$repo"
+fi
+if ! command claude plugin list --json | jq -e 'any(.id == "loom@loom")' >/dev/null; then
+  command claude plugin install loom@loom
+fi
+
+echo
+for name in loom loomd; do
+  found=$(command -v "$name" || echo "not on PATH")
+  echo "$name: $found"
+  [[ $found == "$bin/$name" ]] || echo "  warning: PATH finds $found before $bin/$name" >&2
+done
+echo "loomd.socket: $(systemctl --user is-active loomd.socket || true)"
+echo "loomd.service: $(systemctl --user is-active loomd.service || true)"
+echo "plugin marketplace loom: $(command claude plugin marketplace list --json \
+  | jq -r '.[] | select(.name == "loom") | .path // .installLocation // "?"')"
+if [[ -f $github_env ]]; then
+  echo "loom-github.timer: $(systemctl --user is-active loom-github.timer || true)"
+else
+  echo "GitHub source: skipped, no $github_env;" \
+    "copy github.env.example beside it, set LOOM_GITHUB_ORGS and run again"
+fi

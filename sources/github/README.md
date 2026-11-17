@@ -52,19 +52,21 @@ sources/github/loom-github             # upsert, and save the time
 sources/github/smoke-test              # run it against the fixtures with stub gh and loom
 ```
 
-With the timer, every 15 minutes:
+With the timer, every 15 minutes: copy [`github.env.example`](github.env.example) to
+`github.env` beside it, which git ignores, set `LOOM_GITHUB_ORGS`, and run `mise run install` from
+the repo root. Besides the rest of loom, that does this:
 
 ```sh
 install -Dm 755 -t ~/.local/lib/loom-github sources/github/loom-github
 install -Dm 644 -t ~/.local/lib/loom-github sources/github/*.jq
 ln -sf ~/.local/lib/loom-github/loom-github ~/.local/bin/loom-github
+install -Dm 600 sources/github/github.env ~/.config/loom/github.env
 cp sources/github/loom-github.service sources/github/loom-github.timer ~/.config/systemd/user/
-mkdir -p ~/.config/loom
-echo 'LOOM_GITHUB_ORGS="acme acme-labs"' >> ~/.config/loom/github.env
 systemctl --user daemon-reload
 systemctl --user enable --now loom-github.timer
-journalctl --user -u loom-github.service   # each run's summary and warnings
 ```
 
-The service reads its environment from `~/.config/loom/github.env`, and each run picks up edits
-to it. Add `GH_TOKEN` there too if `gh` keeps its token in a keyring the user manager can't reach.
+`journalctl --user -u loom-github.service` shows each run's summary and warnings. The service reads
+its environment from `~/.config/loom/github.env`, and each run picks up edits to it, but the next
+install replaces it with the checkout's `github.env`, so edit that one. Add `GH_TOKEN` there too if
+`gh` keeps its token in a keyring the user manager can't reach.

@@ -80,8 +80,12 @@ A variable already set keeps its value. `loom init` writes no files and starts n
 
 ## Install
 
-`cargo install --path loomd` puts `loomd` and `loom` in `~/.cargo/bin`, which has to be on the
-`PATH` Claude Code starts with, since the plugin runs `loom mcp` by name.
+`mise run install` installs everything below from this checkout, is safe to rerun, and adds the
+[GitHub source](sources/github/README.md) when `sources/github/github.env` exists. It runs
+`scripts/install`, which also works without mise.
+
+By hand, `cargo install --path loomd` puts `loomd` and `loom` in `~/.cargo/bin`, which has to be
+on the `PATH` Claude Code starts with, since the plugin runs `loom mcp` by name.
 
 The units start loomd on the first connection to the socket:
 
