@@ -37,6 +37,8 @@ enum Command {
     /// Work with plans
     #[command(subcommand)]
     Plan(PlanCommand),
+    /// Print the cwd's repo, worktree, whether it is the main worktree, and branch
+    Repo,
     /// Rebuild loomd's index from the note files
     Reindex,
     /// Serve MCP on stdio for a Claude session, bridging to loomd
@@ -312,6 +314,7 @@ fn main() -> ExitCode {
         Command::Task(TaskCommand::Upsert) => upsert(cli.socket),
         Command::Task(command) => task(cli.socket, cli.json, command),
         Command::Plan(command) => plan(cli.socket, cli.json, command),
+        Command::Repo => repo_info(cli.json),
         Command::Reindex => reindex(cli.socket, cli.json),
         Command::Mcp => loomd::mcp::run(cli.socket).map(|()| ExitCode::SUCCESS),
         Command::Init { shell } => init(cli.socket, shell),
@@ -382,6 +385,26 @@ fn note(socket: Option<PathBuf>, json: bool, command: NoteCommand) -> Result<Exi
     } else {
         ExitCode::SUCCESS
     })
+}
+
+fn repo_info(json: bool) -> Result<ExitCode> {
+    let info = repo::info(&std::env::current_dir()?)?;
+    let branch = (info.branch != "HEAD").then_some(info.branch);
+    if json {
+        print_json(&json!({
+            "repo": info.repo,
+            "worktree": info.worktree,
+            "main": info.main,
+            "branch": branch,
+        }));
+    } else {
+        let none = || "-".to_owned();
+        println!("repo: {}", info.repo.unwrap_or_else(none));
+        println!("worktree: {}", info.worktree.display());
+        println!("main: {}", info.main);
+        println!("branch: {}", branch.unwrap_or_else(none));
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn upsert(socket: Option<PathBuf>) -> Result<ExitCode> {

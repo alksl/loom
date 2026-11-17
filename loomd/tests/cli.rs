@@ -597,3 +597,82 @@ fn cli_github_source_upserts_one_task_per_thread_into_a_real_loomd() {
     got.sort();
     assert_eq!(got, wanted);
 }
+
+#[test]
+fn cli_repo_json_prints_repo_worktree_main_and_branch_without_loomd() {
+    let repo = Repo::new();
+    let socket = repo.path.join("no-such.sock");
+
+    let out = loom(&repo.lib(), &["repo", "--json"])
+        .env("LOOM_SOCKET", &socket)
+        .output()
+        .unwrap();
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stdout_json(&out),
+        json!({
+            "repo": "acme/shop",
+            "worktree": repo.path.to_str().unwrap(),
+            "main": true,
+            "branch": "feat",
+        })
+    );
+}
+
+#[test]
+fn cli_repo_in_a_linked_worktree_without_a_remote_is_not_main() {
+    let repo = Repo::new();
+    git(&repo.path, &["remote", "remove", "origin"]);
+    let linked = repo.path.parent().unwrap().join("shop-fix");
+    git(
+        &repo.path,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            linked.to_str().unwrap(),
+        ],
+    );
+
+    let out = loom(&linked, &["repo", "--json"]).output().unwrap();
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stdout_json(&out),
+        json!({
+            "repo": null,
+            "worktree": linked.to_str().unwrap(),
+            "main": false,
+            "branch": null,
+        })
+    );
+}
+
+#[test]
+fn cli_repo_prints_one_key_and_value_per_line() {
+    let repo = Repo::new();
+
+    let out = loom(&repo.path, &["repo"]).output().unwrap();
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!(
+            "repo: acme/shop\nworktree: {}\nmain: true\nbranch: feat\n",
+            repo.path.display()
+        )
+    );
+}
+
+#[test]
+fn cli_repo_outside_git_fails_with_one_line() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let out = loom(dir.path(), &["repo"]).output().unwrap();
+
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    assert_eq!(stderr(&out).lines().count(), 1, "{}", stderr(&out));
+}

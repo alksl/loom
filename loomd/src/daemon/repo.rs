@@ -24,6 +24,10 @@ pub struct Info {
     pub branch: String,
     /// The vault directory under `notes/` for this repo.
     pub slug: String,
+    /// `<owner>/<name>` from the remote, or `None` when there is no remote.
+    pub repo: Option<String>,
+    /// Whether this is the repository's main worktree rather than a linked one.
+    pub main: bool,
 }
 
 /// Reads the repo containing `path`, which may be any directory inside a worktree.
@@ -54,11 +58,14 @@ pub fn info(path: &Path) -> Result<Info> {
             .canonicalize()
             .unwrap_or_else(|_| common_dir.to_owned()),
     );
+    let main = repo.worktree().is_some_and(|w| w.is_main());
     Ok(Info {
         worktree,
+        repo: owner_name(&remote),
         remote,
         branch,
         slug,
+        main,
     })
 }
 
@@ -87,13 +94,7 @@ pub fn subject(worktree: &Path, rev: &str) -> Result<String> {
 /// A directory name for a repo: `<owner>-<name>` from its remote URL, or `local-<dir>` after the
 /// main worktree's directory when it has no remote. Every worktree of a repo shares it.
 pub fn slug(remote: &str, common_dir: &Path) -> String {
-    let segments: Vec<&str> = remote
-        .trim_end_matches('/')
-        .trim_end_matches(".git")
-        .split(['/', ':'])
-        .filter(|s| !s.is_empty())
-        .collect();
-    let name = match segments[..] {
+    let name = match segments(remote)[..] {
         [] => {
             let main = common_dir.parent().and_then(Path::file_name);
             let main = main.map(|n| n.to_string_lossy()).unwrap_or_default();
@@ -107,6 +108,23 @@ pub fn slug(remote: &str, common_dir: &Path) -> String {
             'a'..='z' | 'A'..='Z' | '0'..='9' | '.' | '_' | '-' => c,
             _ => '_',
         })
+        .collect()
+}
+
+/// `<owner>/<name>` from a remote URL in ssh, scp or https form, with or without `.git`.
+pub fn owner_name(remote: &str) -> Option<String> {
+    match segments(remote)[..] {
+        [.., owner, name] => Some(format!("{owner}/{name}")),
+        _ => None,
+    }
+}
+
+fn segments(remote: &str) -> Vec<&str> {
+    remote
+        .trim_end_matches('/')
+        .trim_end_matches(".git")
+        .split(['/', ':'])
+        .filter(|s| !s.is_empty())
         .collect()
 }
 
@@ -167,6 +185,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn owner_name_reads_ssh_and_https_remotes_with_or_without_git() {
+        for remote in [
+            "git@example.com:acme/shop.git",
+            "git@example.com:acme/shop",
+            "ssh://git@example.com/acme/shop.git/",
+            "https://example.com/acme/shop.git",
+            "https://example.com/acme/shop",
+        ] {
+            assert_eq!(owner_name(remote).as_deref(), Some("acme/shop"), "{remote}");
+        }
+        assert_eq!(owner_name(""), None);
+        assert_eq!(owner_name("shop"), None);
+    }
+
+    #[test]
     fn slug_keeps_only_safe_characters() {
         let none = Path::new("/src/x/.git");
         assert_eq!(slug("git@example.com:Ac me/sh@p.git", none), "Ac_me-sh_p");
@@ -193,6 +226,8 @@ pub(crate) mod tests {
                 remote: "git@example.com:acme/shop.git".into(),
                 branch: "feat".into(),
                 slug: "acme-shop".into(),
+                repo: Some("acme/shop".into()),
+                main: true,
             }
         );
     }
@@ -221,6 +256,7 @@ pub(crate) mod tests {
         assert_eq!(feat.slug, "local-shop");
         assert_eq!(feat.branch, "feat");
         assert_eq!(feat.worktree, linked.canonicalize().unwrap());
+        assert!(!feat.main);
     }
 
     #[test]

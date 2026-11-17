@@ -28,7 +28,10 @@ in [`PROTOCOL.md`](PROTOCOL.md). The CLI and `loom mcp` reach them, and so does 
   `task.upsert` params object as JSON on stdin and prints the result as JSON, for source scripts.
   `loom note add lib/cart.rb:39-40 -m <body>` anchors a note to those lines, and `--rev` pins it to
   a commit. `loom note inspect <path>...` prints how loom parses a note file, as JSON, without
-  loomd. `loomd/src/client.rs` is the socket client the CLI shares with `loom mcp`; one connection
+  loomd. `loom repo --json` prints the cwd's `{repo, worktree, main, branch}` without loomd, with
+  `repo` as `owner/name` and null without a remote, `branch` null when detached, and `main` true
+  only in the repository's main worktree; scripts can rely on that shape.
+  `loomd/src/client.rs` is the socket client the CLI shares with `loom mcp`; one connection
   carries responses and events.
   Anchor refresh, which relocates a note's anchor against its worktree's git history, is in
   `loomd/src/anchor.rs`.
