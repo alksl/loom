@@ -414,7 +414,7 @@ fn task_set_writes_only_the_fields_given_and_locks_status_and_category() {
         (&cleared["category"], &cleared["triage"]),
         (&Value::Null, &Value::Null)
     );
-    assert_eq!(cleared["locked"], json!(["category"]));
+    assert_eq!(cleared["locked"], json!([]), "a clear locked the category");
 
     client.ok("task.set", json!({"id": blocker["id"], "status": "done"}));
     assert_eq!(client.ok("task.get", json!({"id": id}))["blocked"], false);

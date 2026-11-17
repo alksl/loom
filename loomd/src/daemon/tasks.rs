@@ -57,7 +57,7 @@ pub(super) fn invalid(message: impl ToString) -> RpcError {
 }
 
 /// Writes `category` with its `triage`, which defaults to a person's. A category set by a person
-/// or Claude, or cleared, is locked against upserts.
+/// or Claude is locked against upserts.
 fn set_category(
     meta: &mut Frontmatter,
     categories: &Categories,
@@ -70,7 +70,6 @@ fn set_category(
         }
         meta.category = None;
         meta.triage = None;
-        lock(meta, Lockable::Category);
         return Ok(());
     };
     if !categories.accepts(&name) {
