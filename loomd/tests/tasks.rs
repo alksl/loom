@@ -677,9 +677,12 @@ fn task_list_filters_and_defaults_to_open_and_doing() {
     assert_eq!(list(&mut client, json!({"category": "ci"})), [d]);
     assert_eq!(list(&mut client, json!({"source": "github"})), [b]);
     assert_eq!(list(&mut client, json!({"claimed_by": "me"})), [d]);
+    assert_eq!(list(&mut client, json!({"claimed": true})), [d]);
+    assert_eq!(list(&mut client, json!({"claimed": false})), [a, b]);
     assert_eq!(list(&mut client, json!({"needs_triage": true})), [b]);
     assert_eq!(list(&mut client, json!({"needs_triage": false})), [a, d]);
     assert_eq!(list(&mut client, json!({"repo": "acme/shop"})), [a]);
+    assert_eq!(list(&mut client, json!({"repo": "ACME/Shop"})), [a]);
     assert_eq!(
         list(&mut client, json!({"worktree": shop.path.join(".")})),
         [a]
@@ -746,7 +749,7 @@ fn task_events_announce_adds_and_changes_with_the_fields_that_changed() {
 
     client.ok("task.claim", json!({"id": task["id"], "by": "me"}));
     let changed = json!({"id": task["id"], "file": task["file"], "worktree": shop.worktree(),
-                         "plan": null, "status": "doing", "claimed_by": "me",
+                         "repo": "acme/shop", "plan": null, "status": "doing", "claimed_by": "me",
                          "changed": ["status", "claimed_by", "claimed_at", "locked"]});
     for subscriber in [&mut in_shop, &mut everywhere] {
         let event = subscriber.event();
@@ -806,7 +809,11 @@ fn task_needs_triage_follows_the_add_or_change_that_caused_it() {
 fn task_watcher_announces_hand_edits_and_locks_a_status_changed_by_hand() {
     let daemon = Daemon::start();
     let mut client = daemon.client();
-    let task = upsert(&mut client, github("1", json!({"category": "ci"})))["task"].clone();
+    let task = upsert(
+        &mut client,
+        github("1", json!({"category": "ci", "repo": "ACME/shop"})),
+    )["task"]
+        .clone();
     client.ok("subscribe", json!({}));
 
     let text = std::fs::read_to_string(file(&task)).unwrap();
@@ -829,6 +836,7 @@ fn task_watcher_announces_hand_edits_and_locks_a_status_changed_by_hand() {
     let event = client.event();
     assert_eq!(event["method"], "task.changed");
     assert_eq!(event["params"]["deleted"], true);
+    assert_eq!(event["params"]["repo"], "ACME/shop");
     assert_eq!(event["params"]["changed"], json!([]));
     client.no_event();
     assert_eq!(
