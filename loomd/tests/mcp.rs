@@ -236,16 +236,29 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
-/// A repo `<dir>/<name>` with `lib/cart.rb` committed as "Add the cart".
+/// A repo `<dir>/<name>` whose origin is `acme/<name>`, with `lib/cart.rb` committed as "Add the
+/// cart".
 fn repo(dir: &Path, name: &str) -> PathBuf {
     let path = dir.join(name);
     std::fs::create_dir_all(path.join("lib")).unwrap();
     let path = path.canonicalize().unwrap();
     git(&path, &["init", "-q", "-b", "feat"]);
+    let remote = format!("git@example.com:acme/{name}.git");
+    git(&path, &["remote", "add", "origin", &remote]);
     std::fs::write(path.join("lib/cart.rb"), CART).unwrap();
     git(&path, &["add", "-A"]);
     git(&path, &["commit", "-q", "-m", "Add the cart"]);
     path
+}
+
+/// A linked worktree of `repo` at `<dir>/<name>`, on a new branch `name`.
+fn linked(repo: &Path, dir: &Path, name: &str) -> PathBuf {
+    let path = dir.join(name);
+    git(
+        repo,
+        &["worktree", "add", "-q", "-b", name, path.to_str().unwrap()],
+    );
+    path.canonicalize().unwrap()
 }
 
 fn add_cart_note(dir: &Path, worktree: &Path) -> Value {
@@ -885,4 +898,314 @@ fn mcp_tasks_follow_plan_pushes_each_step_change_and_when_the_plan_is_completabl
         "{params}"
     );
     dispatcher.no_notification();
+}
+
+/// The instructions a bridge started in `cwd` gives the session.
+fn instructions(dir: &Path, cwd: &Path) -> String {
+    let mut bridge = Bridge::spawn(dir, cwd);
+    let init = bridge.initialize("2025-06-18");
+    init["instructions"].as_str().unwrap_or_default().to_owned()
+}
+
+#[test]
+fn mcp_instructions_state_the_session_its_repo_and_its_worktree() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let feat = linked(&shop, dir.path(), "shop-feat");
+    let local = repo(dir.path(), "local");
+    git(&local, &["remote", "remove", "origin"]);
+    let loose = dir.path().join("loose");
+    std::fs::create_dir(&loose).unwrap();
+
+    let mut bridge = Bridge::spawn(dir.path(), &shop.join("lib"));
+    let main = bridge.initialize("2025-06-18")["instructions"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let task = bridge.ok("task_add", json!({"title": "Mine"}));
+    let claimed = bridge.ok("task_claim", json!({"id": task["id"]}));
+    assert_eq!(
+        main,
+        format!(
+            "This loom session is {}.\nRepository: acme/shop.\nWorktree: {}, the repository's \
+             main worktree.\n",
+            claimed["claimed_by"].as_str().unwrap(),
+            shop.display()
+        )
+    );
+
+    let feat_says = instructions(dir.path(), &feat);
+    assert!(
+        feat_says.contains("Repository: acme/shop.\n"),
+        "{feat_says}"
+    );
+    let line = format!(
+        "Worktree: {}, a linked worktree, not the main one.\n",
+        feat.display()
+    );
+    assert!(feat_says.contains(&line), "{feat_says}");
+
+    let local_says = instructions(dir.path(), &local);
+    assert!(local_says.contains("Repository: none.\n"), "{local_says}");
+    assert!(local_says.contains("Worktree: "), "{local_says}");
+
+    let loose_says = instructions(dir.path(), &loose);
+    assert!(loose_says.contains("Repository: none.\n"), "{loose_says}");
+    assert!(!loose_says.contains("Worktree"), "{loose_says}");
+}
+
+#[test]
+fn mcp_tasks_list_claimed_false_lists_only_unclaimed_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    let held = bridge.ok("task_add", json!({"title": "Held"}));
+    let free = bridge.ok("task_add", json!({"title": "Free"}));
+    bridge.ok("task_claim", json!({"id": held["id"]}));
+
+    let unclaimed = bridge.ok("tasks_list", json!({"claimed": false}));
+
+    assert_eq!(unclaimed.as_array().unwrap().len(), 1, "{unclaimed}");
+    assert_eq!(unclaimed[0]["id"], free["id"]);
+}
+
+#[test]
+fn mcp_tasks_follow_repo_pushes_the_repos_new_tasks_and_their_claims_once_each() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+
+    task_add(dir.path(), json!({"title": "Unheard", "repo": "acme/shop"}));
+    bridge.no_notification();
+    let followed = bridge.ok("tasks_follow", json!({"repo": true}));
+    assert_eq!(followed, json!([{"repo": "acme/shop"}]));
+    bridge.ok(
+        "tasks_follow",
+        json!({"needs_triage": true, "category": "bug"}),
+    );
+
+    task_add(
+        dir.path(),
+        json!({"title": "Elsewhere", "repo": "acme/other", "category": "ci"}),
+    );
+    bridge.no_notification();
+
+    // Needs triage too, and is still pushed once.
+    let added = task_add(
+        dir.path(),
+        json!({"title": "Cart is slow", "repo": "Acme/Shop"}),
+    );
+    let params = bridge.notification()["params"].clone();
+    assert_eq!(
+        params["meta"],
+        json!({"kind": "task", "event": "added", "id": added["id"], "repo": "Acme/Shop",
+               "needs_triage": "true"})
+    );
+    let content = params["content"].as_str().unwrap();
+    for part in ["Cart is slow", "Acme/Shop", "needs triage"] {
+        assert!(content.contains(part), "{part} missing from {content}");
+    }
+    bridge.no_notification();
+
+    // In a followed category too, and still pushed once.
+    let bug = task_add(
+        dir.path(),
+        json!({"title": "Cart drops discounts", "worktree": shop, "category": "bug"}),
+    );
+    let params = bridge.notification()["params"].clone();
+    assert_eq!(params["meta"]["id"], bug["id"], "{params}");
+    assert_eq!(params["meta"]["repo"], "acme/shop", "{params}");
+    assert!(params["meta"].get("needs_triage").is_none(), "{params}");
+    bridge.no_notification();
+
+    loomd_call(
+        dir.path(),
+        "task.set",
+        json!({"id": added["id"], "priority": "high"}),
+    );
+    bridge.no_notification();
+    let claimed = loomd_call(
+        dir.path(),
+        "task.claim",
+        json!({"id": added["id"], "by": "someone"}),
+    );
+    let params = bridge.notification()["params"].clone();
+    let meta = &params["meta"];
+    assert_eq!(meta["kind"], "task", "{params}");
+    assert_eq!(meta["event"], "changed", "{params}");
+    assert_eq!(meta["id"], added["id"], "{params}");
+    assert_eq!(meta["repo"], "Acme/Shop", "{params}");
+    assert_eq!(meta["status"], "doing", "{params}");
+    let content = params["content"].as_str().unwrap();
+    for part in ["Cart is slow", "doing", "someone"] {
+        assert!(content.contains(part), "{part} missing from {content}");
+    }
+    bridge.no_notification();
+
+    std::fs::remove_file(claimed["file"].as_str().unwrap()).unwrap();
+    let params = bridge.notification()["params"].clone();
+    assert_eq!(params["meta"]["id"], added["id"], "{params}");
+    assert!(
+        params["content"].as_str().unwrap().contains("deleted"),
+        "{params}"
+    );
+
+    let followed = bridge.ok("tasks_follow", json!({"repo": "acme/other"}));
+    assert!(
+        followed
+            .as_array()
+            .unwrap()
+            .contains(&json!({"repo": "acme/other"}))
+    );
+    let theirs = task_add(
+        dir.path(),
+        json!({"title": "Theirs", "repo": "acme/other",
+                                             "category": "ci"}),
+    );
+    assert_eq!(bridge.notification()["params"]["meta"]["id"], theirs["id"]);
+
+    let left = bridge.ok("tasks_unfollow", json!({"repo": true}));
+    assert!(
+        !left
+            .as_array()
+            .unwrap()
+            .contains(&json!({"repo": "acme/shop"}))
+    );
+    task_add(
+        dir.path(),
+        json!({"title": "Unheard again", "repo": "acme/shop",
+                                "category": "ci"}),
+    );
+    bridge.no_notification();
+}
+
+#[test]
+fn mcp_tasks_follow_own_repo_fails_without_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let local = repo(dir.path(), "local");
+    git(&local, &["remote", "remove", "origin"]);
+    let mut bridge = Bridge::start(dir.path(), &local);
+
+    let error = bridge
+        .tool("tasks_follow", json!({"repo": true}))
+        .unwrap_err();
+
+    assert!(error.contains("no repo"), "{error}");
+    assert_eq!(
+        bridge.ok("tasks_follow", json!({"repo": "acme/shop"})),
+        json!([{"repo": "acme/shop"}])
+    );
+}
+
+#[test]
+fn mcp_task_claim_asks_first_for_a_task_that_names_another_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let feat = linked(&shop, dir.path(), "shop-feat");
+    let mut bridge = Bridge::start(dir.path(), &shop.join("lib"));
+
+    let there = task_add(dir.path(), json!({"title": "There", "worktree": feat}));
+    let error = bridge
+        .tool("task_claim", json!({"id": there["id"]}))
+        .unwrap_err();
+    for part in [
+        feat.to_str().unwrap(),
+        shop.to_str().unwrap(),
+        "confirmed: true",
+    ] {
+        assert!(error.contains(part), "{part} missing from {error}");
+    }
+    let unclaimed = loomd_call(dir.path(), "task.get", json!({"id": there["id"]}));
+    assert_eq!(unclaimed["claimed_by"], Value::Null, "{unclaimed}");
+    let claimed = bridge.ok("task_claim", json!({"id": there["id"], "confirmed": true}));
+    assert_eq!(claimed["status"], "doing");
+
+    let other = task_add(dir.path(), json!({"title": "Other", "repo": "acme/other"}));
+    let error = bridge
+        .tool("task_claim", json!({"id": other["id"]}))
+        .unwrap_err();
+    for part in ["acme/other", "acme/shop", "confirmed: true"] {
+        assert!(error.contains(part), "{part} missing from {error}");
+    }
+
+    for here in [
+        json!({"title": "Here", "worktree": shop.join("lib")}),
+        json!({"title": "Same repo", "repo": "ACME/Shop"}),
+        json!({"title": "Nowhere"}),
+    ] {
+        let task = task_add(dir.path(), here);
+        assert_eq!(
+            bridge.ok("task_claim", json!({"id": task["id"]}))["status"],
+            "doing"
+        );
+    }
+
+    let local = repo(dir.path(), "local");
+    git(&local, &["remote", "remove", "origin"]);
+    let mut lone = Bridge::start(dir.path(), &local);
+    let shops = task_add(dir.path(), json!({"title": "Shop's", "repo": "acme/shop"}));
+    let error = lone
+        .tool("task_claim", json!({"id": shops["id"]}))
+        .unwrap_err();
+    assert!(error.contains("acme/shop"), "{error}");
+    assert!(error.contains("no repo"), "{error}");
+}
+
+#[test]
+fn mcp_task_claim_of_a_claimed_task_elsewhere_goes_straight_to_loomd() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let feat = linked(&shop, dir.path(), "shop-feat");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    let mut rival = Bridge::start(dir.path(), &shop);
+    let there = task_add(dir.path(), json!({"title": "There", "worktree": feat}));
+    let held = bridge.ok("task_claim", json!({"id": there["id"], "confirmed": true}));
+
+    let again = bridge.ok("task_claim", json!({"id": there["id"]}));
+    let taken = rival
+        .tool("task_claim", json!({"id": there["id"]}))
+        .unwrap_err();
+
+    assert_eq!(again["claimed_by"], held["claimed_by"], "{again}");
+    assert!(
+        taken.contains(held["claimed_by"].as_str().unwrap()),
+        "{taken}"
+    );
+    assert!(!taken.contains("confirmed"), "{taken}");
+}
+
+#[test]
+fn mcp_tasks_follow_repo_names_the_category_a_task_is_triaged_into() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    let task = task_add(
+        dir.path(),
+        json!({"title": "Review shop#412", "repo": "acme/shop"}),
+    );
+    bridge.ok("tasks_follow", json!({"repo": true, "category": "review"}));
+
+    loomd_call(
+        dir.path(),
+        "task.set",
+        json!({"id": task["id"], "category": "review"}),
+    );
+
+    let params = bridge.notification()["params"].clone();
+    assert_eq!(params["meta"]["id"], task["id"], "{params}");
+    assert_eq!(params["meta"]["repo"], "acme/shop", "{params}");
+    assert_eq!(params["meta"]["category"], "review", "{params}");
+    let content = params["content"].as_str().unwrap();
+    assert!(
+        content.contains("triaged into category review"),
+        "{content}"
+    );
+    bridge.no_notification();
 }

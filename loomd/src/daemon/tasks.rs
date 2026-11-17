@@ -106,20 +106,9 @@ pub(super) struct Worktree {
 
 pub(super) fn resolve_worktree(path: &Path) -> Result<Worktree, RpcError> {
     let info = repo::info(path)?;
-    let segments: Vec<&str> = info
-        .remote
-        .trim_end_matches('/')
-        .trim_end_matches(".git")
-        .split(['/', ':'])
-        .filter(|s| !s.is_empty())
-        .collect();
-    let repo = match segments[..] {
-        [.., owner, name] => Some(format!("{owner}/{name}")),
-        _ => None,
-    };
     Ok(Worktree {
         path: info.worktree.to_string_lossy().into_owned(),
-        repo,
+        repo: info.repo,
     })
 }
 

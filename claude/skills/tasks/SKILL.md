@@ -30,9 +30,9 @@ Whether you commit or only stage your work is decided by how you were started, n
    `archived`, and `claimed: false` lists only unclaimed tasks. `task_get` gives the body and the
    replies so far; read the replies, since a person may have answered an earlier question there.
 2. Claim it with `task_claim`.
-   - When the task's `worktree` or `repo` is not this session's, the claim is not made and the
-     answer says where the task belongs. Stop and ask the user. Call `task_claim` again with
-     `confirmed: true` only if they agree; otherwise leave the task alone.
+   - When an unclaimed task's `worktree`, or with none its `repo`, is not this session's, the
+     claim is not made and the answer says where the task belongs. Stop and ask the user. Call
+     `task_claim` again with `confirmed: true` only if they agree; otherwise leave the task alone.
    - A task in a plan is claimable only once the plan is `in_progress`; a `not in progress` error
      means wait for `plan_start`.
    - A task whose `blocked` is true waits on the tasks in `blocked_by`. loomd lets you claim it,
@@ -50,15 +50,18 @@ Whether you commit or only stage your work is decided by how you were started, n
 Nothing is pushed until you follow a stream. `tasks_follow` takes one or more of these, and
 `tasks_unfollow` stops them.
 
-- `{repo: "<owner>/<name>"}`, or `{repo: true}` for this session's repo: tasks added for the
-  repo, and changes to their status, claim, worktree or category, deletion or archiving.
+- `{repo: "<owner>/<name>"}`, any case, or `{repo: true}` for this session's repo (an error when
+  it has none): tasks added for the repo, and changes to their status, claim, worktree or
+  category, deletion or archiving.
 - `{category: "<name>"}`: tasks added with that category, or triaged into it later.
 - `{needs_triage: true}`: each task that comes to need triage.
 - `{plan: "<slug>"}`: each change to the plan's steps, and the plan becoming completable.
 
 Each push arrives as a `<channel source="plugin:loom:loom" kind="task" …>` tag whose `event` and
 `id` attributes say what happened to which task, or a `kind="plan"` tag naming the plan by
-`slug`. Read the task with `task_get` before acting; a push is not a request to claim.
+`slug`. An event matching several followed streams arrives once: a task pushed as added is not
+pushed again as needing triage, and the added push says so instead. Read the task with `task_get`
+before acting; a push is not a request to claim.
 
 ## Triage
 

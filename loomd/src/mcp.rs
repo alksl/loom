@@ -1,10 +1,10 @@
 //! `loom mcp`: the stdio MCP server Claude spawns per session, bridging to loomd.
 //!
-//! It keeps no state beyond its loomd connection, the name it claims tasks as, and what the session
-//! follows. Tools forward to protocol methods. The bridge subscribes to every event, and pushes as
-//! a `notifications/claude/channel` notification each new note in the session's worktree or one
-//! it follows, and each task event in a task stream it follows. When loomd is down, tools fail
-//! naming the socket and the next call reconnects.
+//! It keeps no state beyond its loomd connection, the name it claims tasks as, where its cwd is,
+//! and what the session follows. Tools forward to protocol methods. The bridge subscribes to every
+//! event, and pushes as a `notifications/claude/channel` notification each new note in the
+//! session's worktree or one it follows, and each task event in a task stream it follows. When
+//! loomd is down, tools fail naming the socket and the next call reconnects.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -33,10 +33,12 @@ use crate::paths;
 pub fn run(socket: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Runtime::new()?;
     let cwd = std::env::current_dir()?;
+    let place = Place::of(&cwd);
     let bridge = Bridge {
         inner: Arc::new(Inner {
             socket: paths::socket(socket).map_err(|e| e.to_string()),
-            session: session(&cwd),
+            session: session(&cwd, &place),
+            place,
             cwd,
             followed: Arc::new(Mutex::new(Follows::default())),
             conn: Mutex::new(None),
@@ -67,17 +69,74 @@ pub fn run(socket: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
         Ok::<_, Box<dyn std::error::Error>>(())
     });
     bridge.inner.release_claims();
-    // After a signal the stdin reader is still blocked in a read, and a plain drop would wait on it.
+    // After a signal the stdin reader is still blocked in a read, and a plain drop would wait on
+    // it.
     runtime.shutdown_background();
     served
 }
 
 /// `claude-<a fresh ULID>@<the cwd's worktree top>`, the `by` of this session's claims.
-fn session(cwd: &Path) -> String {
-    let place = repo::info(cwd)
-        .map(|info| info.worktree)
-        .unwrap_or_else(|_| cwd.to_owned());
-    format!("claude-{}@{}", ulid::Ulid::generate(), place.display())
+fn session(cwd: &Path, place: &Place) -> String {
+    let top = place.worktree.as_deref().unwrap_or(cwd);
+    format!("claude-{}@{}", ulid::Ulid::generate(), top.display())
+}
+
+/// The repo and worktree the session's cwd is in, read once at start.
+struct Place {
+    /// `<owner>/<name>`, or `None` without a remote or outside git.
+    repo: Option<String>,
+    /// The worktree's top, canonicalized, or `None` outside git.
+    worktree: Option<PathBuf>,
+    main: bool,
+}
+
+impl Place {
+    /// Where `task` says it belongs, when that is not here: its worktree, or with none its repo.
+    /// A claimed task is left to loomd, which re-grants it to its holder and names it to others.
+    fn elsewhere(&self, task: &Value) -> Option<String> {
+        if task["claimed_by"].is_string() {
+            return None;
+        }
+        if let Some(worktree) = task["worktree"].as_str() {
+            let worktree = Path::new(worktree);
+            let worktree = worktree
+                .canonicalize()
+                .unwrap_or_else(|_| worktree.to_owned());
+            return match &self.worktree {
+                Some(mine) if *mine == worktree => None,
+                Some(mine) => Some(format!(
+                    "worktree {}, and this session is in {}",
+                    worktree.display(),
+                    mine.display()
+                )),
+                None => Some(format!(
+                    "worktree {}, and this session is in no git worktree",
+                    worktree.display()
+                )),
+            };
+        }
+        let repo = task["repo"].as_str()?;
+        match &self.repo {
+            Some(mine) if mine.eq_ignore_ascii_case(repo) => None,
+            Some(mine) => Some(format!("repo {repo}, and this session is in {mine}")),
+            None => Some(format!("repo {repo}, and this session has no repo")),
+        }
+    }
+
+    fn of(cwd: &Path) -> Place {
+        match repo::info(cwd) {
+            Ok(info) => Place {
+                repo: info.repo,
+                worktree: Some(info.worktree),
+                main: info.main,
+            },
+            Err(_) => Place {
+                repo: None,
+                worktree: None,
+                main: false,
+            },
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -91,6 +150,7 @@ struct Inner {
     cwd: PathBuf,
     /// The `by` this session claims tasks as.
     session: String,
+    place: Place,
     followed: Arc<Mutex<Follows>>,
     conn: Mutex<Option<Arc<Client>>>,
     /// Set once the MCP handshake is done; events are forwarded only after that.
@@ -112,14 +172,21 @@ enum Stream {
     NeedsTriage,
     Category(String),
     Plan(String),
+    /// An `<owner>/<name>`, lowercased since GitHub keeps capitals and matching ignores case.
+    Repo(String),
 }
 
 impl Stream {
+    fn repo(repo: &str) -> Stream {
+        Stream::Repo(repo.to_ascii_lowercase())
+    }
+
     fn json(&self) -> Value {
         match self {
             Stream::NeedsTriage => json!({"needs_triage": true}),
             Stream::Category(category) => json!({"category": category}),
             Stream::Plan(plan) => json!({"plan": plan}),
+            Stream::Repo(repo) => json!({"repo": repo}),
         }
     }
 }
@@ -168,13 +235,19 @@ impl Inner {
         // Weak, so a connection loomd has dropped is not kept open by its own reader.
         let client = Arc::downgrade(client);
         std::thread::spawn(move || {
+            // The task the previous event pushed as added, whose own needs_triage follows it.
+            let mut announced: Option<Value> = None;
             for event in events {
+                let previous = announced.take();
                 let pushed = if event["method"] == "note.added" {
                     note_push(&event["params"], &cwd, &followed)
                 } else {
-                    task_push(&event, &followed, &client)
+                    task_push(&event, &followed, &client, previous.as_ref())
                 };
                 let Some(pushed) = pushed else { continue };
+                if event["method"] == "task.added" {
+                    announced = Some(event["params"]["id"].clone());
+                }
                 let notification = ServerNotification::CustomNotification(pushed);
                 if runtime
                     .block_on(peer.send_notification(notification))
@@ -220,19 +293,22 @@ fn note_push(note: &Value, cwd: &Path, followed: &Mutex<Follows>) -> Option<Cust
 }
 
 /// The channel notification for a task or plan event in a stream the session follows: a task
-/// that needs triage, a task added or triaged into a followed category, a change to a step of a
-/// followed plan, or a followed plan becoming completable.
+/// that needs triage, a task added or triaged into a followed category, a task added to a followed
+/// repo or a change to its claim, a change to a step of a followed plan, or a followed plan
+/// becoming completable. An event matching several streams is pushed once, and a task's
+/// needs_triage is not pushed right after its `announced` add.
 fn task_push(
     event: &Value,
     followed: &Mutex<Follows>,
     client: &Weak<Client>,
+    announced: Option<&Value>,
 ) -> Option<CustomNotification> {
     let params = &event["params"];
     let follows = |stream: Stream| lock(followed).tasks.contains(&stream);
     let get = |id: &Value| client.upgrade()?.call("task.get", json!({"id": id})).ok();
     let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
     match event["method"].as_str()? {
-        "task.needs_triage" if follows(Stream::NeedsTriage) => {
+        "task.needs_triage" if follows(Stream::NeedsTriage) && announced != Some(&params["id"]) => {
             let content = format!(
                 "Task {} needs triage: {}",
                 text(&params["id"]),
@@ -242,6 +318,21 @@ fn task_push(
             Some(push(content, meta))
         }
         "task.added" => {
+            if let Some(repo) = params["repo"].as_str()
+                && follows(Stream::repo(repo))
+            {
+                let mut meta = json!({"kind": "task", "event": "added", "id": params["id"],
+                                      "repo": repo});
+                if let Some(category) = params["category"].as_str() {
+                    meta["category"] = json!(category);
+                }
+                let mut heading = format!("New task {} in {repo}", text(&params["id"]));
+                if params["needs_triage"] == true {
+                    meta["needs_triage"] = json!("true");
+                    heading += ", which needs triage";
+                }
+                return Some(push(format!("{heading}: {}", describe(params)), meta));
+            }
             let category = params["category"].as_str()?;
             if !follows(Stream::Category(category.to_owned())) {
                 return None;
@@ -263,15 +354,39 @@ fn task_push(
                 .filter_map(Value::as_str)
                 .collect();
             let gone = params["deleted"] == true || params["archived"] == true;
+            let id = text(&params["id"]);
             if let Some(plan) = params["plan"].as_str()
                 && follows(Stream::Plan(plan.to_owned()))
                 && (gone || !changed.is_empty())
             {
-                return Some(step_push(
+                return Some(change_push(
                     params,
-                    plan,
+                    format!("Step {id} of plan {plan}"),
                     &changed,
                     get(&params["id"]).as_ref(),
+                    json!({"plan": plan}),
+                ));
+            }
+            let claim_moved = ["status", "claimed_by", "worktree", "category"]
+                .iter()
+                .any(|field| changed.contains(field));
+            if let Some(repo) = params["repo"].as_str()
+                && follows(Stream::repo(repo))
+                && (gone || claim_moved)
+            {
+                let task = get(&params["id"]);
+                let mut meta = json!({"repo": repo});
+                if changed.contains(&"category")
+                    && let Some(category) = task.as_ref().and_then(|t| t["category"].as_str())
+                {
+                    meta["category"] = json!(category);
+                }
+                return Some(change_push(
+                    params,
+                    format!("Task {id} in {repo}"),
+                    &changed,
+                    task.as_ref(),
+                    meta,
                 ));
             }
             if !changed.contains(&"category") {
@@ -310,17 +425,19 @@ fn task_push(
     }
 }
 
-/// A change to a step of a followed plan: where it stands now, and what changed. `task` is the
-/// step as it is now, or `None` when it could not be read, as after a delete.
-fn step_push(
+/// A change to a task in a followed stream, introduced by `what`: where it stands now, and what
+/// changed. `task` is the task as it is now, or `None` when it could not be read, as after a
+/// delete. `meta` names the stream it came by, and any category the task was just triaged into.
+fn change_push(
     params: &Value,
-    plan: &str,
+    what: String,
     changed: &[&str],
     task: Option<&Value>,
+    mut meta: Value,
 ) -> CustomNotification {
     let id = params["id"].as_str().unwrap_or_default();
     let status = params["status"].as_str().unwrap_or_default();
-    let mut content = format!("Step {id} of plan {plan}");
+    let mut content = what;
     if let Some(title) = task.and_then(|task| task["title"].as_str()) {
         content += &format!(", \"{title}\",");
     }
@@ -333,6 +450,9 @@ fn step_push(
         if let Some(by) = params["claimed_by"].as_str() {
             content += &format!(", claimed by {by}");
         }
+        if let Some(category) = meta["category"].as_str() {
+            content += &format!(", triaged into category {category}");
+        }
         if let Some(task) = task.filter(|task| task["blocked"] == true) {
             let ids: Vec<&str> = task["blocked_by"]
                 .as_array()
@@ -344,8 +464,11 @@ fn step_push(
         }
         content += &format!(".\nChanged: {}\n", changed.join(", "));
     }
-    let meta = json!({"kind": "task", "event": "changed", "id": id, "plan": plan,
-                      "status": status, "changed": changed.join(",")});
+    meta["kind"] = json!("task");
+    meta["event"] = json!("changed");
+    meta["id"] = json!(id);
+    meta["status"] = json!(status);
+    meta["changed"] = json!(changed.join(","));
     push(content, meta)
 }
 
@@ -405,6 +528,14 @@ struct IdArgs {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+struct ClaimArgs {
+    id: String,
+    /// The user agreed to take here a task that names another worktree or repo
+    #[serde(default)]
+    confirmed: bool,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
 struct ReplyArgs {
     id: String,
     /// The reply, as markdown
@@ -456,6 +587,9 @@ struct TasksListArgs {
     worktree: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     claimed_by: Option<String>,
+    /// Only claimed tasks, or with false only unclaimed ones
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claimed: Option<bool>,
     /// Only tasks that need triage, or with false only those that don't
     #[serde(skip_serializing_if = "Option::is_none")]
     needs_triage: Option<bool>,
@@ -584,18 +718,38 @@ struct TasksFollowArgs {
     needs_triage: bool,
     /// A plan's slug: each change to one of its steps, and when it becomes completable
     plan: Option<String>,
+    /// `true` for this session's repo, or an `<owner>/<name>`, matched ignoring case: tasks added
+    /// to it, and changes to their status, claim, worktree or category, deletion or archiving
+    repo: Option<RepoArg>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+enum RepoArg {
+    Own(bool),
+    Named(String),
 }
 
 impl TasksFollowArgs {
-    fn streams(self) -> Result<Vec<Stream>, String> {
+    /// The streams named, with `repo: true` read as `own`.
+    fn streams(self, own: Option<&str>) -> Result<Vec<Stream>, String> {
         let mut streams = Vec::new();
         if self.needs_triage {
             streams.push(Stream::NeedsTriage);
         }
         streams.extend(self.category.map(Stream::Category));
         streams.extend(self.plan.map(Stream::Plan));
+        match self.repo {
+            Some(RepoArg::Own(true)) => {
+                let own =
+                    own.ok_or("this session has no repo: its cwd has no owner/name remote")?;
+                streams.push(Stream::repo(own));
+            }
+            Some(RepoArg::Named(repo)) => streams.push(Stream::repo(&repo)),
+            Some(RepoArg::Own(false)) | None => {}
+        }
         if streams.is_empty() {
-            return Err("name a stream: category, needs_triage or plan".to_owned());
+            return Err("name a stream: category, needs_triage, plan or repo".to_owned());
         }
         Ok(streams)
     }
@@ -775,12 +929,13 @@ impl Bridge {
 
     #[tool(
         description = "Push this session a task stream: tasks that come to need triage, tasks \
-                       added or triaged into a category, or the changes to a plan's steps and \
-                       its becoming completable. Returns the followed streams."
+                       added or triaged into a category, the changes to a plan's steps and its \
+                       becoming completable, or a repo's new tasks and changes to their claim. \
+                       Returns the followed streams."
     )]
     async fn tasks_follow(&self, Parameters(args): Parameters<TasksFollowArgs>) -> ToolResult {
         self.blocking(move |inner| {
-            let streams = args.streams()?;
+            let streams = args.streams(inner.place.repo.as_deref())?;
             let mut followed = lock(&inner.followed);
             followed.tasks.extend(streams);
             Ok(followed.tasks_json())
@@ -791,7 +946,7 @@ impl Bridge {
     #[tool(description = "Stop pushing this session a task stream. Returns the followed streams.")]
     async fn tasks_unfollow(&self, Parameters(args): Parameters<TasksFollowArgs>) -> ToolResult {
         self.blocking(move |inner| {
-            let streams = args.streams()?;
+            let streams = args.streams(inner.place.repo.as_deref())?;
             let mut followed = lock(&inner.followed);
             for stream in &streams {
                 followed.tasks.remove(stream);
@@ -824,10 +979,21 @@ impl Bridge {
 
     #[tool(
         description = "Claim a task for this session, which moves it to doing. Fails naming the \
-                       holder when someone else has claimed it."
+                       holder when someone else has claimed it. A task whose worktree or repo is \
+                       not this session's is claimed only with `confirmed`, once the user agrees."
     )]
-    async fn task_claim(&self, Parameters(args): Parameters<IdArgs>) -> ToolResult {
+    async fn task_claim(&self, Parameters(args): Parameters<ClaimArgs>) -> ToolResult {
         self.blocking(move |inner| {
+            if !args.confirmed {
+                let task = inner.call("task.get", json!({"id": args.id}))?;
+                if let Some(place) = inner.place.elsewhere(&task) {
+                    return Err(format!(
+                        "Not claimed: task {} belongs to {place}. Ask the user whether to take it \
+                         here, and call task_claim again with `confirmed: true` if they agree.",
+                        args.id
+                    ));
+                }
+            }
             inner.call("task.claim", json!({"id": args.id, "by": inner.session}))
         })
         .await
@@ -932,6 +1098,23 @@ impl Bridge {
 type ToolResult = Result<CallToolResult, ErrorData>;
 
 impl Bridge {
+    /// Who this session is and where, for the session to read at start.
+    fn instructions(&self) -> String {
+        let inner = &self.inner;
+        let place = &inner.place;
+        let mut out = format!("This loom session is {}.\n", inner.session);
+        out += &format!("Repository: {}.\n", place.repo.as_deref().unwrap_or("none"));
+        let Some(worktree) = &place.worktree else {
+            return out;
+        };
+        let which = if place.main {
+            "the repository's main worktree"
+        } else {
+            "a linked worktree, not the main one"
+        };
+        out + &format!("Worktree: {}, {which}.\n", worktree.display())
+    }
+
     /// Runs `f` off the async runtime, since the loomd client blocks, and wraps its result as the
     /// tool's JSON text or a tool error.
     async fn blocking(
@@ -961,6 +1144,7 @@ impl ServerHandler for Bridge {
                 .build(),
         )
         .with_server_info(Implementation::new("loom", env!("CARGO_PKG_VERSION")))
+        .with_instructions(self.instructions())
     }
 
     // Channels need a session-based revision: without `initialize` there is no unsolicited push.

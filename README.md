@@ -18,10 +18,16 @@ in [`PROTOCOL.md`](PROTOCOL.md). The CLI and `loom mcp` reach them, and so does 
   `task_done` and `task_reply`, and the plan tools `plans_list`, `plan_get`, `plan_add`,
   `plan_expand`, `plan_start`, `plan_complete` and `plan_archive`, forward to loomd the same way. A
   session claims as `claude-<ULID>@<its worktree>` and releases its claims when stdin closes or it
-  gets SIGINT or SIGTERM.
-  `tasks_follow {category | needs_triage | plan}` adds a task stream to the followed set, until
-  `tasks_unfollow`: tasks added or triaged into a category, tasks that need triage, or each change
-  to a plan's steps and the plan becoming completable.
+  gets SIGINT or SIGTERM. The server's instructions tell the session that id, its repo as
+  `owner/name` or that it has none, its worktree, and whether that is the main worktree, read once
+  at start. `tasks_list {claimed: false}` lists only unclaimed tasks. `task_claim` on an unclaimed
+  task whose worktree, or with none its repo, is not the session's claims nothing and says where
+  the task belongs, until called again with `confirmed: true`; loomd itself refuses no claim.
+  `tasks_follow {category | needs_triage | plan | repo}` adds a task stream to the followed set,
+  until `tasks_unfollow`: tasks added or triaged into a category, tasks that need triage, each
+  change to a plan's steps and the plan becoming completable, or a repo's new tasks and changes to
+  their status, claim, worktree or category (`repo: true` is the session's own; matched ignoring
+  case). An event matching several followed streams is pushed once.
   `loom note add|list|show|rm|refresh`, `loom task add|list|show|set|claim|release|done|reply`,
   `loom plan add|list|show|set|expand|start|complete|archive` and `loom reindex` are thin wrappers
   over loomd's methods, and `--json` prints a method's raw result. `loom task upsert` reads one
