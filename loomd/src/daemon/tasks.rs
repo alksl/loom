@@ -836,8 +836,8 @@ pub(super) fn release(state: &mut State, params: ReleaseParams) -> Result<Value,
         task.meta.claimed_at = None;
         if task.meta.status == Status::Doing {
             task.meta.status = Status::Open;
+            lock(&mut task.meta, Lockable::Status);
         }
-        lock(&mut task.meta, Lockable::Status);
         task
     })?;
     state.finish(batch);

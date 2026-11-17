@@ -505,6 +505,23 @@ fn task_claim_is_held_by_one_and_released_by_it() {
 }
 
 #[test]
+fn task_release_locks_the_status_only_when_it_moves_it() {
+    const ID: &str = "01JD2F8K6T3W9Q4N7B5X0C1M2P";
+    let daemon = Daemon::start_with(|vault| {
+        std::fs::create_dir_all(vault.join("tasks")).unwrap();
+        let text =
+            task_text(ID, "open").replace("status: open\n", "status: open\nclaimed_by: me\n");
+        std::fs::write(vault.join(format!("tasks/{ID}.md")), text).unwrap();
+    });
+    let mut client = daemon.client();
+
+    let released = client.ok("task.release", json!({"id": ID}));
+
+    assert_eq!(released["claimed_by"], Value::Null);
+    assert_eq!(released["locked"], json!([]));
+}
+
+#[test]
 fn task_claim_race_has_one_winner() {
     let daemon = Daemon::start();
     let mut client = daemon.client();
