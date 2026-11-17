@@ -260,7 +260,8 @@ the top-level steps as TaskEntries, each with `children`, done and dropped tasks
 
 **Step** is what `plan.add` and `plan.expand` take for each new task: `{title, body?, category?,
 triage?, tags?, priority?, repo?, worktree?, blocked_by?}`, the `task.add` params without `plan`,
-`parent`, `status`, `source`, `external_id` and `url`.
+`parent`, `status`, `source`, `external_id` and `url`. A step that has no `repo`, given or derived
+from its `worktree`, gets the plan's when the plan's `repos` names exactly one, and none otherwise.
 
 ## Methods
 
@@ -321,11 +322,13 @@ the same plan and not make a cycle (`-32602`). In `task.set`, a key left out kee
   locked field after creation. A match on an archived task, which only the pair can find, changes
   nothing and returns it with `created: false` and `changed: []`.
 - **`task.get {id}`** → Task, archived or not.
-- **`task.list {status?, category?, plan?, source?, repo?, worktree?, claimed_by?, needs_triage?,
-  archived?}`** → [TaskEntry], oldest first. `status` is one status or a list of them, and defaults
-  to `["open", "doing"]`. `archived` defaults to `false`, which lists `tasks/`; `true` lists
-  `archive/tasks/` instead, and then `status` defaults to every status. Every other filter left
-  out matches everything; `worktree` matches the task's worktree exactly, after resolving.
+- **`task.list {status?, category?, plan?, source?, repo?, worktree?, claimed_by?, claimed?,
+  needs_triage?, archived?}`** → [TaskEntry], oldest first. `status` is one status or a list of
+  them, and defaults to `["open", "doing"]`. `archived` defaults to `false`, which lists `tasks/`;
+  `true` lists `archive/tasks/` instead, and then `status` defaults to every status. `claimed:
+  false` lists only tasks without `claimed_by`, and `true` only those with one. Every other filter
+  left out matches everything; `repo` matches ignoring ASCII case, since GitHub keeps the owner's
+  capitals, and `worktree` matches the task's worktree exactly, after resolving.
 - **`task.set {id, title?, body?, status?, url?, repo?, worktree?, category?, triage?, tags?,
   priority?, plan?, parent?, blocked_by?}`** → Task. Writes the fields given and nothing else.
   Setting `status` or `category` adds it to `locked`; `triage` defaults as in `task.add`, and a
@@ -396,12 +399,13 @@ the client's: `loom mcp` subscribes to everything and decides what to push.
   made outside loomd, such as nvim writing the file. A client showing the note should reload it.
 - **`task.added`**, params Task. Sent for each task `task.add`, `task.upsert`, `plan.add` and
   `plan.expand` create, and for a task file that appears in `tasks/` from outside loomd.
-- **`task.changed`**, params `{id, file, worktree, plan, status, claimed_by, changed}`, where
+- **`task.changed`**, params `{id, file, worktree, repo, plan, status, claimed_by, changed}`, where
   `changed` names the fields that changed, plus `"deleted": true` when the file is gone or
   `"archived": true` when `plan.archive` moved it (`file` is then the new path); `changed` is `[]`
-  for those two. Sent once for
-  each write loomd makes and for each save or delete made outside loomd. A dispatcher following a
-  plan watches these for its plan's claims and status. A change that only flips a computed field,
+  for those two. Every field is still there then, so a client can match a change by `repo` or
+  `plan` without looking up a task that is gone. Sent once for each write loomd makes and for each
+  save or delete made outside loomd. A dispatcher following a plan watches these for its plan's
+  claims and status. A change that only flips a computed field,
   such as another task's `blocked`, sends nothing.
 - **`task.needs_triage`**, params Task. Sent when a task comes to be open or doing and in need of
   triage: a new one that needs it, a write that clears its category or lowers its confidence below

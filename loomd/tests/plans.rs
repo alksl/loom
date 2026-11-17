@@ -5,7 +5,7 @@ mod common;
 
 use std::path::PathBuf;
 
-use common::{Client, Daemon};
+use common::{Client, Daemon, Repo};
 use serde_json::{Value, json};
 
 fn file(value: &Value) -> PathBuf {
@@ -67,6 +67,49 @@ fn plan_add_writes_the_plan_and_its_steps() {
     let step = client.ok("task.get", json!({"id": tree[1]["id"]}));
     assert_eq!(step["body"], "Detail.\n");
     assert_eq!(client.ok("plan.get", json!({"slug": "loom-tasks"})), plan);
+}
+
+#[test]
+fn plan_steps_without_a_repo_get_the_plans_only_repo() {
+    let daemon = Daemon::start();
+    let blog = Repo::new("blog");
+    let mut client = daemon.client();
+    let steps = json!([{"title": "Bare"}, {"title": "Own", "repo": "acme/api"},
+                       {"title": "Placed", "worktree": blog.path}]);
+    let repos = |plan: &Value| -> Vec<Value> {
+        let tree = plan["tree"].as_array().unwrap();
+        tree.iter().map(|t| t["repo"].clone()).collect()
+    };
+
+    let one = add_plan(&mut client, "one", steps.clone());
+    assert_eq!(
+        repos(&one),
+        [json!("acme/shop"), json!("acme/api"), json!("acme/blog")]
+    );
+    let expanded = client.ok(
+        "plan.expand",
+        json!({"slug": "one", "parent": one["tree"][0]["id"], "steps": [{"title": "Later"}]}),
+    );
+    assert_eq!(expanded["tree"][0]["children"][0]["repo"], "acme/shop");
+
+    for (slug, plan_repos) in [
+        ("none", json!([])),
+        ("two", json!(["acme/shop", "acme/api"])),
+    ] {
+        let plan = client.ok(
+            "plan.add",
+            json!({"slug": slug, "title": "t", "repos": plan_repos, "steps": steps}),
+        );
+        assert_eq!(
+            repos(&plan),
+            [Value::Null, json!("acme/api"), json!("acme/blog")]
+        );
+        let expanded = client.ok(
+            "plan.expand",
+            json!({"slug": slug, "steps": [{"title": "Later"}]}),
+        );
+        assert_eq!(expanded["tree"][3]["repo"], Value::Null);
+    }
 }
 
 #[test]
@@ -249,7 +292,8 @@ fn plan_archive_writes_the_doc_and_moves_the_plan_and_its_tasks() {
     let one = plan["tree"][0]["id"].clone();
     let upserted = client.ok(
         "task.upsert",
-        json!({"source": "github", "external_id": "1", "title": "From GitHub"}),
+        json!({"source": "github", "external_id": "1", "title": "From GitHub",
+               "repo": "ACME/shop"}),
     );
     let linked = upserted["task"]["id"].clone();
     client.ok("task.set", json!({"id": linked, "plan": "done"}));
@@ -277,8 +321,15 @@ fn plan_archive_writes_the_doc_and_moves_the_plan_and_its_tasks() {
     assert!(task_file.is_file());
     assert_eq!(archived["tree"][0]["archived"], true);
 
+    let moved = [client.event(), client.event()];
+    for event in &moved {
+        assert_eq!(event["method"], "task.changed");
+        assert_eq!(event["params"]["archived"], true);
+    }
+    let linked_moved = moved.iter().find(|e| e["params"]["id"] == linked).unwrap();
+    assert_eq!(linked_moved["params"]["repo"], "ACME/shop");
     let (methods, params) = methods_until_plan_changed(&mut client);
-    assert_eq!(methods, ["task.changed", "task.changed"]);
+    assert!(methods.is_empty(), "{methods:?}");
     assert_eq!(params["archived"], true);
     assert_eq!(params["status"], "archived");
     assert_eq!(params["changed"], json!(["status", "doc"]));

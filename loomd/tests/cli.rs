@@ -431,6 +431,9 @@ fn cli_task_commands_add_list_set_claim_release_reply_and_finish_a_task() {
     assert!(stderr(&out).contains("me@/src/shop"), "{}", stderr(&out));
     let doing = daemon.json(cwd, &["task", "list", "--status", "doing"]);
     assert_eq!(doing.as_array().unwrap().len(), 1, "{doing}");
+    let unclaimed = daemon.json(cwd, &["task", "list", "--unclaimed"]);
+    assert_eq!(unclaimed.as_array().unwrap().len(), 1, "{unclaimed}");
+    assert_eq!(unclaimed[0]["id"], other["id"], "{unclaimed}");
     let released = daemon.json(cwd, &["task", "release", id]);
     assert_eq!(released["claimed_by"], Value::Null);
     assert_eq!(released["status"], "open");

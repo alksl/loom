@@ -16,7 +16,7 @@ use crate::categories::Categories;
 use crate::index::{PlanRow, TaskRow};
 use crate::note::Reply;
 use crate::plan::{self, Frontmatter, Plan, Status};
-use crate::task::{self, present};
+use crate::task::{self, Task, present};
 
 /// The tasks of a plan's tree, counted by status.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -306,11 +306,15 @@ pub(super) fn add(state: &mut State, params: AddParams) -> Result<Value, RpcErro
     }
     let categories = categories(state)?;
     let slug = params.slug;
+    let repo = only_repo(&params.repos);
     let tasks = params
         .steps
         .into_iter()
-        .map(|step| state.prepare_task(&categories, step.into_add(&slug, None)))
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|step| {
+            let task = state.prepare_task(&categories, step.into_add(&slug, None))?;
+            Ok(with_repo(task, repo))
+        })
+        .collect::<Result<Vec<_>, RpcError>>()?;
 
     let plan = Plan {
         meta: Frontmatter {
@@ -335,6 +339,22 @@ pub(super) fn add(state: &mut State, params: AddParams) -> Result<Value, RpcErro
     }
     state.finish(batch);
     state.plan_json(&file, true)
+}
+
+/// The plan's repo when `repos` names exactly one.
+fn only_repo(repos: &[String]) -> Option<&String> {
+    match repos {
+        [repo] => Some(repo),
+        _ => None,
+    }
+}
+
+/// `task` with `repo` filled in when neither the step nor its worktree gave it one.
+fn with_repo(mut task: Task, repo: Option<&String>) -> Task {
+    if task.meta.repo.is_none() {
+        task.meta.repo = repo.cloned();
+    }
+    task
 }
 
 #[derive(Deserialize)]
@@ -461,12 +481,13 @@ pub(super) fn expand(state: &mut State, params: ExpandParams) -> Result<Value, R
         .steps
         .into_iter()
         .map(|step| {
-            state.prepare_task(
+            let task = state.prepare_task(
                 &categories,
                 step.into_add(&params.slug, params.parent.clone()),
-            )
+            )?;
+            Ok(with_repo(task, only_repo(&row.meta.repos)))
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, RpcError>>()?;
     let mut batch = Batch::default();
     for task in tasks {
         state.create_task(&mut batch, &categories, task)?;

@@ -117,6 +117,9 @@ enum TaskCommand {
         worktree: Option<PathBuf>,
         #[arg(long)]
         claimed_by: Option<String>,
+        /// Only tasks nobody has claimed
+        #[arg(long)]
+        unclaimed: bool,
         /// Only tasks that need triage
         #[arg(long)]
         needs_triage: bool,
@@ -422,6 +425,7 @@ fn task(socket: Option<PathBuf>, json: bool, command: TaskCommand) -> Result<Exi
             repo,
             worktree,
             claimed_by,
+            unclaimed,
             needs_triage,
             archived,
         } => {
@@ -433,6 +437,9 @@ fn task(socket: Option<PathBuf>, json: bool, command: TaskCommand) -> Result<Exi
             }
             if let Some(worktree) = worktree {
                 params["worktree"] = json!(std::path::absolute(worktree)?);
+            }
+            if unclaimed {
+                params["claimed"] = json!(false);
             }
             if needs_triage {
                 params["needs_triage"] = json!(true);

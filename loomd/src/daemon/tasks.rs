@@ -435,8 +435,8 @@ impl State {
         flag: Option<&str>,
     ) {
         let mut params = json!({
-            "id": meta.id, "file": file, "worktree": meta.worktree, "plan": meta.plan,
-            "status": meta.status, "claimed_by": meta.claimed_by, "changed": changed,
+            "id": meta.id, "file": file, "worktree": meta.worktree, "repo": meta.repo,
+            "plan": meta.plan, "status": meta.status, "claimed_by": meta.claimed_by, "changed": changed,
         });
         if let Some(flag) = flag {
             params[flag] = json!(true);
@@ -619,6 +619,7 @@ pub(super) struct ListParams {
     repo: Option<String>,
     worktree: Option<PathBuf>,
     claimed_by: Option<String>,
+    claimed: Option<bool>,
     needs_triage: Option<bool>,
     #[serde(default)]
     archived: bool,
@@ -645,9 +646,16 @@ pub(super) fn list(state: &State, params: ListParams) -> Result<Value, RpcError>
             && matches(&params.category, &meta.category)
             && matches(&params.plan, &meta.plan)
             && matches(&params.source, &meta.source)
-            && matches(&params.repo, &meta.repo)
+            && params.repo.as_ref().is_none_or(|want| {
+                meta.repo
+                    .as_ref()
+                    .is_some_and(|have| have.eq_ignore_ascii_case(want))
+            })
             && matches(&worktree, &meta.worktree)
             && matches(&params.claimed_by, &meta.claimed_by)
+            && params
+                .claimed
+                .is_none_or(|claimed| claimed == meta.claimed_by.is_some())
             && params
                 .needs_triage
                 .is_none_or(|needs| needs == task::needs_triage(meta, &categories))
