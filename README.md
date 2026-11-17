@@ -57,7 +57,9 @@ in [`PROTOCOL.md`](PROTOCOL.md). The CLI and `loom mcp` reach them, and so does 
 - `claude/` is the Claude Code plugin. `.mcp.json` runs `loom mcp` as the server `loom`. The
   `review-notes` skill teaches Claude the note tools and their three rules. The `tasks` skill is
   the contract a session keeps while it works a task or plan. It leaves which session picks up
-  what, and whether a session commits, to the machine's own config.
+  what, and whether a session commits, to the machine's own config. The `todo` skill, invoked as
+  `loom:todo`, adds one task from the conversation in the session's worktree, attached to a plan
+  only when one is clearly in play.
   `.claude-plugin/marketplace.json` at the repo root lists the plugin, so the repo is its own
   marketplace.
 - `systemd/` holds the user units that start `loomd` on the first connection. `loomd.socket`
