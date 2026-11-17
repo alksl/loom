@@ -32,10 +32,15 @@ them yet.
   and `watch.rs` announces files saved outside loomd. [`PROTOCOL.md`](PROTOCOL.md) documents its
   methods, events and error codes.
 - `loom.nvim/` is the Neovim plugin. `require("loom")` offers `note_add(anchor, body)`,
-  `list(filter)`, `open(id)` and `on(event, fn)`; each blocks and returns `result, err`, or takes a
-  trailing `cb(err, result)`. It connects on first use to `vim.g.loom_socket`, `LOOM_SOCKET` or the
-  default socket, follows every worktree's events, and reconnects when loomd comes back. `:Loom`
-  lists the current worktree's notes, with `<CR>` to open a note file and `gd` to go to its anchor.
+  `list(filter)`, `open(id)`, `tasks(filter)`, `plans(filter)`, `plan(slug)` and `on(event, fn)`;
+  each blocks and returns `result, err`, or takes a trailing `cb(err, result)`. It connects on first
+  use to `vim.g.loom_socket`, `LOOM_SOCKET` or the default socket, follows every worktree's events,
+  and reconnects when loomd comes back. `:Loom` lists the current worktree's notes, with `<CR>` to
+  open a note file and `gd` to go to its anchor. `:Loom tasks` lists the vault's open and doing
+  tasks, and `:Loom plan <slug>` shows a plan's progress and task tree; in both, `<CR>` opens the
+  file under the cursor. `:Loom plans` lists the plans that are not archived, with `<CR>` to show
+  one as `:Loom plan` does. The views are read-only and redraw on events; a task changes by
+  editing its file.
   `loom.nvim/test/run [spec]` builds loomd and runs the specs headless against it on a temp
   socket and vault.
 - `claude/` is the Claude Code plugin. `.mcp.json` runs `loom mcp` as the server `loom`, and the

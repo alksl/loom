@@ -33,6 +33,21 @@ function M.list(filter, cb)
   return client.call("note.list", filter or {}, cb)
 end
 
+--- Lists tasks matching `filter` (`task.list`'s params; open and doing by default), oldest first.
+function M.tasks(filter, cb)
+  return client.call("task.list", filter or {}, cb)
+end
+
+--- Lists plans matching `filter` (`plan.list`'s params; every plan not archived by default).
+function M.plans(filter, cb)
+  return client.call("plan.list", filter or {}, cb)
+end
+
+--- Gets the plan `slug` with its task tree (`plan.get`).
+function M.plan(slug, cb)
+  return client.call("plan.get", { slug = slug }, cb)
+end
+
 --- Edits the note file of note `id` in the current window. Returns the Note and an error.
 function M.open(id, cb)
   local function edit(err, note)
@@ -51,7 +66,8 @@ function M.open(id, cb)
   return edit(err, note)
 end
 
---- Calls `fn(params)` for each loomd event (`note.added`, `note.changed`) in any worktree.
+--- Calls `fn(params)` for each loomd event (such as `note.added` or `task.changed`) in any
+--- worktree.
 --- Returns a function that stops it.
 function M.on(event, fn)
   return client.on(event, fn)
