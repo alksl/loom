@@ -4,7 +4,8 @@ loom is a knowledge vault shared by Neovim and Claude Code. One daemon, `loomd`,
 and a unix socket. Editors talk to it directly, and Claude sessions reach it through MCP.
 It holds review notes on code, and tasks and plans for agents to claim and work. The newest plan is
 [`.plans/2026-11-15-loom-tasks.md`](.plans/2026-11-15-loom-tasks.md); tasks and plans are specified
-in [`PROTOCOL.md`](PROTOCOL.md). The CLI and `loom mcp` reach them, and nvim doesn't yet.
+in [`PROTOCOL.md`](PROTOCOL.md). The CLI and `loom mcp` reach them, and so does nvim, through
+`:Loom tasks`, `:Loom plans` and `:Loom plan <slug>`.
 
 - `loomd/` is the Rust crate with two binaries: the `loomd` daemon and the `loom` CLI.
   `loom mcp` (`loomd/src/mcp.rs`) is the stdio MCP server Claude spawns per session. Its tools
@@ -54,8 +55,9 @@ in [`PROTOCOL.md`](PROTOCOL.md). The CLI and `loom mcp` reach them, and nvim doe
   `loom.nvim/test/run [spec]` builds loomd and runs the specs headless against it on a temp
   socket and vault.
 - `claude/` is the Claude Code plugin. `.mcp.json` runs `loom mcp` as the server `loom`. The
-  `review-notes` skill teaches Claude the note tools and their three rules, and the `tasks` skill
-  the task and plan tools and their two rules.
+  `review-notes` skill teaches Claude the note tools and their three rules. The `tasks` skill is
+  the contract a session keeps while it works a task or plan. It leaves which session picks up
+  what, and whether a session commits, to the machine's own config.
   `.claude-plugin/marketplace.json` at the repo root lists the plugin, so the repo is its own
   marketplace.
 - `systemd/` holds the user units that start `loomd` on the first connection. `loomd.socket`

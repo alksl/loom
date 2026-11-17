@@ -1,84 +1,94 @@
 ---
 name: tasks
-description: Use when working loom tasks or plans — claiming and finishing a task, triaging tasks that need a category, dispatching a plan's steps and following them, or archiving a finished plan into a doc. Also when a `<channel source="plugin:loom:loom" kind="task">` or `kind="plan"` tag arrives. Covers `tasks_list`, `task_claim`, `task_reply`, `task_done`, `task_set` for triage, `plan_add`, `plan_expand`, `tasks_follow`, `plan_complete`, `plan_archive`, and the two rules. Trigger on "loom task", "claim a task", "triage", "loom plan", "archive the plan", "tasks_follow".
+description: Use when working loom tasks or plans — claiming and finishing a task, triaging tasks that need a category, following a task stream, running a plan's steps, or archiving a finished plan into a doc. Also when a `<channel source="plugin:loom:loom" kind="task">` or `kind="plan"` tag arrives, or `task_claim` says a task belongs to another worktree or repo. Covers the claim contract, `tasks_list`, `tasks_follow`, triage with `task_set`, and the `plan_*` tools. Trigger on "loom task", "claim a task", "triage", "loom plan", "archive the plan", "tasks_follow". To add a task, see `loom:todo`.
 ---
 
 # Working loom tasks and plans
 
 A loom task is a unit of work in the vault that `loomd` owns. A plan is an overview plus a tree of
 tasks, its steps. The `loom` MCP server's tools are the only way to touch either; never edit the
-files under the vault. Your job is to claim an unclaimed task, do it, stage it, reply and mark it
-done, or to triage, dispatch or archive when asked.
+files under the vault.
 
-## The two rules
+This skill is the contract a session keeps while it works a task. It does not say which session
+picks up which task, or when: loom takes no view on that, and a machine's own config decides it.
+Whether you commit or only stage your work is decided by how you were started, not here.
 
-- **Never claim a task that is already claimed.** A `claimed_by` that is not yours means another
-  session is on it. Don't call `task_claim` on it, and don't work it unclaimed. `task_claim` refuses
-  a task someone else holds and names them; take that as final, not as something to retry or route
-  around.
-- **Stage, never commit.** `git add` the files that do the task and stop. The person reads
-  `git diff --cached` and writes the commit.
+## The contract
+
+- **Claim before you work, and hold the claim until done.** Call `task_claim` before touching the
+  task's code, and still hold it when you call `task_done`. `task_done` does not check who holds
+  the claim, so marking a task done that you never claimed overrides whoever is on it.
+- **One claim per task, and someone else's claim is final.** A `claimed_by` that is not yours
+  means another session is on it: don't claim it, and don't work it unclaimed. `task_claim`
+  refuses a task someone else holds and names them; don't retry or route around it.
+- **Reply with what was done.** Every task you finish or put down gets a `task_reply` first.
 
 ## Claim, work, reply, done
 
-1. Pick a task: `tasks_list` lists open and doing tasks, filtered by `category`, `plan`, `repo`,
-   `worktree` and more. `task_get` gives the body and the replies so far; read the replies first,
-   since a person may have answered an earlier question there.
-2. Claim it with `task_claim`, unless `claimed_by` is set (rule one). A task in a plan is claimable
-   only once the plan is `in_progress`; a `not in progress` error means wait for `plan_start`, not
-   work around it. A task whose `blocked` is true waits on the tasks in `blocked_by`; loomd lets you
-   claim it, but finish or ask about the blockers first.
-3. Do the work in the task's worktree, following that repository's conventions for tests, and
-   stage it (rule two).
-4. Answer with `task_reply`: what you changed and that it is staged, or what you need. One or two
-   sentences. The replies are where a plan's decisions are later read from, so name a decision and
-   its reason when you make one.
-5. `task_done` once the staged change does what the task asks. It clears your claim. If you stop
-   without finishing, `task_release` hands it back as open, with a reply saying where it stands.
-   Your claims are released when the session ends, and a crash leaves them held.
+1. Pick a task. `tasks_list` lists open and doing tasks, filtered by `status`, `category`, `plan`,
+   `source`, `repo` (`<owner>/<name>`, any case), `worktree`, `claimed_by`, `needs_triage` and
+   `archived`, and `claimed: false` lists only unclaimed tasks. `task_get` gives the body and the
+   replies so far; read the replies, since a person may have answered an earlier question there.
+2. Claim it with `task_claim`.
+   - When the task's `worktree` or `repo` is not this session's, the claim is not made and the
+     answer says where the task belongs. Stop and ask the user. Call `task_claim` again with
+     `confirmed: true` only if they agree; otherwise leave the task alone.
+   - A task in a plan is claimable only once the plan is `in_progress`; a `not in progress` error
+     means wait for `plan_start`.
+   - A task whose `blocked` is true waits on the tasks in `blocked_by`. loomd lets you claim it,
+     but finish or ask about the blockers first.
+3. Do the work in the task's worktree, following that repository's conventions for tests.
+4. Answer with `task_reply`: what you changed and where it is, or what you need. One or two
+   sentences. A plan's decisions are later read from the replies, so name a decision and its
+   reason when you make one.
+5. `task_done` once the change does what the task asks; it clears your claim. If you stop without
+   finishing, reply with where it stands and `task_release` it back to open. Your claims are
+   released when the session ends; a crash leaves them held.
+
+## Streams
+
+Nothing is pushed until you follow a stream. `tasks_follow` takes one or more of these, and
+`tasks_unfollow` stops them.
+
+- `{repo: "<owner>/<name>"}`, or `{repo: true}` for this session's repo: tasks added for the
+  repo, and changes to their status, claim, worktree or category, deletion or archiving.
+- `{category: "<name>"}`: tasks added with that category, or triaged into it later.
+- `{needs_triage: true}`: each task that comes to need triage.
+- `{plan: "<slug>"}`: each change to the plan's steps, and the plan becoming completable.
+
+Each push arrives as a `<channel source="plugin:loom:loom" kind="task" …>` tag whose `event` and
+`id` attributes say what happened to which task, or a `kind="plan"` tag naming the plan by
+`slug`. Read the task with `task_get` before acting; a push is not a request to claim.
 
 ## Triage
 
 A task **needs triage** when it has no category, a category the vault's `categories.toml` doesn't
 define, or a model's guess below the threshold there. Source rules categorize first; you get what
-they leave.
-
-As the triager, call `tasks_follow {needs_triage: true}`. Each task that comes to need triage then
-arrives as a tag with `kind="task" event="needs_triage"`. For a backlog,
+they leave. Follow `{needs_triage: true}`, or list the backlog with
 `tasks_list {needs_triage: true}`.
 
 For each, read `categories.toml` in the vault for the names, descriptions and examples, pick the
-one category that fits, and set it with `task_set {id, category}`. That records the triage as
-Claude's and locks the category against source upserts. If none fits, leave it and say why in a
-`task_reply`; don't invent a name, since loomd rejects names the file doesn't define. Triage sets
-the category and nothing else: don't claim, reprioritize or close what you triage.
+one that fits, and set it with `task_set {id, category}`. That locks
+the category against source upserts. If none fits, leave it and say why in a `task_reply`;
+loomd rejects names the file doesn't define. Triage sets the category and nothing else: don't
+claim, reprioritize, assign or close what you triage.
 
-A worker that takes one kind of task follows `tasks_follow {category: "<name>"}` and hears each
-task added with that category or triaged into it later.
+## Plans
 
-## Dispatching a plan
-
-`plan_add {slug, title, body, repos, steps}` writes a proposed plan with its coarse top-level steps.
-Deepen a step as the work reaches it with `plan_expand {slug, parent, steps}`. `plan_start` makes
-the steps claimable; only start a plan the person has agreed to.
-
-Follow it with `tasks_follow {plan: "<slug>"}`. Each change to a step then arrives as a tag with
-`kind="task" event="changed"` and the step's `plan`, `status` and the fields that `changed`, with
-the text naming who claimed it and what blocks it. You hear your own changes too. `plan_get` shows
-the whole tree with status, claims and blockers when you need more than the push.
-
-## Completing and archiving a plan
-
-If you follow the plan, a tag with `kind="plan" event="completable"` arrives once no step is open
-or doing; otherwise check `completable` in `plan_get`. Confirm with `plan_complete` only if the
-person has agreed the plan is done, or asked you to close it.
-
-`plan_archive {slug, body}` turns a completed plan into documentation, and `body` is that doc. Write
-it from `plan_get`: the overview, then the decisions and their reasons, taken from the plan's
-replies and its steps' replies (`task_get` on each step). Write it for a colleague about to work in
-this area: what the system now does and why it is shaped that way, not the order the steps ran in.
-loomd writes it to the plan's `doc` path, a file in a repo when the plan names one, otherwise
-`docs/<slug>.md` in the vault. A doc written into
-a repo is not staged; stage it there under rule two.
+1. `plan_add {slug, title, body, repos, steps}` writes a `proposed` plan with its top-level steps.
+2. `plan_expand {slug, parent, steps}` deepens a step as the work reaches it.
+3. `plan_start {slug}` moves it to `in_progress` and makes its steps claimable. Start only a plan
+   the person has agreed to.
+4. Follow it with `tasks_follow {plan: "<slug>"}`, or read the whole tree with status, claims and
+   blockers from `plan_get`. Each step is worked under the contract above.
+5. A `kind="plan" event="completable"` push, or `completable` in `plan_get`, means no step is open
+   or doing. `plan_complete {slug}` closes it, only once the person agrees it is done or asked you
+   to close it.
+6. `plan_archive {slug, body}` turns a completed plan into a doc, and `body` is that doc. Write it
+   from `plan_get` and each step's `task_get`: the overview, then the decisions and their reasons
+   from the replies. Write for a colleague about to work in this area: what the system now does and
+   why it is shaped that way, not the order the steps ran in. loomd writes it to the plan's `doc`
+   path, or `docs/<slug>.md` in the vault. A doc written into a repo is only written, not staged;
+   treat it as any other change you make there.
 
 If a tool fails naming a socket, loomd isn't running. Say so and stop; the next call reconnects.
