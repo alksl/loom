@@ -302,6 +302,11 @@ fn plan_archive_writes_the_doc_and_moves_the_plan_and_its_tasks() {
         client.ok("task.set", json!({"id": id, "status": "done"}));
     }
     client.ok("plan.complete", json!({"slug": "done"}));
+    let researched = client.ok(
+        "task.research",
+        json!({"id": one, "author": "scout", "body": "Found."}),
+    )["research"]
+        .clone();
     client.ok("subscribe", json!({}));
 
     let archived = client.ok("plan.archive", json!({"slug": "done", "body": "# Done\n"}));
@@ -343,9 +348,24 @@ fn plan_archive_writes_the_doc_and_moves_the_plan_and_its_tasks() {
     assert_eq!(client.ok("task.list", json!({"status": "done"})), json!([]));
     let listed = client.ok("task.list", json!({"archived": true}));
     assert_eq!(listed.as_array().unwrap().len(), 2);
+    let got = client.ok("task.get", json!({"id": one}));
+    assert_eq!(got["file"], task_file.to_str().unwrap());
+    let research_file = daemon
+        .vault()
+        .join(format!("archive/research/{}.md", one.as_str().unwrap()));
     assert_eq!(
-        client.ok("task.get", json!({"id": one}))["file"],
-        task_file.to_str().unwrap()
+        got["research"],
+        json!({"file": research_file, "text": researched["text"]})
+    );
+    assert!(!PathBuf::from(researched["file"].as_str().unwrap()).exists());
+    assert_eq!(
+        archived["tree"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|step| &step["research"])
+            .collect::<Vec<_>>(),
+        [&json!(true), &json!(false)]
     );
 
     assert_eq!(

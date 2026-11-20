@@ -67,8 +67,19 @@ pub struct Frontmatter {
     pub claimed_at: Option<String>,
     #[serde(default)]
     pub locked: Vec<Lockable>,
+    /// What someone asked a session to do with the task, until `task.set` clears it.
+    #[serde(default)]
+    pub request: Option<Request>,
     #[serde(default)]
     pub replies: Vec<Reply>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Request {
+    pub by: String,
+    pub at: String,
+    #[serde(default)]
+    pub body: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -274,6 +285,7 @@ impl Upsert {
                 claimed_by: None,
                 claimed_at: None,
                 locked: vec![],
+                request: None,
                 replies: vec![],
             },
             body: self.body.clone().unwrap_or_default(),
@@ -428,6 +440,7 @@ Someone asked for a review of the discount change.
                 claimed_by: None,
                 claimed_at: None,
                 locked: vec![],
+                request: None,
                 replies: vec![],
             }
         );
@@ -454,6 +467,11 @@ Someone asked for a review of the discount change.
         task.meta.claimed_by = Some("claude-01JD2K@/src/shop-feat".into());
         task.meta.claimed_at = Some("2026-11-15T10:00:00Z".into());
         task.meta.locked = vec![Lockable::Status, Lockable::Category];
+        task.meta.request = Some(Request {
+            by: "anton".into(),
+            at: "2026-11-15T10:10:00Z".into(),
+            body: "Why does this fail?\n\nOnly on CI.".into(),
+        });
         task.meta.replies = vec![Reply {
             author: "claude".into(),
             at: "2026-11-15T10:20:00Z".into(),
@@ -679,7 +697,7 @@ Someone asked for a review of the discount change.
     }
 
     #[test]
-    fn upsert_never_rewrites_body_priority_repo_worktree_or_claim() {
+    fn upsert_never_rewrites_body_priority_repo_worktree_claim_or_request() {
         let mut existing = example();
         existing.body = "Edited by hand.\n".into();
         existing.meta.priority = Priority::Urgent;
@@ -687,6 +705,11 @@ Someone asked for a review of the discount change.
         existing.meta.worktree = Some("/src/other".into());
         existing.meta.claimed_by = Some("claude-1@/src/other".into());
         existing.meta.claimed_at = Some("2026-11-15T10:00:00Z".into());
+        existing.meta.request = Some(Request {
+            by: "anton".into(),
+            at: "2026-11-15T10:10:00Z".into(),
+            body: String::new(),
+        });
 
         let mut upsert = upsert();
         upsert.body = Some("From the source.\n".into());

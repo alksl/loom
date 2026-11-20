@@ -44,9 +44,10 @@ pub struct Config {
 /// Indexes the vault, then answers connections on `listener` until the process ends.
 pub fn serve(listener: UnixListener, config: &Config) -> Result<(), Error> {
     let vault = std::path::absolute(&config.vault)?;
-    for dir in watch::DIRS
-        .iter()
-        .chain(&["archive/tasks", "archive/plans", "docs"])
+    for dir in
+        watch::DIRS
+            .iter()
+            .chain(&["archive/tasks", "archive/plans", "archive/research", "docs"])
     {
         std::fs::create_dir_all(vault.join(dir))?;
     }
@@ -56,6 +57,7 @@ pub fn serve(listener: UnixListener, config: &Config) -> Result<(), Error> {
         seen: HashMap::new(),
         seen_tasks: HashMap::new(),
         seen_plans: HashMap::new(),
+        seen_research: HashMap::new(),
         ids: ulid::Generator::new(),
         subscribers: Vec::new(),
     })));
@@ -101,6 +103,8 @@ struct State {
     /// As `seen`, for task files. Loaded at start, so a hand edit can name the fields it changed.
     seen_tasks: HashMap<PathBuf, Task>,
     seen_plans: HashMap<PathBuf, Plan>,
+    /// The text of each research file loomd wrote or announced, so its own append stays quiet.
+    seen_research: HashMap<PathBuf, String>,
     /// Monotonic, so tasks created in one request sort in the order they were made.
     ids: ulid::Generator,
     subscribers: Vec<Subscriber>,
@@ -140,7 +144,8 @@ impl State {
         self.emit("note.changed", Some(worktree), params);
     }
 
-    /// Reads every indexed task and plan file into `seen_tasks` and `seen_plans`.
+    /// Reads every indexed task and plan file into `seen_tasks` and `seen_plans`, and every
+    /// research file into `seen_research`.
     fn load_seen(&mut self) -> Result<(), index::Error> {
         self.seen_tasks.clear();
         for row in self.index.tasks()? {
@@ -152,6 +157,16 @@ impl State {
         for row in self.index.plans()? {
             if let Ok(plan) = Plan::read(&row.file) {
                 self.seen_plans.insert(row.file, plan);
+            }
+        }
+        self.seen_research.clear();
+        let files = std::fs::read_dir(self.vault.join("research"));
+        for file in files.into_iter().flatten().flatten() {
+            let file = file.path();
+            if tasks::research_task(&self.vault, &file).is_some()
+                && let Ok(text) = std::fs::read_to_string(&file)
+            {
+                self.seen_research.insert(file, text);
             }
         }
         Ok(())
@@ -283,6 +298,9 @@ fn call(
         "task.claim" => tasks::claim(&mut shared.lock(), parse(params)?),
         "task.release" => tasks::release(&mut shared.lock(), parse(params)?),
         "task.reply" => tasks::reply(&mut shared.lock(), parse(params)?),
+        "task.research" => tasks::research(&mut shared.lock(), parse(params)?),
+        "task.request" => tasks::request(&mut shared.lock(), parse(params)?),
+        "category.list" => tasks::category_list(&shared.lock()),
         "plan.add" => plans::add(&mut shared.lock(), parse(params)?),
         "plan.get" => plans::get(&shared.lock(), parse(params)?),
         "plan.list" => plans::list(&shared.lock(), parse(params)?),

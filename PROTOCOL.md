@@ -18,18 +18,20 @@ v2, [`.plans/2026-11-15-loom-tasks.md`](.plans/2026-11-15-loom-tasks.md), and th
 <vault>/
 ├── notes/<repo-slug>/<id>.md    review notes
 ├── tasks/<id>.md                every task that is not archived, whatever its status
+├── research/<id>.md             what was found out about the task <id>, when anything was
 ├── plans/<slug>.md              plans that are proposed, in progress or completed
 ├── docs/<slug>.md               docs written by plan.archive
 ├── archive/plans/<slug>.md      archived plans
 ├── archive/tasks/<id>.md        the tasks of archived plans
+├── archive/research/<id>.md     their research files
 ├── categories.toml              the task categories and the triage threshold
 └── index.db                     the index, unless --db puts it elsewhere
 ```
 
 loomd creates the directories it writes to, watches all of them, and indexes `notes/`, `tasks/`,
-`plans/` and `archive/`. It writes `docs/` and never reads it back. It never writes
-`categories.toml`, and reads it afresh for each request that needs it; a missing file means no
-categories and the default threshold.
+`plans/`, `archive/tasks/` and `archive/plans/`. It writes `docs/` and never reads it back. It
+never writes `categories.toml`, and reads it afresh for each request that needs it; a missing file
+means no categories and the default threshold.
 
 Every file loomd indexes is YAML front matter between `---` lines, then a markdown body, as a note
 is. A method writes only the fields it changes, and leaves the body and every other field
@@ -63,6 +65,7 @@ blocked_by: []
 claimed_by: null
 claimed_at: null
 locked: []               # fields an upsert leaves alone: status, category
+request: null            # {by, at, body} while someone is waiting on a session
 replies: []
 ---
 Someone asked for a review of the discount change.
@@ -121,9 +124,27 @@ field is `null` when unset, and a list is `[]`.
   `task.claim`, `task.release` or a hand edit changes it. It adds `category` when one of those
   writes it with a `triage.by` of `claude` or `person`. Removing a field by
   hand hands it back to the source.
+- `request`, `{by, at, body}` or null: what someone asked a session to do with the task, and null
+  when nothing is asked. `by` is who asked, `at` is UTC RFC 3339, and `body` is their text, `""`
+  when they gave none. loomd, through `task.request`, which replaces a pending one, and
+  `task.set`, which only clears it. loomd takes no view on who answers.
 - `replies`, list of `{author, at, body}`, as on a note. loomd, through `task.reply`.
 - The body, markdown. The creator, `task.set` or a hand edit. An upsert writes it only when it
   creates the task.
+
+### The research file
+
+`research/<id>.md` is plain markdown with no front matter: what agents and people found out about
+the task `<id>`, kept out of the task's body and replies. It exists once something is written to
+it. `task.research` appends a section, and a person may edit the file freely:
+
+```markdown
+## Where it fails
+
+_scout, 2026-11-20T12:54:00Z_
+
+The discount is dropped in `Cart#total` when the cart is empty.
+```
 
 ### The plan file
 
@@ -232,11 +253,16 @@ task in `blocked_by` is open or doing; and `archived`, true when the file is in 
  "upstream": "open", "repo": "acme/shop", "worktree": null, "category": "review",
  "triage": {"by": "rule", "confidence": null}, "tags": ["review_requested"],
  "priority": "normal", "plan": null, "parent": null, "blocked_by": [], "claimed_by": null,
- "claimed_at": null, "locked": [], "replies": [], "body": "Someone asked for a review…\n",
+ "claimed_at": null, "locked": [], "request": null, "replies": [],
+ "body": "Someone asked for a review…\n",
  "needs_triage": false, "blocked": false, "archived": false}
 ```
 
-**TaskEntry** is a Task without `body` and `replies`.
+`task.get` and `task.research` add `research` to the Task: `{file, text}`, the research file's
+path and whole text, or `null` when the task has none. No other method or event carries it.
+
+**TaskEntry** is a Task without `body` and `replies`, plus `research`: true when the task has a
+research file.
 
 **Plan** is a plan file as `loom plan inspect` prints it, plus `file`, `progress` and
 `completable`, and with `tree` when a method says so. `progress` counts the tasks in the tree by
@@ -318,22 +344,25 @@ the same plan and not make a cycle (`-32602`). In `task.set`, a key left out kee
   existing task it rewrites `title`, rewrites `url` and `upstream` when they are given (a key
   left out keeps its value, and `null` clears it), moves `status` with `upstream` while
   `status` is not locked, adds `tags`, and fills an empty, unlocked `category` with
-  `triage: {by: "rule"}`. It never writes `claimed_by`, `body`, `priority`, `repo`, `worktree` or a
-  locked field after creation. A match on an archived task, which only the pair can find, changes
-  nothing and returns it with `created: false` and `changed: []`.
-- **`task.get {id}`** → Task, archived or not.
+  `triage: {by: "rule"}`. It never writes `claimed_by`, `body`, `priority`, `repo`, `worktree`,
+  `request` or a locked field after creation. A match on an archived task, which only the pair
+  can find, changes nothing and returns it with `created: false` and `changed: []`.
+- **`task.get {id}`** → Task with `research`, archived or not.
 - **`task.list {status?, category?, plan?, source?, repo?, worktree?, claimed_by?, claimed?,
-  needs_triage?, archived?}`** → [TaskEntry], oldest first. `status` is one status or a list of
-  them, and defaults to `["open", "doing"]`. `archived` defaults to `false`, which lists `tasks/`;
-  `true` lists `archive/tasks/` instead, and then `status` defaults to every status. `claimed:
-  false` lists only tasks without `claimed_by`, and `true` only those with one. Every other filter
-  left out matches everything; `repo` matches ignoring ASCII case, since GitHub keeps the owner's
-  capitals, and `worktree` matches the task's worktree exactly, after resolving.
+  needs_triage?, requested?, archived?}`** → [TaskEntry], oldest first. `status` is one status or
+  a list of them, and defaults to `["open", "doing"]`. `archived` defaults to `false`, which lists
+  `tasks/`; `true` lists `archive/tasks/` instead, and then `status` defaults to every status.
+  `claimed: false` lists only tasks without `claimed_by`, and `true` only those with one;
+  `requested` does the same for `request`. Every other filter left out matches everything; `repo`
+  matches ignoring ASCII case, since GitHub keeps the owner's capitals, and `worktree` matches the
+  task's worktree exactly, after resolving.
 - **`task.set {id, title?, body?, status?, url?, repo?, worktree?, category?, triage?, tags?,
-  priority?, plan?, parent?, blocked_by?}`** → Task. Writes the fields given and nothing else.
-  Setting `status` or `category` adds it to `locked`; `triage` defaults as in `task.add`, and a
-  `triage.by` of `model` or `rule` leaves `category` unlocked. Setting `status` to `open`, `done`
-  or `dropped` clears `claimed_by` and `claimed_at`. `tags` replaces the list.
+  priority?, plan?, parent?, blocked_by?, request?}`** → Task. Writes the fields given and nothing
+  else. Setting `status` or `category` adds it to `locked`; `triage` defaults as in `task.add`,
+  and a `triage.by` of `model` or `rule` leaves `category` unlocked. Setting `status` to `open`,
+  `done` or `dropped` clears `claimed_by` and `claimed_at`. `tags` replaces the list. `request`
+  may only be `null`, which clears a pending request and is how a session says it has answered;
+  anything else fails with `-32602`.
 - **`task.claim {id, by}`** → Task. Atomic: of two claims, one wins and the other gets `-32006`.
   Sets `claimed_by: by`, `claimed_at`, and `status: doing`, and locks `status`. Claiming a task
   that `by` already holds succeeds and changes nothing. Fails with `-32006` when someone else holds
@@ -347,6 +376,14 @@ the same plan and not make a cycle (`-32602`). In `task.set`, a key left out kee
   releases its own claims when it exits cleanly, by `task.list {claimed_by}` and a release of each.
   Claims have no TTL.
 - **`task.reply {id, author, body}`** → Task. Appends a reply stamped with the current time.
+- **`task.request {id, by, body?}`** → Task. Sets `request` to `{by, at: now, body}`, replacing a
+  pending one, and sends `task.requested`. It works on a task in any status.
+- **`task.research {id, author, body, heading?}`** → Task with `research`. Appends a section to the
+  task's research file, creating it on first use: a `## <heading>` line, an `_<author>, <now>_`
+  line, then `body`. `heading` is one line (`-32602`) and defaults to the current time. The task
+  file is not written.
+- **`category.list {}`** → [`{name, description}`], the categories of `categories.toml` in the
+  file's order, so a client can offer them; `[]` when the file is missing or defines none.
 
 ### Plans
 
@@ -377,9 +414,10 @@ Writing to an archived plan fails with `-32013`.
   agent from the overview and the replies. Fails with `-32008` unless the plan is `completed`.
   loomd writes `body` to the plan's `doc` path, or to `docs/<slug>.md` when that is null,
   replacing any file there; a repo path is only written, never staged. Then it moves every task of
-  the plan to `archive/tasks/`, sets the plan's `status: archived` and `doc` to the path written,
-  and moves it to `archive/plans/`. A failure part-way leaves the plan `completed` in `plans/`,
-  and calling `plan.archive` again writes the doc again and moves what is left.
+  the plan to `archive/tasks/`, each with its research file to `archive/research/`, sets the
+  plan's `status: archived` and `doc` to the path written, and moves it to `archive/plans/`. A
+  failure part-way leaves the plan `completed` in `plans/`, and calling `plan.archive` again
+  writes the doc again and moves what is left.
 
 ### Search
 
@@ -404,14 +442,19 @@ the client's: `loom mcp` subscribes to everything and decides what to push.
   `"archived": true` when `plan.archive` moved it (`file` is then the new path); `changed` is `[]`
   for those two. Every field is still there then, so a client can match a change by `repo` or
   `plan` without looking up a task that is gone. Sent once for each write loomd makes and for each
-  save or delete made outside loomd. A dispatcher following a plan watches these for its plan's
-  claims and status. A change that only flips a computed field,
+  save or delete made outside loomd. `changed` is `["research"]` when the task's research file
+  changed and the task file did not: for each `task.research`, and for a save or delete of the
+  file made outside loomd. A dispatcher following a plan watches these for its plan's claims and
+  status. A change that only flips a computed field,
   such as another task's `blocked`, sends nothing.
 - **`task.needs_triage`**, params Task. Sent when a task comes to be open or doing and in need of
   triage: a new one that needs it, a write that clears its category or lowers its confidence below
   the threshold, or a reopen of a task that was never triaged. It follows the `task.added` or
   `task.changed` of the same write. A Claude triager
   follows this event and answers with `task.set`.
+- **`task.requested`**, params Task. Sent for each `task.request`, after the `task.changed` of the
+  same write. A session that answers requests follows this event, and clears the request with
+  `task.set {request: null}` when it is done.
 - **`plan.changed`**, params `{slug, file, status, progress, completable, changed}`, plus
   `"added": true` for a new plan, `"deleted": true` when the file is gone, or `"archived": true`
   when it moved to `archive/plans/`. `changed` names the plan-file fields written, with
