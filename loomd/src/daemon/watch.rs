@@ -1,5 +1,5 @@
 //! The vault watcher: reindexes and announces note, task and plan files saved or deleted outside
-//! loomd.
+//! loomd, and announces research files.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -12,7 +12,7 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
 use serde::Serialize;
 
 use super::plans::Batch;
-use super::tasks::categories;
+use super::tasks::{categories, research_task};
 use super::{RpcError, Shared, State};
 use crate::categories::Categories;
 use crate::index::{self, Kind};
@@ -25,7 +25,7 @@ use crate::task::{self, Lockable, Task, TriageBy};
 const SETTLE: Duration = Duration::from_millis(100);
 
 /// The vault directories the watcher covers, each recursively.
-pub(super) const DIRS: [&str; 4] = ["notes", "tasks", "plans", "archive"];
+pub(super) const DIRS: [&str; 5] = ["notes", "tasks", "plans", "archive", "research"];
 
 /// Watches the vault's [`DIRS`] until the returned watcher is dropped.
 pub(super) fn spawn(shared: Arc<Shared>, vault: &Path) -> notify::Result<RecommendedWatcher> {
@@ -73,12 +73,16 @@ fn collect(vault: &Path, event: notify::Result<notify::Event>, dirty: &mut BTree
                 entries
                     .flatten()
                     .map(|e| e.path())
-                    .filter(|p| index::kind(vault, p).is_some()),
+                    .filter(|p| watched(vault, p)),
             );
-        } else if index::kind(vault, &path).is_some() {
+        } else if watched(vault, &path) {
             dirty.insert(path);
         }
     }
+}
+
+fn watched(vault: &Path, file: &Path) -> bool {
+    index::kind(vault, file).is_some() || research_task(vault, file).is_some()
 }
 
 fn handle(state: &mut State, file: &Path) {
@@ -86,7 +90,7 @@ fn handle(state: &mut State, file: &Path) {
         Some(Kind::Note) => handle_note(state, file).map_err(RpcError::from),
         Some(Kind::Task { archived }) => handle_task(state, file, archived),
         Some(Kind::Plan { .. }) => handle_plan(state, file),
-        None => Ok(()),
+        None => handle_research(state, file),
     };
     if let Err(e) = result {
         eprintln!("loomd: {}: {}", file.display(), e.message);
@@ -226,6 +230,25 @@ fn handle_plan(state: &mut State, file: &Path) -> Result<(), RpcError> {
     }
     let before = state.seen_plans.get(file).cloned();
     state.plan_saved(file, before.as_ref(), &plan)
+}
+
+/// Announces a research file saved or deleted outside loomd as a change to its task.
+fn handle_research(state: &mut State, file: &Path) -> Result<(), RpcError> {
+    let Some(id) = research_task(&state.vault, file) else {
+        return Ok(());
+    };
+    let text = std::fs::read_to_string(file).ok();
+    if state.seen_research.get(file) == text.as_ref() {
+        return Ok(());
+    }
+    match text {
+        Some(text) => state.seen_research.insert(file.to_owned(), text),
+        None => state.seen_research.remove(file),
+    };
+    if let Ok(row) = state.find_task(id) {
+        state.emit_task_changed(&row.meta, &row.file, vec!["research".to_owned()], None);
+    }
+    Ok(())
 }
 
 /// The names of the top-level fields that differ between two frontmatters, in the order `after`

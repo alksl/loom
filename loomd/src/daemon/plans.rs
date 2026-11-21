@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::tasks::{OneOrMany, Step, categories, invalid};
+use super::tasks::{OneOrMany, Step, categories, invalid, research_file};
 use super::{
     ALREADY_EXISTS, ARCHIVED, DUPLICATE_ID, NOT_FOUND, PLAN_NOT_COMPLETE, PLAN_NOT_IN_PROGRESS,
     PLAN_NOT_PROPOSED, PLAN_UNFINISHED, RpcError, State, now,
@@ -571,7 +571,8 @@ pub(super) struct ArchiveParams {
     body: String,
 }
 
-/// Writes the doc, moves the plan's tasks to `archive/tasks/`, then writes the archived plan to
+/// Writes the doc, moves the plan's tasks to `archive/tasks/` and their research files to
+/// `archive/research/`, then writes the archived plan to
 /// `archive/plans/` and removes it from `plans/`. Until that last step the plan stays completed in
 /// `plans/`, so a failure part-way can be retried.
 pub(super) fn archive(state: &mut State, params: ArchiveParams) -> Result<Value, RpcError> {
@@ -608,6 +609,12 @@ pub(super) fn archive(state: &mut State, params: ArchiveParams) -> Result<Value,
     for task in state.index.tasks_in_plan(&params.slug)? {
         if task.archived {
             continue;
+        }
+        // The research goes first, so a retry never finds an archived task that left it behind.
+        let research = research_file(&state.vault, &task.meta.id, false);
+        if research.exists() {
+            std::fs::rename(&research, research_file(&state.vault, &task.meta.id, true))?;
+            state.seen_research.remove(&research);
         }
         let dest = tasks_dir.join(task.file.file_name().expect("a task file has a name"));
         std::fs::rename(&task.file, &dest)?;

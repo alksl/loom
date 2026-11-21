@@ -87,16 +87,19 @@ fn task_add_fills_in_the_task_and_get_and_list_find_it() {
             "url": null, "upstream": null, "repo": null, "worktree": null, "category": null,
             "triage": null, "tags": [], "priority": "normal", "plan": null, "parent": null,
             "blocked_by": [], "claimed_by": null, "claimed_at": null, "locked": [],
-            "replies": [], "body": "All of them.\n",
+            "request": null, "replies": [], "body": "All of them.\n",
             "needs_triage": true, "blocked": false, "archived": false,
         })
     );
-    assert_eq!(client.ok("task.get", json!({"id": id})), task);
+    let mut got = task.clone();
+    got["research"] = json!(null);
+    assert_eq!(client.ok("task.get", json!({"id": id})), got);
 
     let mut entry = task.clone();
     let fields = entry.as_object_mut().unwrap();
     fields.remove("body");
     fields.remove("replies");
+    fields.insert("research".into(), json!(false));
     assert_eq!(client.ok("task.list", json!({})), json!([entry]));
 }
 
@@ -421,7 +424,9 @@ fn task_set_writes_only_the_fields_given_and_locks_status_and_category() {
         json!([]),
         "a model triage locked the category"
     );
-    assert_eq!(client.ok("task.get", json!({"id": id})), set);
+    let mut got = client.ok("task.get", json!({"id": id}));
+    got.as_object_mut().unwrap().remove("research");
+    assert_eq!(got, set);
 
     let cleared = client.ok("task.set", json!({"id": id, "category": null}));
     assert_eq!(
@@ -637,6 +642,188 @@ fn task_reply_appends_a_stamped_reply() {
 }
 
 #[test]
+fn task_request_sets_a_request_and_task_set_clears_it() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let task = add(&mut client, json!({"title": "t", "category": "review"}));
+    let id = &task["id"];
+    client.ok("subscribe", json!({}));
+
+    let asked = client.ok(
+        "task.request",
+        json!({"id": id, "by": "anton", "body": "research this"}),
+    );
+
+    let at = asked["request"]["at"].as_str().unwrap();
+    assert!(at.len() == 20 && at.ends_with('Z'), "{at}");
+    assert_eq!(
+        asked["request"],
+        json!({"by": "anton", "at": at, "body": "research this"})
+    );
+    let event = client.event();
+    assert_eq!(event["method"], "task.changed");
+    assert_eq!(event["params"]["changed"], json!(["request"]));
+    let event = client.event();
+    assert_eq!(event["method"], "task.requested");
+    assert_eq!(event["params"], asked);
+    client.no_event();
+    let text = std::fs::read_to_string(file(&task)).unwrap();
+    assert!(text.contains("request:\n  by: anton\n"), "{text}");
+
+    let again = client.ok("task.request", json!({"id": id, "by": "nvim"}));
+    assert_eq!(again["request"]["by"], "nvim");
+    assert_eq!(again["request"]["body"], "");
+    assert_eq!(client.event()["method"], "task.changed");
+    assert_eq!(client.event()["params"], again);
+
+    let listed = client.ok("task.list", json!({"requested": true}));
+    assert_eq!(ids(&listed), [id.as_str().unwrap()]);
+    assert_eq!(listed[0]["request"], again["request"]);
+    assert_eq!(
+        client.ok("task.list", json!({"requested": false})),
+        json!([])
+    );
+
+    assert_eq!(
+        client.error_code(
+            "task.set",
+            json!({"id": id, "request": {"by": "me", "at": at, "body": ""}})
+        ),
+        -32602
+    );
+    let cleared = client.ok("task.set", json!({"id": id, "request": null}));
+    assert_eq!(cleared["request"], json!(null));
+    assert_eq!(client.event()["params"]["changed"], json!(["request"]));
+    client.no_event();
+    assert_eq!(
+        client.ok("task.list", json!({"requested": true})),
+        json!([])
+    );
+    assert_eq!(
+        client.error_code("task.request", json!({"id": "nope", "by": "anton"})),
+        -32001
+    );
+}
+
+#[test]
+fn task_research_appends_a_section_to_the_research_file() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let task = add(&mut client, json!({"title": "t", "category": "review"}));
+    let id = task["id"].as_str().unwrap();
+    client.ok("subscribe", json!({}));
+
+    let first = client.ok(
+        "task.research",
+        json!({"id": id, "author": "scout", "heading": "Where it fails",
+               "body": "In the cart.\n\nOnly on CI."}),
+    );
+
+    let research = daemon.vault().join(format!("research/{id}.md"));
+    assert_eq!(first["research"]["file"], research.to_str().unwrap());
+    let text = first["research"]["text"].as_str().unwrap();
+    let at = &text["## Where it fails\n\n_scout, ".len()..][..20];
+    assert!(at.ends_with('Z'), "{text}");
+    let section = format!("## Where it fails\n\n_scout, {at}_\n\nIn the cart.\n\nOnly on CI.\n");
+    assert_eq!(text, section);
+    assert_eq!(std::fs::read_to_string(&research).unwrap(), section);
+    assert_eq!(first["id"], id);
+    let event = client.event();
+    assert_eq!(event["method"], "task.changed");
+    assert_eq!(event["params"]["id"], id);
+    assert_eq!(event["params"]["file"], task["file"]);
+    assert_eq!(event["params"]["changed"], json!(["research"]));
+    client.no_event();
+
+    let second = client.ok(
+        "task.research",
+        json!({"id": id, "author": "claude", "body": "Fixed upstream.\n"}),
+    );
+    let text = second["research"]["text"].as_str().unwrap();
+    let added = text.strip_prefix(&format!("{section}\n## ")).unwrap();
+    let (heading, rest) = added.split_once("\n\n_claude, ").unwrap();
+    assert_eq!(rest, format!("{heading}_\n\nFixed upstream.\n"));
+    assert_eq!(client.event()["params"]["changed"], json!(["research"]));
+    client.no_event();
+
+    assert_eq!(
+        client.ok("task.get", json!({"id": id}))["research"],
+        second["research"]
+    );
+    assert_eq!(client.ok("task.list", json!({}))[0]["research"], true);
+    assert_eq!(
+        client.error_code(
+            "task.research",
+            json!({"id": "nope", "author": "scout", "body": "b"})
+        ),
+        -32001
+    );
+    assert_eq!(
+        client.error_code(
+            "task.research",
+            json!({"id": id, "author": "scout", "body": "b", "heading": "two\nlines"})
+        ),
+        -32602
+    );
+}
+
+#[test]
+fn task_watcher_announces_a_research_file_edited_by_hand() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let task = add(&mut client, json!({"title": "t", "category": "review"}));
+    let id = task["id"].as_str().unwrap();
+    client.ok("subscribe", json!({}));
+    let dir = daemon.vault().join("research");
+
+    std::fs::write(dir.join(format!("{id}.md")), "By hand.\n").unwrap();
+
+    let event = client.event();
+    assert_eq!(event["method"], "task.changed");
+    assert_eq!(event["params"]["id"], id);
+    assert_eq!(event["params"]["changed"], json!(["research"]));
+    client.no_event();
+    assert_eq!(
+        client.ok("task.get", json!({"id": id}))["research"]["text"],
+        "By hand.\n"
+    );
+
+    std::fs::write(dir.join("01NOTASK.md"), "Nobody's.\n").unwrap();
+    client.no_event();
+
+    std::fs::remove_file(dir.join(format!("{id}.md"))).unwrap();
+    assert_eq!(client.event()["params"]["changed"], json!(["research"]));
+    client.no_event();
+    assert_eq!(
+        client.ok("task.get", json!({"id": id}))["research"],
+        json!(null)
+    );
+}
+
+#[test]
+fn task_watcher_knows_the_research_files_that_were_there_at_start() {
+    let daemon = Daemon::start_with(|vault| {
+        for dir in ["tasks", "research"] {
+            std::fs::create_dir_all(vault.join(dir)).unwrap();
+        }
+        std::fs::write(vault.join("tasks/01GOOD.md"), task_text("01GOOD", "open")).unwrap();
+        std::fs::write(vault.join("research/01GOOD.md"), "Found before.\n").unwrap();
+    });
+    let mut client = daemon.client();
+    client.ok("subscribe", json!({}));
+    let research = daemon.vault().join("research/01GOOD.md");
+
+    std::fs::write(&research, "Found before.\n").unwrap();
+    client.no_event();
+
+    std::fs::remove_file(&research).unwrap();
+    let event = client.event();
+    assert_eq!(event["params"]["id"], "01GOOD");
+    assert_eq!(event["params"]["changed"], json!(["research"]));
+    client.no_event();
+}
+
+#[test]
 fn task_list_filters_and_defaults_to_open_and_doing() {
     let daemon = Daemon::start_with(|vault| {
         std::fs::write(vault.join("categories.toml"), CATEGORIES).unwrap();
@@ -694,6 +881,21 @@ fn task_list_filters_and_defaults_to_open_and_doing() {
     assert_eq!(
         client.error_code("task.list", json!({"status": "nope"})),
         -32602
+    );
+}
+
+#[test]
+fn category_list_names_and_describes_the_categories_in_the_file() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    assert_eq!(client.ok("category.list", json!({})), json!([]));
+
+    std::fs::write(daemon.vault().join("categories.toml"), CATEGORIES).unwrap();
+
+    assert_eq!(
+        client.ok("category.list", json!({})),
+        json!([{"name": "review", "description": "A review."},
+               {"name": "ci", "description": "A build."}])
     );
 }
 

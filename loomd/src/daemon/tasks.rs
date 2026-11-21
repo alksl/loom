@@ -1,6 +1,7 @@
 //! The `task.*` methods, and what the plan methods and the watcher share with them: a task's JSON,
 //! the checks every task write makes, and the write that indexes and announces a task.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -16,7 +17,7 @@ use crate::index::{Kind, TaskRow};
 use crate::note::Reply;
 use crate::plan;
 use crate::task::{
-    self, Frontmatter, Lockable, Priority, Status, Task, Triage, TriageBy, Upsert, present,
+    self, Frontmatter, Lockable, Priority, Request, Status, Task, Triage, TriageBy, Upsert, present,
 };
 
 /// One value or a list of them, as `task.list` and `plan.list` take `status`.
@@ -112,6 +113,24 @@ pub(super) fn resolve_worktree(path: &Path) -> Result<Worktree, RpcError> {
     })
 }
 
+/// A task's research file: `research/<id>.md`, or under `archive/` once the task is archived.
+pub(super) fn research_file(vault: &Path, id: &str, archived: bool) -> PathBuf {
+    let dir = if archived {
+        "archive/research"
+    } else {
+        "research"
+    };
+    vault.join(dir).join(format!("{id}.md"))
+}
+
+/// The id of the task whose research file `file` is, when it is `<vault>/research/<id>.md`.
+pub(super) fn research_task<'a>(vault: &Path, file: &'a Path) -> Option<&'a str> {
+    if file.parent()? != vault.join("research") || file.extension()? != "md" {
+        return None;
+    }
+    file.file_stem()?.to_str()
+}
+
 fn set_worktree(meta: &mut Frontmatter, worktree: Option<&Worktree>) {
     match worktree {
         Some(worktree) => {
@@ -198,6 +217,21 @@ impl State {
         let mut value = serde_json::to_value(&row.meta).expect("a task serializes to JSON");
         value.as_object_mut().unwrap().remove("replies");
         self.add_task_computed(&mut value, &row.meta, &row.file, row.archived, categories)?;
+        let research = research_file(&self.vault, &row.meta.id, row.archived);
+        value["research"] = json!(research.is_file());
+        Ok(value)
+    }
+
+    /// The task at `row` as `task.get` returns it: a Task with its research file's text.
+    fn task_with_research_json(&self, row: &TaskRow) -> Result<Value, RpcError> {
+        let task = Task::read(&row.file)?;
+        let mut value = self.task_json(&task, &row.file, &categories(self)?)?;
+        let file = research_file(&self.vault, &row.meta.id, row.archived);
+        value["research"] = match std::fs::read_to_string(&file) {
+            Ok(text) => json!({"file": file, "text": text}),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Null,
+            Err(e) => return Err(e.into()),
+        };
         Ok(value)
     }
 
@@ -296,6 +330,7 @@ impl State {
             claimed_by: None,
             claimed_at: None,
             locked: vec![],
+            request: None,
             replies: vec![],
         };
         if params.status.is_some() {
@@ -594,9 +629,7 @@ pub(super) struct IdParams {
 }
 
 pub(super) fn get(state: &State, params: IdParams) -> Result<Value, RpcError> {
-    let row = state.find_task(&params.id)?;
-    let task = Task::read(&row.file)?;
-    state.task_json(&task, &row.file, &categories(state)?)
+    state.task_with_research_json(&state.find_task(&params.id)?)
 }
 
 #[derive(Deserialize)]
@@ -610,6 +643,7 @@ pub(super) struct ListParams {
     claimed_by: Option<String>,
     claimed: Option<bool>,
     needs_triage: Option<bool>,
+    requested: Option<bool>,
     #[serde(default)]
     archived: bool,
 }
@@ -648,6 +682,9 @@ pub(super) fn list(state: &State, params: ListParams) -> Result<Value, RpcError>
             && params
                 .needs_triage
                 .is_none_or(|needs| needs == task::needs_triage(meta, &categories))
+            && params
+                .requested
+                .is_none_or(|requested| requested == meta.request.is_some())
         {
             entries.push(state.task_entry_json(&row, &categories)?);
         }
@@ -678,6 +715,8 @@ pub(super) struct SetParams {
     #[serde(default, deserialize_with = "present")]
     parent: Option<Option<String>>,
     blocked_by: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
+    request: Option<Option<Value>>,
 }
 
 /// `task` with the fields of `params` written, the given `worktree` already resolved.
@@ -742,6 +781,11 @@ fn apply_set(
     }
     if let Some(blocked_by) = &params.blocked_by {
         meta.blocked_by = blocked_by.clone();
+    }
+    match &params.request {
+        Some(Some(_)) => return Err(invalid("task.set only clears request; use task.request")),
+        Some(None) => meta.request = None,
+        None => {}
     }
     Ok(task)
 }
@@ -880,4 +924,80 @@ pub(super) fn reply(state: &mut State, params: ReplyParams) -> Result<Value, Rpc
     })?;
     state.finish(batch);
     state.task_json(&updated.task, &row.file, &categories)
+}
+
+#[derive(Deserialize)]
+pub(super) struct RequestParams {
+    id: String,
+    by: String,
+    #[serde(default)]
+    body: String,
+}
+
+pub(super) fn request(state: &mut State, params: RequestParams) -> Result<Value, RpcError> {
+    let row = state.writable_task(&params.id)?;
+    let categories = categories(state)?;
+    let request = Request {
+        by: params.by,
+        at: now(),
+        body: params.body,
+    };
+    let mut batch = Batch::default();
+    let updated = state.write_task(&mut batch, &row.file, &categories, |task| {
+        let mut task = task.clone();
+        task.meta.request = Some(request.clone());
+        task
+    })?;
+    let value = state.task_json(&updated.task, &row.file, &categories)?;
+    let worktree = updated.task.meta.worktree.as_deref();
+    state.emit("task.requested", worktree, value.clone());
+    state.finish(batch);
+    Ok(value)
+}
+
+#[derive(Deserialize)]
+pub(super) struct ResearchParams {
+    id: String,
+    author: String,
+    body: String,
+    heading: Option<String>,
+}
+
+pub(super) fn research(state: &mut State, params: ResearchParams) -> Result<Value, RpcError> {
+    let row = state.writable_task(&params.id)?;
+    if params.heading.as_deref().is_some_and(|h| h.contains('\n')) {
+        return Err(invalid("heading is one line"));
+    }
+    let at = now();
+    let heading = params.heading.unwrap_or_else(|| at.clone());
+    let file = research_file(&state.vault, &row.meta.id, false);
+    let mut text = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    if !text.is_empty() {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push('\n');
+    }
+    let (author, body) = (&params.author, params.body.trim_end());
+    text.push_str(&format!("## {heading}\n\n_{author}, {at}_\n\n{body}\n"));
+
+    let dir = file.parent().expect("a research file has a directory");
+    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+    staged.write_all(text.as_bytes())?;
+    staged.persist(&file).map_err(|e| e.error)?;
+    state.seen_research.insert(file, text);
+    state.emit_task_changed(&row.meta, &row.file, vec!["research".to_owned()], None);
+    state.task_with_research_json(&row)
+}
+
+pub(super) fn category_list(state: &State) -> Result<Value, RpcError> {
+    let categories = categories(state)?.categories;
+    Ok(categories
+        .iter()
+        .map(|c| json!({"name": c.name, "description": c.description}))
+        .collect())
 }

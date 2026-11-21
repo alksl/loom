@@ -125,6 +125,9 @@ enum TaskCommand {
         /// Only tasks that need triage
         #[arg(long)]
         needs_triage: bool,
+        /// Only tasks with a pending request
+        #[arg(long)]
+        requested: bool,
         /// List archived tasks instead
         #[arg(long)]
         archived: bool,
@@ -167,6 +170,27 @@ enum TaskCommand {
         /// [default: $USER]
         #[arg(long)]
         author: Option<String>,
+    },
+    /// Mark a task dropped
+    Drop { id: String },
+    /// Ask a session to look into a task
+    Request {
+        id: String,
+        /// What to look into
+        text: Option<String>,
+        /// [default: $USER]
+        #[arg(long)]
+        by: Option<String>,
+    },
+    /// Append a section to a task's research file, its body read from stdin
+    Research {
+        id: String,
+        /// [default: $USER]
+        #[arg(long)]
+        author: Option<String>,
+        /// The section's heading [default: the current time]
+        #[arg(long)]
+        heading: Option<String>,
     },
     /// Print how loom parses task files, as JSON
     Inspect {
@@ -450,6 +474,7 @@ fn task(socket: Option<PathBuf>, json: bool, command: TaskCommand) -> Result<Exi
             claimed_by,
             unclaimed,
             needs_triage,
+            requested,
             archived,
         } => {
             let mut params = json!({"category": category, "plan": plan, "source": source,
@@ -466,6 +491,9 @@ fn task(socket: Option<PathBuf>, json: bool, command: TaskCommand) -> Result<Exi
             }
             if needs_triage {
                 params["needs_triage"] = json!(true);
+            }
+            if requested {
+                params["requested"] = json!(true);
             }
             ("task.list", without_nulls(params))
         }
@@ -510,6 +538,29 @@ fn task(socket: Option<PathBuf>, json: bool, command: TaskCommand) -> Result<Exi
             (
                 "task.reply",
                 json!({"id": id, "author": author, "body": body}),
+            )
+        }
+        TaskCommand::Drop { id } => ("task.set", json!({"id": id, "status": "dropped"})),
+        TaskCommand::Request { id, text, by } => {
+            let by = by.unwrap_or_else(user);
+            (
+                "task.request",
+                without_nulls(json!({"id": id, "by": by, "body": text})),
+            )
+        }
+        TaskCommand::Research {
+            id,
+            author,
+            heading,
+        } => {
+            let author = author.unwrap_or_else(user);
+            let mut body = String::new();
+            std::io::stdin().read_to_string(&mut body)?;
+            (
+                "task.research",
+                without_nulls(
+                    json!({"id": id, "author": author, "body": body, "heading": heading}),
+                ),
             )
         }
         TaskCommand::Upsert | TaskCommand::Inspect { .. } => unreachable!("handled in main"),

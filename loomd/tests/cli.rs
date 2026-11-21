@@ -469,6 +469,53 @@ fn cli_task_commands_add_list_set_claim_release_reply_and_finish_a_task() {
 }
 
 #[test]
+fn cli_task_request_research_and_drop_a_task() {
+    let daemon = Daemon::start();
+    let repo = Repo::new();
+    let cwd = &repo.path;
+    let added = daemon.json(cwd, &["task", "add", "Fix the cart"]);
+    let id = added["id"].as_str().unwrap();
+    daemon.json(cwd, &["task", "add", "Write the docs"]);
+
+    let asked = daemon.json(
+        cwd,
+        &["task", "request", id, "Why does it fail?", "--by", "anton"],
+    );
+    assert_eq!(asked["request"]["by"], "anton");
+    assert_eq!(asked["request"]["body"], "Why does it fail?");
+    let pending = daemon.json(cwd, &["task", "list", "--requested"]);
+    assert_eq!(pending.as_array().unwrap().len(), 1, "{pending}");
+    assert_eq!(pending[0]["id"], id);
+    let bare = daemon.json(cwd, &["task", "request", id]);
+    assert_eq!(bare["request"]["body"], "");
+
+    let out = daemon.loom_stdin(
+        cwd,
+        &[
+            "task",
+            "research",
+            id,
+            "--author",
+            "scout",
+            "--heading",
+            "Findings",
+            "--json",
+        ],
+        "It is the cart.\n",
+    );
+    let text = stdout_json(&out)["research"]["text"].clone();
+    let text = text.as_str().unwrap();
+    assert!(text.starts_with("## Findings\n\n_scout, "), "{text}");
+    assert!(text.ends_with("_\n\nIt is the cart.\n"), "{text}");
+
+    let dropped = daemon.ok(cwd, &["task", "drop", id]);
+    assert!(dropped.contains("dropped"), "{dropped}");
+    let open = daemon.json(cwd, &["task", "list"]);
+    assert_eq!(open.as_array().unwrap().len(), 1, "{open}");
+    assert_eq!(daemon.json(cwd, &["task", "show", id])["status"], "dropped");
+}
+
+#[test]
 fn cli_plan_commands_run_a_plan_from_proposal_to_archived_doc() {
     let daemon = Daemon::start();
     let repo = Repo::new();
