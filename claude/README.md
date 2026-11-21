@@ -1,0 +1,81 @@
+# The Claude Code plugin
+
+`.mcp.json` runs `loom mcp` as the server `loom`, and `skills/` holds the plugin's three skills.
+`.claude-plugin/marketplace.json` at the repo root lists the plugin, so the repo is its own
+marketplace.
+
+## Install
+
+The plugin installs from the repo as a local marketplace. Claude Code loads it in place from
+`claude/`, so edits apply at the next session start without reinstalling:
+
+```sh
+claude plugin marketplace add /path/to/loom
+claude plugin install loom@loom
+```
+
+Channels are a research preview, so the push of notes and tasks needs the development flag on every
+session that should receive them. Without it the tools still work and only the push is lost:
+
+```sh
+claude --dangerously-load-development-channels plugin:loom@loom
+```
+
+`server:loom` does not match, because Claude Code names a plugin's server `plugin:loom:loom`, and
+the note arrives as `<channel source="plugin:loom:loom" …>`. `claude --plugin-dir claude` loads the
+plugin for one session without installing it, as `loom@inline`; whether the channel flag accepts
+`plugin:loom@inline` is undocumented and untried. The plugin docs on the marketplace, `--plugin-dir`
+and the channel flag are at https://code.claude.com/docs/en/plugins/create and
+https://code.claude.com/docs/en/channels-reference.
+
+## What a session gets
+
+`loom mcp` (`loomd/src/mcp.rs`) is the stdio MCP server Claude spawns per session. Its tools
+forward to loomd:
+
+- Notes: `notes_list`, `note_get`, `note_reply`, `note_set_status`, `notes_refresh`.
+- Tasks: `tasks_list`, `task_get`, `task_add`, `task_set`, `task_claim`, `task_release`,
+  `task_done`, `task_reply`.
+- Plans: `plans_list`, `plan_get`, `plan_add`, `plan_expand`, `plan_start`, `plan_complete`,
+  `plan_archive`.
+
+## Identity
+
+A session claims as `claude-<ULID>@<its worktree>` and releases its claims when stdin
+closes or it gets SIGINT or SIGTERM. The server's instructions tell the session that id, its repo
+as `owner/name` or that it has none, its worktree, and whether that is the main worktree, read once
+at start.
+
+## Claims
+
+`tasks_list {claimed: false}` lists only unclaimed tasks. `task_claim` on an unclaimed
+task whose worktree, or with none its repo, is not the session's claims nothing and says where the
+task belongs, until called again with `confirmed: true`. loomd itself refuses no claim.
+
+## Pushed notes
+
+Each note added in the session's worktree arrives as a
+`notifications/claude/channel` notification. So does each note added in a worktree the session
+follows with `notes_follow`, until `notes_unfollow`. `notes_list {all: true}` lists every
+worktree's notes.
+
+## Pushed tasks
+
+`tasks_follow` adds one task stream to the followed set, until `tasks_unfollow`:
+
+- `category`: tasks added or triaged into that category.
+- `needs_triage`: tasks that need triage.
+- `plan`: each change to the plan's steps, and the plan becoming completable.
+- `repo`: the repo's new tasks and changes to their status, claim, worktree or category.
+  `repo: true` is the session's own, and the name is matched ignoring case.
+
+An event matching several followed streams is pushed once. The followed set, notes and tasks alike,
+lives in the `loom mcp` process and ends with the session.
+
+## Skills
+
+`review-notes` teaches Claude the note tools and their three rules. `tasks` is the
+contract a session keeps while it works a task or plan; it leaves which session picks up what, and
+whether a session commits, to the machine's own config. `todo`, invoked as `loom:todo`, adds one
+task from the conversation in the session's worktree, attached to a plan only when one is clearly
+in play.

@@ -10,10 +10,21 @@ function M.worktree(dir)
   return vim.fs.root(dir, ".git") or dir
 end
 
+--- How `gt` in the task list reaches a task's worktree; `M.setup` documents the two functions.
+M.worktree_hooks = {
+  open = function(path)
+    vim.cmd.tabnew()
+    vim.cmd.tcd(vim.fn.fnameescape(path))
+  end,
+}
+
 --- `opts.socket` overrides the socket path, and `opts.timeout` how long a blocking call waits in
---- ms. Calling it is optional.
+--- ms. `opts.worktree.open(path)` shows a task's worktree, by default in a new tab with that
+--- directory. `opts.worktree.create(task, cb)` makes a worktree for a task that has none and
+--- passes its path to `cb`, or nothing to give up; it has no default. Calling setup is optional.
 function M.setup(opts)
   opts = opts or {}
+  M.worktree_hooks = vim.tbl_extend("force", M.worktree_hooks, opts.worktree or {})
   if opts.socket then
     vim.g.loom_socket = opts.socket
   end
