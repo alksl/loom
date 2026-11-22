@@ -310,6 +310,8 @@ fn mcp_lists_the_tools_and_each_forwards_to_loomd() {
         "task_get",
         "task_release",
         "task_reply",
+        "task_request_done",
+        "task_research",
         "task_set",
         "tasks_follow",
         "tasks_list",
@@ -1208,4 +1210,162 @@ fn mcp_tasks_follow_repo_names_the_category_a_task_is_triaged_into() {
         "{content}"
     );
     bridge.no_notification();
+}
+
+/// A triaged task of `acme/shop`, "Cart is slow".
+fn shop_task(dir: &Path) -> Value {
+    task_add(
+        dir,
+        json!({"title": "Cart is slow", "body": "Since Monday.\n", "repo": "acme/shop",
+               "category": "bug"}),
+    )
+}
+
+#[test]
+fn mcp_tasks_follow_repo_pushes_a_request_on_one_of_its_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    let task = shop_task(dir.path());
+    bridge.ok("tasks_follow", json!({"repo": true}));
+
+    loomd_call(
+        dir.path(),
+        "task.request",
+        json!({"id": task["id"], "by": "anton", "body": "Find out why."}),
+    );
+
+    let params = bridge.notification()["params"].clone();
+    assert_eq!(
+        params["meta"],
+        json!({"kind": "task", "event": "requested", "id": task["id"], "repo": "acme/shop"})
+    );
+    let content = params["content"].as_str().unwrap();
+    for part in ["anton", "Find out why.", "Cart is slow", "Since Monday."] {
+        assert!(content.contains(part), "{part} missing from {content}");
+    }
+    bridge.no_notification();
+}
+
+#[test]
+fn mcp_pushes_a_request_on_a_task_with_no_repo_to_nobody() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    let task = task_add(dir.path(), json!({"title": "Loose", "category": "bug"}));
+    bridge.ok("tasks_follow", json!({"repo": true, "category": "bug"}));
+
+    loomd_call(
+        dir.path(),
+        "task.request",
+        json!({"id": task["id"], "by": "anton"}),
+    );
+
+    bridge.no_notification();
+}
+
+#[test]
+fn mcp_tasks_follow_repo_pushes_research_written_on_one_of_its_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    let task = shop_task(dir.path());
+    bridge.ok("tasks_follow", json!({"repo": true}));
+
+    loomd_call(
+        dir.path(),
+        "task.research",
+        json!({"id": task["id"], "author": "scout", "body": "An N+1 in Cart#total.\n"}),
+    );
+
+    let params = bridge.notification()["params"].clone();
+    assert_eq!(
+        params["meta"],
+        json!({"kind": "task", "event": "changed", "id": task["id"], "repo": "acme/shop",
+               "status": "open", "changed": "research"})
+    );
+    let content = params["content"].as_str().unwrap();
+    for part in ["Cart is slow", "research"] {
+        assert!(content.contains(part), "{part} missing from {content}");
+    }
+    bridge.no_notification();
+}
+
+#[test]
+fn mcp_task_research_writes_findings_that_task_get_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    let task = shop_task(dir.path());
+
+    bridge.ok(
+        "task_research",
+        json!({"id": task["id"], "heading": "Where it is slow", "author": "scout",
+               "body": "An N+1 in Cart#total.\n"}),
+    );
+
+    let got = bridge.ok("task_get", json!({"id": task["id"]}));
+    let text = got["research"]["text"].as_str().unwrap();
+    for part in ["## Where it is slow", "_scout, ", "An N+1 in Cart#total."] {
+        assert!(text.contains(part), "{part} missing from {text}");
+    }
+}
+
+#[test]
+fn mcp_task_research_is_by_claude_when_no_author_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    let task = shop_task(dir.path());
+
+    let written = bridge.ok(
+        "task_research",
+        json!({"id": task["id"], "body": "An N+1 in Cart#total.\n"}),
+    );
+
+    let text = written["research"]["text"].as_str().unwrap();
+    assert!(text.contains("_claude, "), "{text}");
+}
+
+#[test]
+fn mcp_task_request_done_clears_the_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    let task = shop_task(dir.path());
+    loomd_call(
+        dir.path(),
+        "task.request",
+        json!({"id": task["id"], "by": "anton"}),
+    );
+
+    let answered = bridge.ok("task_request_done", json!({"id": task["id"]}));
+
+    assert_eq!(answered["request"], Value::Null, "{answered}");
+}
+
+#[test]
+fn mcp_tasks_list_requested_lists_only_tasks_with_a_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    let asked = shop_task(dir.path());
+    shop_task(dir.path());
+    loomd_call(
+        dir.path(),
+        "task.request",
+        json!({"id": asked["id"], "by": "anton", "body": "Find out why."}),
+    );
+
+    let requested = bridge.ok("tasks_list", json!({"requested": true}));
+
+    assert_eq!(requested.as_array().unwrap().len(), 1, "{requested}");
+    assert_eq!(requested[0]["id"], asked["id"]);
 }

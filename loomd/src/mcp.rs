@@ -294,9 +294,9 @@ fn note_push(note: &Value, cwd: &Path, followed: &Mutex<Follows>) -> Option<Cust
 
 /// The channel notification for a task or plan event in a stream the session follows: a task
 /// that needs triage, a task added or triaged into a followed category, a task added to a followed
-/// repo or a change to its claim, a change to a step of a followed plan, or a followed plan
-/// becoming completable. An event matching several streams is pushed once, and a task's
-/// needs_triage is not pushed right after its `announced` add.
+/// repo, a change to its claim or research or a request on it, a change to a step of a followed
+/// plan, or a followed plan becoming completable. An event matching several streams is pushed
+/// once, and a task's needs_triage is not pushed right after its `announced` add.
 fn task_push(
     event: &Value,
     followed: &Mutex<Follows>,
@@ -346,6 +346,10 @@ fn task_push(
                               "category": category});
             Some(push(content, meta))
         }
+        "task.requested" => {
+            let repo = params["repo"].as_str()?;
+            follows(Stream::repo(repo)).then(|| requested_push(params, repo))
+        }
         "task.changed" => {
             let changed: Vec<&str> = params["changed"]
                 .as_array()
@@ -367,12 +371,12 @@ fn task_push(
                     json!({"plan": plan}),
                 ));
             }
-            let claim_moved = ["status", "claimed_by", "worktree", "category"]
+            let heard = ["status", "claimed_by", "worktree", "category", "research"]
                 .iter()
                 .any(|field| changed.contains(field));
             if let Some(repo) = params["repo"].as_str()
                 && follows(Stream::repo(repo))
-                && (gone || claim_moved)
+                && (gone || heard)
             {
                 let task = get(&params["id"]);
                 let mut meta = json!({"repo": repo});
@@ -472,6 +476,21 @@ fn change_push(
     push(content, meta)
 }
 
+/// A request on `task`, a task of the followed `repo`: who asks and what, then the task.
+fn requested_push(task: &Value, repo: &str) -> CustomNotification {
+    let id = task["id"].as_str().unwrap_or_default();
+    let request = &task["request"];
+    let by = request["by"].as_str().unwrap_or("unknown");
+    let mut content = format!("Task {id} in {repo} has a request from {by}");
+    match request["body"].as_str().filter(|body| !body.is_empty()) {
+        Some(body) => content += &format!(": {body}\n"),
+        None => content += ".\n",
+    }
+    content += &format!("\n{}", describe(task));
+    let meta = json!({"kind": "task", "event": "requested", "id": id, "repo": repo});
+    push(content, meta)
+}
+
 /// A task's title, then where it came from and how it is triaged, then its body when known.
 fn describe(task: &Value) -> String {
     let mut out = format!("{}\n", task["title"].as_str().unwrap_or_default());
@@ -542,6 +561,23 @@ struct ReplyArgs {
     body: String,
 }
 
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+struct ResearchArgs {
+    id: String,
+    /// The findings, as markdown
+    body: String,
+    /// The section's heading, one line [default: the time it is written]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    heading: Option<String>,
+    /// Who found this out, so a subagent can name itself [default: claude]
+    #[serde(default = "claude")]
+    author: String,
+}
+
+fn claude() -> String {
+    "claude".to_owned()
+}
+
 #[derive(Deserialize, schemars::JsonSchema)]
 struct StatusArgs {
     id: String,
@@ -593,6 +629,9 @@ struct TasksListArgs {
     /// Only tasks that need triage, or with false only those that don't
     #[serde(skip_serializing_if = "Option::is_none")]
     needs_triage: Option<bool>,
+    /// Only tasks with a pending request, or with false only those without one
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requested: Option<bool>,
     /// List archived tasks instead
     #[serde(skip_serializing_if = "Option::is_none")]
     archived: Option<bool>,
@@ -719,7 +758,8 @@ struct TasksFollowArgs {
     /// A plan's slug: each change to one of its steps, and when it becomes completable
     plan: Option<String>,
     /// `true` for this session's repo, or an `<owner>/<name>`, matched ignoring case: tasks added
-    /// to it, and changes to their status, claim, worktree or category, deletion or archiving
+    /// to it, requests on them, and changes to their status, claim, worktree, category or research,
+    /// deletion or archiving
     repo: Option<RepoArg>,
 }
 
@@ -930,8 +970,8 @@ impl Bridge {
     #[tool(
         description = "Push this session a task stream: tasks that come to need triage, tasks \
                        added or triaged into a category, the changes to a plan's steps and its \
-                       becoming completable, or a repo's new tasks and changes to their claim. \
-                       Returns the followed streams."
+                       becoming completable, or a repo's new tasks, the requests on them and \
+                       changes to their claim or research. Returns the followed streams."
     )]
     async fn tasks_follow(&self, Parameters(args): Parameters<TasksFollowArgs>) -> ToolResult {
         self.blocking(move |inner| {
@@ -956,7 +996,10 @@ impl Bridge {
         .await
     }
 
-    #[tool(description = "Get a task, with its body and replies.")]
+    #[tool(
+        description = "Get a task, with its body, its replies, any pending `request`, and under \
+                       `research` the text of its research file."
+    )]
     async fn task_get(&self, Parameters(args): Parameters<IdArgs>) -> ToolResult {
         self.blocking(move |inner| inner.call("task.get", json!({"id": args.id})))
             .await
@@ -1020,6 +1063,21 @@ impl Bridge {
             inner.call("task.reply", params)
         })
         .await
+    }
+
+    #[tool(
+        description = "Append findings about a task to its research file, as a section under \
+                       `heading`. Findings go here, not in a reply."
+    )]
+    async fn task_research(&self, Parameters(args): Parameters<ResearchArgs>) -> ToolResult {
+        self.blocking(move |inner| inner.call("task.research", json!(args)))
+            .await
+    }
+
+    #[tool(description = "Clear a task's pending request, once it has been answered.")]
+    async fn task_request_done(&self, Parameters(args): Parameters<IdArgs>) -> ToolResult {
+        self.blocking(move |inner| inner.call("task.set", json!({"id": args.id, "request": null})))
+            .await
     }
 
     #[tool(
