@@ -1,6 +1,7 @@
 -- The loom API. It knows notes, not reviews: callers build the anchor.
 
 local client = require("loom.client")
+local icons = require("loom.icons")
 
 local M = {}
 
@@ -21,9 +22,14 @@ M.worktree_hooks = {
 --- `opts.socket` overrides the socket path, and `opts.timeout` how long a blocking call waits in
 --- ms. `opts.worktree.open(path)` shows a task's worktree, by default in a new tab with that
 --- directory. `opts.worktree.create(task, cb)` makes a worktree for a task that has none and
---- passes its path to `cb`, or nothing to give up; it has no default. Calling setup is optional.
+--- passes its path to `cb`, or nothing to give up; it has no default. `opts.icons = false` shows
+--- words where the task views show Nerd Font glyphs, and a table replaces single glyphs by the
+--- names in `loom.icons`. Calling setup is optional.
 function M.setup(opts)
   opts = opts or {}
+  if opts.icons ~= nil then
+    icons.setup(opts.icons)
+  end
   M.worktree_hooks = vim.tbl_extend("force", M.worktree_hooks, opts.worktree or {})
   if opts.socket then
     vim.g.loom_socket = opts.socket
@@ -47,6 +53,11 @@ end
 --- Lists tasks matching `filter` (`task.list`'s params; open and doing by default), oldest first.
 function M.tasks(filter, cb)
   return client.call("task.list", filter or {}, cb)
+end
+
+--- Gets the task `id` with its research (`task.get`).
+function M.task(id, cb)
+  return client.call("task.get", { id = id }, cb)
 end
 
 --- Lists plans matching `filter` (`plan.list`'s params; every plan not archived by default).
