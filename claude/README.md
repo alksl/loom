@@ -35,7 +35,7 @@ forward to loomd:
 
 - Notes: `notes_list`, `note_get`, `note_reply`, `note_set_status`, `notes_refresh`.
 - Tasks: `tasks_list`, `task_get`, `task_add`, `task_set`, `task_claim`, `task_release`,
-  `task_done`, `task_reply`.
+  `task_done`, `task_reply`, `task_research`, `task_request_done`.
 - Plans: `plans_list`, `plan_get`, `plan_add`, `plan_expand`, `plan_start`, `plan_complete`,
   `plan_archive`.
 
@@ -66,16 +66,24 @@ worktree's notes.
 - `category`: tasks added or triaged into that category.
 - `needs_triage`: tasks that need triage.
 - `plan`: each change to the plan's steps, and the plan becoming completable.
-- `repo`: the repo's new tasks and changes to their status, claim, worktree or category.
-  `repo: true` is the session's own, and the name is matched ignoring case.
+- `repo`: the repo's new tasks, requests on its tasks, and changes to their status, claim,
+  worktree, category or research. `repo: true` is the session's own, and the name is matched
+  ignoring case.
 
 An event matching several followed streams is pushed once. The followed set, notes and tasks alike,
 lives in the `loom mcp` process and ends with the session.
 
+## Requests and research
+
+A request on a task with no repo reaches nobody and stays pending.
+`tasks_list {requested: true}` lists the pending requests, and `task_request_done` clears one.
+`task_research` appends findings to the task's research file as `claude`, or as the `author` a
+subagent passes, and `task_get` returns it as `research: {file, text}`.
+
 ## Skills
 
 `review-notes` teaches Claude the note tools and their three rules. `tasks` is the
-contract a session keeps while it works a task or plan; it leaves which session picks up what, and
-whether a session commits, to the machine's own config. `todo`, invoked as `loom:todo`, adds one
-task from the conversation in the session's worktree, attached to a plan only when one is clearly
-in play.
+contract a session keeps while it works a task or plan; it leaves which session picks up what or
+answers a request, and whether a session commits, to the machine's own config. `todo`, invoked as
+`loom:todo`, adds one task from the conversation in the session's worktree, attached to a plan
+only when one is clearly in play.

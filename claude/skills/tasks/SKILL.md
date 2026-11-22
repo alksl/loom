@@ -1,6 +1,6 @@
 ---
 name: tasks
-description: Use when working loom tasks or plans — claiming and finishing a task, triaging tasks that need a category, following a task stream, running a plan's steps, or archiving a finished plan into a doc. Also when a `<channel source="plugin:loom:loom" kind="task">` or `kind="plan"` tag arrives, or `task_claim` says a task belongs to another worktree or repo. Covers the claim contract, `tasks_list`, `tasks_follow`, triage with `task_set`, and the `plan_*` tools. Trigger on "loom task", "claim a task", "triage", "loom plan", "archive the plan", "tasks_follow". To add a task, see `loom:todo`.
+description: Use when working loom tasks or plans — claiming and finishing a task, triaging tasks that need a category, following a task stream, answering a request on a task, writing research findings, running a plan's steps, or archiving a finished plan into a doc. Also when a `<channel source="plugin:loom:loom" kind="task">` or `kind="plan"` tag arrives, or `task_claim` says a task belongs to another worktree or repo. Covers the claim contract, `tasks_list`, `tasks_follow`, triage with `task_set`, requests with `task_research` and `task_request_done`, and the `plan_*` tools. Trigger on "loom task", "claim a task", "triage", "research request", "task_research", "loom plan", "archive the plan", "tasks_follow". To add a task, see `loom:todo`.
 ---
 
 # Working loom tasks and plans
@@ -26,9 +26,10 @@ Whether you commit or only stage your work is decided by how you were started, n
 ## Claim, work, reply, done
 
 1. Pick a task. `tasks_list` lists open and doing tasks, filtered by `status`, `category`, `plan`,
-   `source`, `repo` (`<owner>/<name>`, any case), `worktree`, `claimed_by`, `needs_triage` and
-   `archived`, and `claimed: false` lists only unclaimed tasks. `task_get` gives the body and the
-   replies so far; read the replies, since a person may have answered an earlier question there.
+   `source`, `repo` (`<owner>/<name>`, any case), `worktree`, `claimed_by`, `needs_triage`,
+   `requested` and `archived`, and `claimed: false` lists only unclaimed tasks. `task_get` gives
+   the body, the replies so far and the research; read the replies, since a person may have
+   answered an earlier question there.
 2. Claim it with `task_claim`.
    - When an unclaimed task's `worktree`, or with none its `repo`, is not this session's, the
      claim is not made and the answer says where the task belongs. Stop and ask the user. Call
@@ -51,8 +52,8 @@ Nothing is pushed until you follow a stream. `tasks_follow` takes one or more of
 `tasks_unfollow` stops them.
 
 - `{repo: "<owner>/<name>"}`, any case, or `{repo: true}` for this session's repo (an error when
-  it has none): tasks added for the repo, and changes to their status, claim, worktree or
-  category, deletion or archiving.
+  it has none): tasks added for the repo, requests on them, and changes to their status, claim,
+  worktree, category or research, deletion or archiving.
 - `{category: "<name>"}`: tasks added with that category, or triaged into it later.
 - `{needs_triage: true}`: each task that comes to need triage.
 - `{plan: "<slug>"}`: each change to the plan's steps, and the plan becoming completable.
@@ -62,6 +63,27 @@ Each push arrives as a `<channel source="plugin:loom:loom" kind="task" …>` tag
 `slug`. An event matching several followed streams arrives once: a task pushed as added is not
 pushed again as needing triage, and the added push says so instead. Read the task with `task_get`
 before acting; a push is not a request to claim.
+
+## Requests and research
+
+A **request** is someone asking a session to do something with a task, most often to look into it.
+It sits on the task as `request: {by, at, body}` until a session clears it, and `body` is empty
+when they gave no text. loom takes no view on who answers one: a machine's own config decides
+that. Answer a request only when your instructions or the user make it yours, and otherwise leave
+it pending.
+
+- **Hearing one.** A session following the task's repo gets an `event="requested"` push with the
+  request's text and the task. `tasks_list {requested: true}` lists the pending ones, including
+  those on a task with no repo, which are pushed to nobody, and those made while no session was
+  following.
+- **Writing findings.** What you find out goes in the task's research file with
+  `task_research {id, body, heading?, author?}`, never in a `task_reply`: replies say what was done
+  or decided, and the research file holds what was learned. Each call appends a section. A
+  subagent passes its own name as `author`, which is otherwise `claude`. `task_get` returns the
+  file as `research.text`. A session following the repo gets an `event="changed"` push whose
+  `changed` is `research` for each section, which is how it hears its agents finish.
+- **Answering.** `task_request_done {id}` clears the request, which is how a session says it has
+  answered. Call it once the findings are written. It leaves the task's status and claim alone.
 
 ## Triage
 
