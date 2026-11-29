@@ -9,8 +9,7 @@ Responses on one connection come in request order. An event caused by a request 
 subscriber on that connection before the request's response does.
 
 Tasks and plans (everything below that names `task.*`, `plan.*` or `categories.toml`) are loom
-v2, [`.plans/2026-11-15-loom-tasks.md`](.plans/2026-11-15-loom-tasks.md), and the `loom` CLI and
-`loom mcp` reach them as well as notes.
+v2, and the `loom` CLI and `loom mcp` reach them as well as notes.
 
 ## The vault
 
@@ -38,6 +37,40 @@ is. A method writes only the fields it changes, and leaves the body and every ot
 byte-for-byte as they were, the way `note::write_owned` splices a note's `status`, `replies` and
 `anchor`. The same mtime check guards each write, and a write that keeps losing the race fails
 with `-32005`. A field changed by hand in nvim is taken as the person's, as with notes.
+
+### The note file
+
+```markdown
+---
+id: 01JCX…
+kind: review
+created: 2026-11-14T10:02:00Z
+repo: { remote: git@example.com:acme/shop.git, worktree: /src/shop-feat, branch: feat }
+anchor:
+  type: range            # range | file | message
+  path: lib/cart.rb
+  start: 39
+  end: 40
+  rev: 4f2a9c1e07…       # absent means the working tree
+  subject: Apply discounts before tax
+  state: ok              # ok | drifted | orphaned
+  snippet: |
+    items.sum(&:price).
+    then { |total| total - discount }
+status: open             # open | addressed
+replies:
+  - { author: claude, at: 2026-11-14T10:20:00Z, body: "Staged a fixup on 4f2a…" }
+---
+This drops the discount when the cart is empty.
+```
+
+`range` covers working-tree and pinned-commit notes. `file` is a note on a whole file at a commit,
+with no snippet. `message` is a note on a commit message, located by its snippet.
+
+Refresh relocates each anchor by its snippet. A `drifted` anchor's snippet is no longer found in the
+file, or matches in more than one place. When an anchor's `rev` is off the branch, refresh looks for
+a commit on the branch with the same `subject` and re-pins to it; if none matches, the anchor is
+`orphaned`.
 
 ### The task file
 
@@ -232,9 +265,9 @@ file:
 }
 ```
 
-`anchor.type` is `range`, `file` or `message`, with the fields the plan's
-[note file](.plans/2026-11-14-loom-v1.md#the-note-file) section gives each. A `range` without `rev`
-is on the working tree. Timestamps are UTC RFC 3339 to the second.
+`anchor.type` is `range`, `file` or `message`, with the fields the
+[note file](#the-note-file) section gives each. A `range` without `rev` is on the working tree.
+Timestamps are UTC RFC 3339 to the second.
 
 **Entry** is a note as the index knows it, enough to open the file and jump to the anchor.
 `path`, `start` and `end` are `null` when the anchor type has none:
@@ -424,7 +457,7 @@ Writing to an archived plan fails with `-32013`.
 
 ### Search
 
-`search` is not part of this contract yet. It arrives in stage 3 and is specified here then.
+`search` is not part of this contract yet. It is specified here when it is built.
 
 ## Events
 
