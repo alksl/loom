@@ -30,6 +30,36 @@
     "url": "https://api.github.example.com/notifications/threads/9002"
   },
   {
+    "id": "9007",
+    "unread": true,
+    "reason": "review_requested",
+    "updated_at": "2026-11-15T09:20:00Z",
+    "last_read_at": null,
+    "subject": {
+      "title": "Show stock per warehouse",
+      "url": "https://api.github.example.com/repos/acme/shop/pulls/415",
+      "latest_comment_url": null,
+      "type": "PullRequest"
+    },
+    "repository": {"full_name": "acme/shop", "html_url": "https://github.example.com/acme/shop"},
+    "url": "https://api.github.example.com/notifications/threads/9007"
+  },
+  {
+    "id": "9008",
+    "unread": true,
+    "reason": "author",
+    "updated_at": "2026-11-15T09:25:00Z",
+    "last_read_at": null,
+    "subject": {
+      "title": "Cache the price list",
+      "url": "https://api.github.example.com/repos/acme/shop/pulls/401",
+      "latest_comment_url": null,
+      "type": "PullRequest"
+    },
+    "repository": {"full_name": "acme/shop", "html_url": "https://github.example.com/acme/shop"},
+    "url": "https://api.github.example.com/notifications/threads/9008"
+  },
+  {
     "id": "9003",
     "unread": true,
     "reason": "ci_activity",

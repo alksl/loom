@@ -101,7 +101,19 @@ pub struct Link {
 #[serde(rename_all = "lowercase")]
 pub enum Upstream {
     Open,
+    Draft,
+    Merged,
     Closed,
+}
+
+impl Upstream {
+    /// The status an upstream value moves a task to: `done` once the item is merged or closed.
+    pub fn status(self) -> Status {
+        match self {
+            Upstream::Open | Upstream::Draft => Status::Open,
+            Upstream::Merged | Upstream::Closed => Status::Done,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -263,10 +275,10 @@ impl Upsert {
                 id: id.to_owned(),
                 created: created.to_owned(),
                 title: self.title.clone(),
-                status: match self.upstream.flatten() {
-                    Some(Upstream::Closed) => Status::Done,
-                    _ => Status::Open,
-                },
+                status: self
+                    .upstream
+                    .flatten()
+                    .map_or(Status::Open, Upstream::status),
                 source: Some(self.source.clone()),
                 external_id: Some(self.external_id.clone()),
                 key: self.key.clone(),
@@ -295,9 +307,9 @@ impl Upsert {
     /// The task an upsert leaves behind on an existing task.
     ///
     /// It rewrites `title`, and `url` and `upstream` when given (`null` clears them), moves
-    /// `status` with a change of `upstream` while `status` is not locked, adds `tags`, and fills
-    /// an empty `category` as a rule. A pair the task does not know yet joins its `links`, and a
-    /// `key` fills an empty one.
+    /// `status` when `upstream` crosses between open and done while `status` is not locked, adds
+    /// `tags`, and fills an empty `category` as a rule. A pair the task does not know yet joins its
+    /// `links`, and a `key` fills an empty one.
     pub fn apply(&self, task: &Task) -> Task {
         let mut task = task.clone();
         let pair = (self.source.as_str(), self.external_id.as_str());
@@ -316,12 +328,12 @@ impl Upsert {
             meta.url = url.clone();
         }
         if let Some(upstream) = self.upstream {
-            if meta.upstream != upstream && !meta.locked.contains(&Lockable::Status) {
-                match upstream {
-                    Some(Upstream::Open) => meta.status = Status::Open,
-                    Some(Upstream::Closed) => meta.status = Status::Done,
-                    None => {}
-                }
+            let side = upstream.map(Upstream::status);
+            if let Some(status) = side
+                && side != meta.upstream.map(Upstream::status)
+                && !meta.locked.contains(&Lockable::Status)
+            {
+                meta.status = status;
             }
             meta.upstream = upstream;
         }
@@ -366,7 +378,7 @@ status: open             # open | doing | done | dropped
 source: github
 external_id: "9876543210"
 url: https://example.com/acme/shop/pull/412
-upstream: open           # open | closed
+upstream: open           # open | draft | merged | closed
 repo: acme/shop
 worktree: null
 category: review
@@ -502,7 +514,7 @@ Someone asked for a review of the discount change.
     fn task_rejects_values_outside_the_contract() {
         for (field, bad) in [
             ("status: open", "status: blocked"),
-            ("upstream: open", "upstream: merged"),
+            ("upstream: open", "upstream: abandoned"),
             ("priority: normal", "priority: p1"),
             ("triage: { by: rule", "triage: { by: robot"),
             ("locked: []", "locked: [title]"),
@@ -651,6 +663,8 @@ Someone asked for a review of the discount change.
         for (upstream, status) in [
             (None, Status::Open),
             (Some(Upstream::Open), Status::Open),
+            (Some(Upstream::Draft), Status::Open),
+            (Some(Upstream::Merged), Status::Done),
             (Some(Upstream::Closed), Status::Done),
         ] {
             let mut upsert = upsert();
@@ -730,6 +744,67 @@ Someone asked for a review of the discount change.
         let mut reopened_task = example();
         reopened_task.meta = done;
         assert_eq!(upsert().apply(&reopened_task).meta.status, Status::Open);
+    }
+
+    #[test]
+    fn task_reads_every_upstream_value() {
+        for (value, upstream) in [
+            ("open", Upstream::Open),
+            ("draft", Upstream::Draft),
+            ("merged", Upstream::Merged),
+            ("closed", Upstream::Closed),
+        ] {
+            let text = EXAMPLE.replacen("upstream: open", &format!("upstream: {value}"), 1);
+
+            let task = Task::parse(&text).unwrap();
+
+            assert_eq!(task.meta.upstream, Some(upstream));
+        }
+    }
+
+    #[test]
+    fn upsert_moves_status_when_upstream_crosses_between_open_and_done() {
+        for (from, to, status) in [
+            (Some(Upstream::Draft), Upstream::Merged, Status::Done),
+            (Some(Upstream::Open), Upstream::Merged, Status::Done),
+            (Some(Upstream::Draft), Upstream::Closed, Status::Done),
+            (Some(Upstream::Merged), Upstream::Open, Status::Open),
+            (Some(Upstream::Closed), Upstream::Draft, Status::Open),
+            (None, Upstream::Draft, Status::Open),
+            (None, Upstream::Merged, Status::Done),
+        ] {
+            let mut existing = example();
+            existing.meta.status = Status::Doing;
+            existing.meta.upstream = from;
+            let mut upsert = upsert();
+            upsert.upstream = Some(Some(to));
+
+            let task = upsert.apply(&existing).meta;
+
+            assert_eq!(task.status, status, "{from:?} to {to:?}");
+            assert_eq!(task.upstream, Some(to));
+        }
+    }
+
+    #[test]
+    fn upsert_leaves_status_alone_when_upstream_stays_on_its_side() {
+        for (from, to) in [
+            (Upstream::Draft, Upstream::Open),
+            (Upstream::Open, Upstream::Draft),
+            (Upstream::Closed, Upstream::Merged),
+            (Upstream::Merged, Upstream::Closed),
+        ] {
+            let mut existing = example();
+            existing.meta.status = Status::Doing;
+            existing.meta.upstream = Some(from);
+            let mut upsert = upsert();
+            upsert.upstream = Some(Some(to));
+
+            let task = upsert.apply(&existing).meta;
+
+            assert_eq!(task.status, Status::Doing, "{from:?} to {to:?}");
+            assert_eq!(task.upstream, Some(to));
+        }
     }
 
     #[test]
