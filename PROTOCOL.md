@@ -52,7 +52,7 @@ external_id: "9876543210"
 key: "github:acme/shop#412"
 links: []                # other sources' {source, external_id} that joined by key
 url: https://example.com/acme/shop/pull/412
-upstream: open           # open | closed
+upstream: open           # open | draft | merged | closed
 repo: acme/shop
 worktree: null
 category: review
@@ -94,9 +94,12 @@ field is `null` when unset, and a list is `[]`.
   that point at it, and each pair points at one task across `tasks/` and `archive/tasks/`.
 - `url`, string or null. The creator. On a task with a `source`, every upsert that gives it
   rewrites it.
-- `upstream`, `open`, `closed` or null: the item's state at its source. The source, at every
-  upsert that gives it. While `status` is not in `locked`, an upsert that changes `upstream` also
-  sets `status`: `open` to `open`, `closed` to `done`.
+- `upstream`, `open`, `draft`, `merged`, `closed` or null: the item's state at its source, where
+  `draft` and `merged` are for pull requests. The source, at every upsert that gives it. `open` and
+  `draft` are the open side, `merged` and `closed` the done side. While `status` is not in
+  `locked`, an upsert that moves `upstream` onto the other side, or from null onto either, also
+  sets `status`: `open` on the open side, `done` on the done side. A move within one side, such as
+  `draft` to `open`, leaves `status` alone.
 - `repo`, string or null, `<owner>/<name>` as the forge shows it, such as `acme/shop`. The creator
   or `task.set`. When a task is given a `worktree` and no `repo`, loomd derives it from the last
   two path segments of the worktree's default remote, without `.git`.
@@ -339,11 +342,11 @@ the same plan and not make a cycle (`-32602`). In `task.set`, a key left out kee
   of the fields this call changed, and the Task. It finds its task by the pair first, as creator or
   link, then by `key` among the tasks in `tasks/`, so running a source twice adds nothing and two
   sources with one `key` share a task; a task found by `key` adds the pair to its `links`. With no
-  match it creates a task with every field given, `status` from `upstream` (`closed` makes it
-  `done`, anything else `open`), and `triage: {by: "rule"}` when `category` is given. On an
+  match it creates a task with every field given, `status` from `upstream` (`merged` or `closed`
+  makes it `done`, anything else `open`), and `triage: {by: "rule"}` when `category` is given. On an
   existing task it rewrites `title`, rewrites `url` and `upstream` when they are given (a key
-  left out keeps its value, and `null` clears it), moves `status` with `upstream` while
-  `status` is not locked, adds `tags`, and fills an empty, unlocked `category` with
+  left out keeps its value, and `null` clears it), moves `status` when `upstream` crosses
+  sides while `status` is not locked, adds `tags`, and fills an empty, unlocked `category` with
   `triage: {by: "rule"}`. It never writes `claimed_by`, `body`, `priority`, `repo`, `worktree`,
   `request` or a locked field after creation. A match on an archived task, which only the pair
   can find, changes nothing and returns it with `created: false` and `changed: []`.

@@ -272,6 +272,35 @@ fn task_upsert_leaves_a_status_and_category_locked_by_task_set() {
 }
 
 #[test]
+fn task_upsert_announces_a_draft_leaving_draft_without_moving_status() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    upsert(&mut client, github("1", json!({"upstream": "draft"})));
+    client.ok("subscribe", json!({}));
+
+    let ready = upsert(&mut client, github("1", json!({"upstream": "open"})));
+
+    assert_eq!(ready["changed"], json!(["upstream"]));
+    assert_eq!(ready["task"]["status"], "open");
+    let event = client.event();
+    assert_eq!(event["method"], "task.changed");
+    assert_eq!(event["params"]["changed"], json!(["upstream"]));
+}
+
+#[test]
+fn task_upsert_marks_a_merged_pull_request_done() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    upsert(&mut client, github("1", json!({"upstream": "open"})));
+
+    let merged = upsert(&mut client, github("1", json!({"upstream": "merged"})));
+
+    assert_eq!(merged["changed"], json!(["status", "upstream"]));
+    assert_eq!(merged["task"]["status"], "done");
+    assert_eq!(merged["task"]["upstream"], "merged");
+}
+
+#[test]
 fn task_upsert_rejects_a_category_outside_the_file() {
     let daemon = Daemon::start_with(|vault| {
         std::fs::write(vault.join("categories.toml"), CATEGORIES).unwrap();

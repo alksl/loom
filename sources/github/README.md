@@ -1,14 +1,31 @@
 # GitHub notifications source
 
 `loom-github` turns each GitHub notification thread in the owners you allow into a loom task,
-and moves the task to `done` when its pull request or issue closes. It is a short bash script
-around `gh api`, with its jq programs in the `.jq` files beside it, and a placeholder until the
-real source is settled. It only reads from GitHub, as whatever account `gh auth status` shows.
+and moves the task to `done` when its pull request merges or closes or its issue closes. It is a
+short bash script around `gh api`, with its jq programs in the `.jq` files beside it, and a
+placeholder until the real source is settled. It only reads from GitHub, as whatever account
+`gh auth status` shows.
 
 Each run fetches the unread threads updated since the last successful run, and saves the new time
 only when every upsert succeeds, so a failed run is retried in full. A thread you read on
 github.com before the next run never reaches loom, so for a first import of what you have already
 read, run once with `--full`.
+
+## Upstream
+
+Each task's `upstream` comes from the thread's pull request or issue, fetched once per thread from
+its subject URL (the pulls endpoint for a pull request):
+
+| subject                      | `upstream`                       |
+| ---------------------------- | -------------------------------- |
+| pull request, `merged: true` | `merged`                         |
+| other closed pull request    | `closed`                         |
+| open pull request, `draft`   | `draft`                          |
+| other open pull request      | `open`                           |
+| issue                        | `open` or `closed`, from `state` |
+
+The rules are in [`subject.jq`](subject.jq). A task already in the vault takes the new value at
+the next run that sees its thread again; `--full` revisits every thread of the last 7 days.
 
 ## Triage rules
 
