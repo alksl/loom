@@ -248,6 +248,7 @@ fn task_inspect_prints_every_field_of_a_task_as_json() {
             "claimed_at": "2026-11-15T10:00:00Z",
             "locked": ["status"],
             "request": null,
+            "comments": [],
             "replies": [{"author": "claude", "at": "2026-11-15T10:20:00Z", "body": "On it"}],
             "body": "Someone asked for a review.\n",
         })]

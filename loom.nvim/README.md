@@ -106,6 +106,23 @@ The list's keys work here too; `g?` lists them by where they work.
   body they edit as usual, with counts, registers and `.`.
 - **Behind `<localleader>`, anywhere:** those six keys, `gt` and `gx`, so every action is
   reachable from the body too.
+- **`R` on a visual selection of research lines:** comment on those lines, in a small buffer that
+  sends on `:w`, for the session following the task's repo to answer. A selection in the body
+  stays the built-in `R`, and one that leaves the research warns and sends nothing.
+
+A pending comment shows under the last line it is on, in virtual lines that leave the research's
+lines as they are, and those lines are highlighted with `LoomRequest`:
+
+```
+── Research ────────────────────────────────────────────────
+It is dropped in `Cart#total`.
+person · 2 minutes ago · comment, pending
+  Which cart, the empty one?
+```
+
+When the research has changed under a comment so that its lines are gone or repeated, the comment
+is listed under the Research rule instead, with the lines it was on quoted after `>`. The session
+answers by editing the research and clearing the comment, and the comment disappears with it.
 
 `u` stays undo everywhere; reopening a closed task is the list's.
 

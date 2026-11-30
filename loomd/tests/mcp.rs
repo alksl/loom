@@ -306,12 +306,14 @@ fn mcp_lists_the_tools_and_each_forwards_to_loomd() {
         "plans_list",
         "task_add",
         "task_claim",
+        "task_comment_done",
         "task_done",
         "task_get",
         "task_release",
         "task_reply",
         "task_request_done",
         "task_research",
+        "task_research_edit",
         "task_set",
         "tasks_follow",
         "tasks_list",
@@ -1368,4 +1370,86 @@ fn mcp_tasks_list_requested_lists_only_tasks_with_a_request() {
 
     assert_eq!(requested.as_array().unwrap().len(), 1, "{requested}");
     assert_eq!(requested[0]["id"], asked["id"]);
+}
+
+/// A task of acme/shop with research whose line 5 is `An N+1 in Cart#total.`.
+fn researched_shop_task(dir: &Path) -> Value {
+    let task = shop_task(dir);
+    loomd_call(
+        dir,
+        "task.research",
+        json!({"id": task["id"], "author": "scout", "body": "An N+1 in Cart#total.\n"}),
+    );
+    task
+}
+
+fn comment_on_line_5(dir: &Path, task: &Value) -> Value {
+    let commented = loomd_call(
+        dir,
+        "task.comment",
+        json!({"id": task["id"], "by": "person", "body": "Which query?", "start": 5, "end": 5,
+               "snippet": "An N+1 in Cart#total.\n"}),
+    );
+    commented["comments"][0].clone()
+}
+
+#[test]
+fn mcp_task_comment_reaches_a_session_following_the_repo() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    let task = researched_shop_task(dir.path());
+    bridge.ok("tasks_follow", json!({"repo": true}));
+
+    let comment = comment_on_line_5(dir.path(), &task);
+
+    let params = bridge.notification()["params"].clone();
+    assert_eq!(
+        params["meta"],
+        json!({"kind": "task", "event": "commented", "id": task["id"], "repo": "acme/shop",
+               "comment": comment["id"]})
+    );
+    let content = params["content"].as_str().unwrap();
+    for part in [
+        "person",
+        "lines 5-5",
+        "> An N+1 in Cart#total.",
+        "Which query?",
+        "Cart is slow",
+    ] {
+        assert!(content.contains(part), "{part} missing from {content}");
+    }
+    bridge.no_notification();
+}
+
+#[test]
+fn mcp_task_comment_is_answered_by_editing_the_research_and_clearing_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    let task = researched_shop_task(dir.path());
+    let comment = comment_on_line_5(dir.path(), &task);
+    let listed = bridge.ok("tasks_list", json!({"commented": true}));
+
+    bridge.ok(
+        "task_research_edit",
+        json!({"id": task["id"], "old": "An N+1 in Cart#total.",
+               "new": "An N+1 on line_items in Cart#total."}),
+    );
+    let cleared = bridge.ok(
+        "task_comment_done",
+        json!({"id": task["id"], "comment": comment["id"]}),
+    );
+
+    assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed[0]["id"], task["id"]);
+    assert_eq!(cleared["comments"], json!([]));
+    let got = loomd_call(dir.path(), "task.get", json!({"id": task["id"]}));
+    let text = got["research"]["text"].as_str().unwrap();
+    assert!(
+        text.contains("An N+1 on line_items in Cart#total."),
+        "{text}"
+    );
 }

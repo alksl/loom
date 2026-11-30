@@ -1,6 +1,6 @@
 ---
 name: tasks
-description: Use when working loom tasks or plans — claiming and finishing a task, triaging tasks that need a category, following a task stream, answering a request on a task, writing research findings, running a plan's steps, or archiving a finished plan into a doc. Also when a `<channel source="plugin:loom:loom" kind="task">` or `kind="plan"` tag arrives, or `task_claim` says a task belongs to another worktree or repo. Covers the claim contract, `tasks_list`, `tasks_follow`, triage with `task_set`, requests with `task_research` and `task_request_done`, and the `plan_*` tools. Trigger on "loom task", "claim a task", "triage", "research request", "task_research", "loom plan", "archive the plan", "tasks_follow". To add a task, see `loom:todo`.
+description: Use when working loom tasks or plans — claiming and finishing a task, triaging tasks that need a category, following a task stream, answering a request on a task, writing research findings, answering a comment on a task's research, running a plan's steps, or archiving a finished plan into a doc. Also when a `<channel source="plugin:loom:loom" kind="task">` or `kind="plan"` tag arrives, or `task_claim` says a task belongs to another worktree or repo. Covers the claim contract, `tasks_list`, `tasks_follow`, triage with `task_set`, requests with `task_research` and `task_request_done`, research comments with `task_research_edit` and `task_comment_done`, and the `plan_*` tools. Trigger on "loom task", "claim a task", "triage", "research request", "task_research", "research comment", "loom plan", "archive the plan", "tasks_follow". To add a task, see `loom:todo`.
 ---
 
 # Working loom tasks and plans
@@ -27,9 +27,9 @@ Whether you commit or only stage your work is decided by how you were started, n
 
 1. Pick a task. `tasks_list` lists open and doing tasks, filtered by `status`, `category`, `plan`,
    `source`, `repo` (`<owner>/<name>`, any case), `worktree`, `claimed_by`, `needs_triage`,
-   `requested` and `archived`, and `claimed: false` lists only unclaimed tasks. `task_get` gives
-   the body, the replies so far and the research; read the replies, since a person may have
-   answered an earlier question there.
+   `requested`, `commented` and `archived`, and `claimed: false` lists only unclaimed tasks.
+   `task_get` gives the body, the replies so far and the research; read the replies, since a person
+   may have answered an earlier question there.
 2. Claim it with `task_claim`.
    - When an unclaimed task's `worktree`, or with none its `repo`, is not this session's, the
      claim is not made and the answer says where the task belongs. Stop and ask the user. Call
@@ -52,8 +52,8 @@ Nothing is pushed until you follow a stream. `tasks_follow` takes one or more of
 `tasks_unfollow` stops them.
 
 - `{repo: "<owner>/<name>"}`, any case, or `{repo: true}` for this session's repo (an error when
-  it has none): tasks added for the repo, requests on them, and changes to their status, claim,
-  worktree, category or research, deletion or archiving.
+  it has none): tasks added for the repo, requests and research comments on them, and changes to
+  their status, claim, worktree, category or research, deletion or archiving.
 - `{category: "<name>"}`: tasks added with that category, or triaged into it later.
 - `{needs_triage: true}`: each task that comes to need triage.
 - `{plan: "<slug>"}`: each change to the plan's steps, and the plan becoming completable.
@@ -84,6 +84,22 @@ it pending.
   `changed` is `research` for each section, which is how it hears its agents finish.
 - **Answering.** `task_request_done {id}` clears the request, which is how a session says it has
   answered. Call it once the findings are written. It leaves the task's status and claim alone.
+
+A **comment** is a person pointing at lines of a task's research and saying what is wrong or
+unclear there. Comments sit on the task as `comments`, each `{id, by, at, body, start, end,
+snippet}`, until a session clears them; a task can hold several. The same config that decides who
+answers requests decides who answers comments.
+
+- **Hearing one.** A session following the task's repo gets an `event="commented"` push naming
+  who commented, the lines with their text quoted, and the comment; its `comment` attribute is the
+  comment's id. `tasks_list {commented: true}` lists the tasks with comments nobody has cleared.
+- **Answering.** Read the task with `task_get`, whose comments carry where their snippet is now and
+  a `state` of `ok` or `drifted`. Change the research where the comment points with
+  `task_research_edit {id, old, new}`: `old` must occur exactly once in the file, so quote enough
+  to make it unique. Don't append a section and don't reply under the comment; the edited research
+  is the answer. Then `task_comment_done {id, comment}` clears it. A drifted comment's lines have
+  changed since it was written; find the passage it meant by its snippet and body, or, when it no
+  longer applies, clear it and say why in a `task_reply`.
 
 ## Triage
 

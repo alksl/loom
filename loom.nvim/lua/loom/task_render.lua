@@ -98,12 +98,55 @@ local function add_entry(lines, entry, now)
   end
 end
 
-local function add_research(lines, research, width)
-  table.insert(lines, {})
-  table.insert(lines, rule(width, "Research"))
-  for _, text in ipairs(text_lines(research.text)) do
-    table.insert(lines, { { text } })
+--- A comment's virtual lines: who and when, the lines it quoted when it has drifted from them,
+--- then its text, all in `LoomRequest`.
+local function comment_lines(comment, now)
+  local state = comment.state == "ok" and "pending" or comment.state
+  local meta = table.concat({
+    comment.by,
+    ago(M.epoch(comment.at), now),
+    "comment, " .. state,
+  }, " · ")
+  local lines = { { { icons.with("request", meta), "LoomRequest" } } }
+  if comment.state ~= "ok" then
+    for _, text in ipairs(text_lines(comment.snippet)) do
+      table.insert(lines, { { "  > " .. text, "LoomRequest" } })
+    end
   end
+  for _, text in ipairs(text_lines(comment.body)) do
+    table.insert(lines, { { text == "" and "" or "  " .. text, "LoomRequest" } })
+  end
+  return lines
+end
+
+--- Adds the research under its rule. Returns where its text starts and how many lines it has, as
+--- `{row, lines}`, and the comments as `{row, lines}` of virtual lines to draw below `row`: each
+--- under its last line, or under the rule once it has drifted. The rows count from zero in
+--- `lines`, and the rows a comment is on join `marks` as `{row, group}`.
+local function add_research(lines, task, opts, marks)
+  table.insert(lines, {})
+  table.insert(lines, rule(opts.width, "Research"))
+  local rule_row, first = #lines - 1, #lines
+  local text = text_lines(task.research.text)
+  for _, line in ipairs(text) do
+    table.insert(lines, { { line } })
+  end
+  local virt, drifted = {}, {}
+  for _, comment in ipairs(task.comments or {}) do
+    if comment.state == "ok" then
+      local last = first + math.min(comment["end"], #text) - 1
+      for row = first + comment.start - 1, last do
+        table.insert(marks, { row, "LoomRequest" })
+      end
+      table.insert(virt, { row = last, lines = comment_lines(comment, opts.now) })
+    else
+      vim.list_extend(drifted, comment_lines(comment, opts.now))
+    end
+  end
+  if drifted[1] then
+    table.insert(virt, 1, { row = rule_row, lines = drifted })
+  end
+  return { row = first, lines = #text }, virt
 end
 
 local function add_thread(lines, entries, width, now)
@@ -260,21 +303,24 @@ local function head_lines(task, opts)
   return lines
 end
 
-local function tail_lines(task, width, now)
-  local lines = {}
+--- The lines below the body, and what `add_research` says of the research when there is any.
+local function tail_lines(task, opts)
+  local lines, marks = {}, {}
+  local research, virt
   if task.research then
-    add_research(lines, task.research, width)
+    research, virt = add_research(lines, task, opts, marks)
   end
   local entries = thread_entries(task)
   if entries[1] then
-    add_thread(lines, entries, width, now)
+    add_thread(lines, entries, opts.width, opts.now)
   end
-  return lines
+  return lines, research, virt, marks
 end
 
 --- `chunk_lines`, each a list of `{text, group?}`, as `{lines, highlights}`: the text of every
---- line, and a `{row, start_col, end_col, group}` for every chunk that names a group.
-local function section(chunk_lines)
+--- line, and a `{row, start_col, end_col, group}` for every chunk that names a group and for every
+--- whole line `marks` names as `{row, group}`.
+local function section(chunk_lines, marks)
   local lines, highlights = {}, {}
   for row, chunks in ipairs(chunk_lines) do
     local text = ""
@@ -286,6 +332,9 @@ local function section(chunk_lines)
     end
     table.insert(lines, text)
   end
+  for _, mark in ipairs(marks or {}) do
+    table.insert(highlights, { mark[1], 0, #lines[mark[1] + 1], mark[2] })
+  end
   return { lines = lines, highlights = highlights }
 end
 
@@ -293,13 +342,19 @@ end
 --- times relative to `opts.now`, a Unix time; `opts.updated` is when the task was last written,
 --- if known. Returns `{head, body, tail}`: `body` is the body's lines, and
 --- `head` and `tail` are what goes above and below it, each as `{lines, highlights}` with every
---- highlight a `{row, start_col, end_col, group}` counted from zero within its part.
+--- highlight a `{row, start_col, end_col, group}` counted from zero within its part. A tail with
+--- research also has `research`, `{row, lines}`, where its text starts and how long it is, and
+--- `virt`, the pending comments as `{row, lines}`: virtual lines, each a list of `{text, group}`,
+--- to draw below that row.
 function M.render(task, opts)
   local body = text_lines(task.body)
+  local tail_chunks, research, virt, marks = tail_lines(task, opts)
+  local tail = section(tail_chunks, marks)
+  tail.research, tail.virt = research, virt
   return {
     head = section(head_lines(task, opts)),
     body = body[1] and body or { "" },
-    tail = section(tail_lines(task, opts.width, opts.now)),
+    tail = tail,
   }
 end
 

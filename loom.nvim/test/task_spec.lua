@@ -311,6 +311,69 @@ describe("a rendered task", function()
     H.eq({ { 1, 0, #out.tail.lines[2], "LoomRule" } }, highlights_of(out.tail, 1))
   end)
 
+  describe("with comments on the research", function()
+    local research = {
+      file = "/vault/research/01JD.md",
+      text = "## Where it fails\n\nIn the cart.\nOnly on CI.\n",
+    }
+
+    local function comment(fields)
+      return vim.tbl_extend("force", {
+        id = "01JD2L",
+        by = "person",
+        at = "2026-11-20T12:58:00Z",
+        body = "Which cart?\nThe empty one?",
+        start = 3,
+        ["end"] = 4,
+        snippet = "In the cart.\nOnly on CI.\n",
+        state = "ok",
+      }, fields or {})
+    end
+
+    it("draws a pending comment as virtual lines under its last line", function()
+      local out = rendered({ research = research, comments = { comment() } })
+
+      H.eq({
+        {
+          row = 5,
+          lines = {
+            { { "\u{f252} person · 2 minutes ago · comment, pending", "LoomRequest" } },
+            { { "  Which cart?", "LoomRequest" } },
+            { { "  The empty one?", "LoomRequest" } },
+          },
+        },
+      }, out.tail.virt)
+      H.eq(6, #out.tail.lines)
+    end)
+
+    it("highlights the lines a comment is on", function()
+      local out = rendered({ research = research, comments = { comment() } })
+
+      H.eq({ "LoomRequest" }, groups_of(out.tail, 4))
+      H.eq({ "LoomRequest" }, groups_of(out.tail, 5))
+      H.eq({}, groups_of(out.tail, 2))
+    end)
+
+    it("lists a drifted comment under the Research rule, with the lines it quoted", function()
+      local drifted = comment({ state = "drifted", body = "Which cart?" })
+
+      local out = rendered({ research = research, comments = { drifted } })
+
+      H.eq({
+        {
+          row = 1,
+          lines = {
+            { { "\u{f252} person · 2 minutes ago · comment, drifted", "LoomRequest" } },
+            { { "  > In the cart.", "LoomRequest" } },
+            { { "  > Only on CI.", "LoomRequest" } },
+            { { "  Which cart?", "LoomRequest" } },
+          },
+        },
+      }, out.tail.virt)
+      H.eq({}, groups_of(out.tail, 4))
+    end)
+  end)
+
   describe("with replies and a pending request", function()
     local thread = {
       replies = {
@@ -769,6 +832,80 @@ describe("the task buffer", function()
       vim.api.nvim_feedkeys("ge", "x", false)
 
       H.eq(vim.uv.fs_realpath(research.file), vim.uv.fs_realpath(vim.api.nvim_buf_get_name(0)))
+    end)
+
+    --- The text of every virtual line in the current buffer, each line's chunks joined.
+    local function virtual_lines()
+      local out = {}
+      local marks = vim.api.nvim_buf_get_extmarks(0, -1, 0, -1, { details = true })
+      for _, mark in ipairs(marks) do
+        for _, line in ipairs(mark[4].virt_lines or {}) do
+          local text = ""
+          for _, chunk in ipairs(line) do
+            text = text .. chunk[1]
+          end
+          table.insert(out, text)
+        end
+      end
+      return out
+    end
+
+    local function select_lines(first, last)
+      vim.api.nvim_win_set_cursor(0, { vim.fn.index(lines(), first) + 1, 0 })
+      vim.api.nvim_feedkeys("V", "x", false)
+      vim.api.nvim_win_set_cursor(0, { vim.fn.index(lines(), last) + 1, 0 })
+    end
+
+    it("sends a comment on the selected research lines on R in visual mode and :w", function()
+      ui.task(review.id)
+      select_lines("## Where it fails", "In the empty cart.")
+
+      vim.api.nvim_feedkeys("R", "x", false)
+      vim.api.nvim_buf_set_lines(0, 0, -1, false, { "Too vague." })
+      vim.cmd.write()
+
+      local stamp = vim.split(research.text, "\n")[3]
+      local comments
+      H.wait("the comment to be stored", function()
+        comments = call("task.get", { id = review.id }).comments
+        return comments[1] ~= nil
+      end)
+      H.eq("person", comments[1].by)
+      H.eq("Too vague.", comments[1].body)
+      H.eq({ 1, 5 }, { comments[1].start, comments[1]["end"] })
+      H.eq("## Where it fails\n\n" .. stamp .. "\n\nIn the empty cart.\n", comments[1].snippet)
+    end)
+
+    it("warns and sends nothing when the selection leaves the research", function()
+      ui.task(review.id)
+      select_lines("Then the tax.", "## Where it fails")
+
+      vim.api.nvim_feedkeys("R", "x", false)
+
+      H.eq({ "loom: select lines of the research to comment on them" }, said)
+      H.eq("loom://task/" .. review.id, vim.api.nvim_buf_get_name(0))
+      H.eq({}, call("task.get", { id = review.id }).comments)
+    end)
+
+    it("shows a comment under its lines, and drops it once it is cleared", function()
+      ui.task(review.id)
+      local commented = call("task.comment", {
+        id = review.id,
+        by = "person",
+        body = "Which cart?",
+        start = 5,
+        ["end"] = 5,
+        snippet = "In the empty cart.\n",
+      })
+
+      H.wait("the comment", function()
+        return vim.tbl_contains(virtual_lines(), "  Which cart?")
+      end)
+      call("task.comment_done", { id = review.id, comment = commented.comments[1].id })
+
+      H.wait("the comment to go", function()
+        return not vim.tbl_contains(virtual_lines(), "  Which cart?")
+      end)
     end)
   end)
 

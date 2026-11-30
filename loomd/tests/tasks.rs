@@ -87,7 +87,7 @@ fn task_add_fills_in_the_task_and_get_and_list_find_it() {
             "url": null, "upstream": null, "repo": null, "worktree": null, "category": null,
             "triage": null, "tags": [], "priority": "normal", "plan": null, "parent": null,
             "blocked_by": [], "claimed_by": null, "claimed_at": null, "locked": [],
-            "request": null, "replies": [], "body": "All of them.\n",
+            "request": null, "comments": [], "replies": [], "body": "All of them.\n",
             "needs_triage": true, "blocked": false, "archived": false,
         })
     );
@@ -732,6 +732,214 @@ fn task_request_sets_a_request_and_task_set_clears_it() {
         client.error_code("task.request", json!({"id": "nope", "by": "anton"})),
         -32001
     );
+}
+
+/// A task with a research file, `## Found\n\n_scout, <at>_\n\nIn the cart.\n\nOnly on CI.\n`, whose
+/// line 5 is `In the cart.` and line 7 is `Only on CI.`.
+fn researched(client: &mut Client) -> Value {
+    let task = add(client, json!({"title": "t", "category": "review"}));
+    client.ok(
+        "task.research",
+        json!({"id": task["id"], "author": "scout", "heading": "Found",
+               "body": "In the cart.\n\nOnly on CI."}),
+    );
+    task
+}
+
+fn comment(client: &mut Client, id: &Value, body: &str, line: u32, snippet: &str) -> Value {
+    client.ok(
+        "task.comment",
+        json!({"id": id, "by": "person", "body": body, "start": line, "end": line,
+               "snippet": snippet}),
+    )
+}
+
+#[test]
+fn task_comment_is_stored_and_announced() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let task = researched(&mut client);
+    let id = &task["id"];
+    client.ok("subscribe", json!({}));
+
+    let commented = comment(&mut client, id, "Which cart?", 5, "In the cart.\n");
+
+    let stored = &commented["comments"][0];
+    let comment_id = stored["id"].as_str().unwrap();
+    assert_eq!(comment_id.len(), 26, "not a ULID: {comment_id}");
+    let at = stored["at"].as_str().unwrap();
+    assert!(at.len() == 20 && at.ends_with('Z'), "{at}");
+    assert_eq!(
+        *stored,
+        json!({"id": comment_id, "by": "person", "at": at, "body": "Which cart?",
+               "start": 5, "end": 5, "snippet": "In the cart.\n"})
+    );
+    let event = client.event();
+    assert_eq!(event["method"], "task.changed");
+    assert_eq!(event["params"]["changed"], json!(["comments"]));
+    let event = client.event();
+    assert_eq!(event["method"], "task.commented");
+    assert_eq!(event["params"]["id"], *id);
+    assert_eq!(event["params"]["comments"], commented["comments"]);
+    assert_eq!(event["params"]["comment"], *stored);
+    client.no_event();
+    let text = std::fs::read_to_string(file(&task)).unwrap();
+    assert!(text.contains("comments:\n- id: "), "{text}");
+}
+
+#[test]
+fn task_comment_keeps_two_and_comment_done_clears_one() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let task = researched(&mut client);
+    let id = &task["id"];
+    let first = comment(&mut client, id, "Which cart?", 5, "In the cart.\n");
+    let first_id = first["comments"][0]["id"].clone();
+
+    let both = comment(&mut client, id, "Which CI?", 7, "Only on CI.\n");
+
+    let bodies: Vec<_> = both["comments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["body"].as_str().unwrap())
+        .collect();
+    assert_eq!(bodies, ["Which cart?", "Which CI?"]);
+    let listed = client.ok("task.list", json!({"commented": true}));
+    assert_eq!(ids(&listed), [id.as_str().unwrap()]);
+    assert_eq!(
+        client.ok("task.list", json!({"commented": false})),
+        json!([])
+    );
+
+    client.ok("subscribe", json!({}));
+    let done = client.ok("task.comment_done", json!({"id": id, "comment": first_id}));
+
+    assert_eq!(done["comments"].as_array().unwrap().len(), 1);
+    assert_eq!(done["comments"][0]["body"], "Which CI?");
+    let event = client.event();
+    assert_eq!(event["method"], "task.changed");
+    assert_eq!(event["params"]["changed"], json!(["comments"]));
+    client.no_event();
+    assert_eq!(
+        client.error_code("task.comment_done", json!({"id": id, "comment": first_id})),
+        -32001
+    );
+}
+
+#[test]
+fn task_comment_refuses_an_empty_body_or_snippet_and_a_task_without_research() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let task = researched(&mut client);
+    let bare = add(&mut client, json!({"title": "bare"}));
+
+    for (id, body, snippet) in [
+        (&task["id"], "", "In the cart.\n"),
+        (&task["id"], "Why?", ""),
+        (&bare["id"], "Why?", "In the cart.\n"),
+    ] {
+        let code = client.error_code(
+            "task.comment",
+            json!({"id": id, "by": "person", "body": body, "start": 5, "end": 5,
+                   "snippet": snippet}),
+        );
+
+        assert_eq!(code, -32602, "body {body:?}, snippet {snippet:?}");
+    }
+    assert_eq!(
+        client.ok("task.get", json!({"id": task["id"]}))["comments"],
+        json!([])
+    );
+}
+
+#[test]
+fn task_comment_moves_with_its_snippet_and_drifts_when_its_lines_change() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let task = researched(&mut client);
+    let id = &task["id"];
+    comment(&mut client, id, "Which cart?", 5, "In the cart.\n");
+    let research = daemon
+        .vault()
+        .join(format!("research/{}.md", id.as_str().unwrap()));
+    let text = std::fs::read_to_string(&research).unwrap();
+
+    std::fs::write(&research, format!("## Summary\n\nShort.\n\n{text}")).unwrap();
+    let moved = client.ok("task.get", json!({"id": id}))["comments"][0].clone();
+    std::fs::write(&research, text.replace("In the cart.", "In the basket.")).unwrap();
+    let changed = client.ok("task.get", json!({"id": id}))["comments"][0].clone();
+    std::fs::write(&research, format!("{text}\nIn the cart.\n")).unwrap();
+    let repeated = client.ok("task.get", json!({"id": id}))["comments"][0].clone();
+
+    assert_eq!(
+        (&moved["start"], &moved["end"], &moved["state"]),
+        (&json!(9), &json!(9), &json!("ok"))
+    );
+    assert_eq!(
+        (&changed["start"], &changed["end"], &changed["state"]),
+        (&json!(5), &json!(5), &json!("drifted"))
+    );
+    assert_eq!(repeated["state"], "drifted");
+    let stored = std::fs::read_to_string(file(&task)).unwrap();
+    assert!(!stored.contains("state"), "{stored}");
+    assert!(stored.contains("start: 5\n"), "{stored}");
+}
+
+#[test]
+fn task_research_edit_replaces_the_one_occurrence_and_announces_it() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let task = researched(&mut client);
+    let id = task["id"].as_str().unwrap();
+    let research = daemon.vault().join(format!("research/{id}.md"));
+    let before = std::fs::read_to_string(&research).unwrap();
+    client.ok("subscribe", json!({}));
+
+    let edited = client.ok(
+        "task.research_edit",
+        json!({"id": id, "old": "In the cart.", "new": "In the cart, when it is empty."}),
+    );
+
+    let after = before.replace("In the cart.", "In the cart, when it is empty.");
+    assert_eq!(std::fs::read_to_string(&research).unwrap(), after);
+    assert_eq!(edited["research"]["text"], after);
+    let event = client.event();
+    assert_eq!(event["method"], "task.changed");
+    assert_eq!(event["params"]["id"], id);
+    assert_eq!(event["params"]["changed"], json!(["research"]));
+    client.no_event();
+}
+
+#[test]
+fn task_research_edit_refuses_a_missing_or_repeated_old_and_leaves_the_file_alone() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let task = researched(&mut client);
+    let id = task["id"].as_str().unwrap();
+    let research = daemon.vault().join(format!("research/{id}.md"));
+    let before = std::fs::read_to_string(&research).unwrap();
+    let bare = add(&mut client, json!({"title": "bare"}));
+    client.ok("subscribe", json!({}));
+
+    let codes: Vec<_> = [
+        (id, "In the basket."),
+        (id, "\n\n"),
+        (id, ""),
+        (bare["id"].as_str().unwrap(), "In the cart."),
+    ]
+    .into_iter()
+    .map(|(id, old)| {
+        client.error_code(
+            "task.research_edit",
+            json!({"id": id, "old": old, "new": "x"}),
+        )
+    })
+    .collect();
+
+    assert_eq!(codes, [-32602, -32602, -32602, -32602]);
+    assert_eq!(std::fs::read_to_string(&research).unwrap(), before);
+    client.no_event();
 }
 
 #[test]
