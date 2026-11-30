@@ -62,12 +62,12 @@ describe("the rendered task list", function()
 
     H.eq({
       glyph.repo .. " acme/shop (2)",
-      ("  %s  %s  review  Apply the discount before tax  #412  %s claude-01…"):format(
+      ("  %s  %s        review  #412  %s claude-01…  Apply the discount before tax"):format(
         glyph.doing,
         glyph.urgent,
         glyph.claim
       ),
-      ("  %s     ci      Fix the flaky checkout spec    #415                %s  %s"):format(
+      ("  %s     %s  %s  ci      #415                Fix the flaky checkout spec"):format(
         glyph.open,
         glyph.request,
         glyph.research
@@ -82,8 +82,8 @@ describe("the rendered task list", function()
 
     H.eq({
       "acme/shop (2)",
-      "  doing  urgent  review  Apply the discount …  #412  claude-01…",
-      "  open           ci      Fix the flaky check…  #415              asked  research",
+      "  doing  urgent                   review  #412  claude-01…  Apply the discount …",
+      "  open           asked  research  ci      #415              Fix the flaky check…",
     }, texts(rows))
   end)
 
@@ -92,7 +92,7 @@ describe("the rendered task list", function()
 
     local rows = render.render(shop, { width = 80 })
 
-    H.eq(true, vim.endswith(rows[3].text, "?  " .. glyph.research))
+    H.eq(true, rows[3].text:find("?  " .. glyph.research, 1, true) ~= nil)
   end)
 
   it("lines up each column across repo groups", function()
@@ -157,7 +157,7 @@ describe("the rendered task list", function()
     }, texts(rows))
   end)
 
-  it("cuts a long title so the row fits the width, and keeps what follows it", function()
+  it("cuts a long title so the row fits the width, and keeps what comes before it", function()
     local long = task({
       title = "Move the pricing rules out of the controller and into a service of their own",
       key = "github:acme/shop#9",
@@ -166,7 +166,8 @@ describe("the rendered task list", function()
     local rows = render.render({ long }, { width = 50 })
 
     H.eq(50, vim.api.nvim_strwidth(rows[2].text))
-    H.eq(true, vim.endswith(rows[2].text, "…  #9"))
+    H.eq(true, rows[2].text:find("#9  Move", 1, true) ~= nil)
+    H.eq(true, vim.endswith(rows[2].text, "…"))
   end)
 
   it("cuts a title of wide characters by the columns they take", function()
@@ -178,25 +179,8 @@ describe("the rendered task list", function()
     local rows = render.render({ wide }, { width = 30 })
 
     H.eq(true, vim.api.nvim_strwidth(rows[2].text) <= 30)
-    H.eq(true, rows[2].text:find("…%s+#9$") ~= nil)
-  end)
-
-  it("keeps the columns after a cut wide title in line with the next row's", function()
-    local rows = render.render({
-      task({
-        title = "🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀",
-        key = "github:acme/shop#1",
-      }),
-      task({
-        title = "Ship",
-        key = "github:acme/shop#2",
-      }),
-    }, { width = 30 })
-
-    H.eq(
-      vim.fn.strdisplaywidth(rows[2].text),
-      vim.fn.strdisplaywidth(rows[3].text)
-    )
+    H.eq(true, rows[2].text:find("#9  価", 1, true) ~= nil)
+    H.eq(true, vim.endswith(rows[2].text, "…"))
   end)
 
   it("cuts a claim of wide characters to ten columns", function()
@@ -209,7 +193,7 @@ describe("the rendered task list", function()
       }),
     }, { width = 80 })
 
-    H.eq("  open  -  Ship  クロード…", rows[2].text)
+    H.eq("  open  -  クロード…  Ship", rows[2].text)
   end)
 
   describe("upstream state", function()
@@ -234,10 +218,10 @@ describe("the rendered task list", function()
 
       H.eq({
         "no repo (4)",
-        "  open    open  -  A  #1",
-        "  draft   open  -  B  #2",
-        "  merged  open  -  C  #3",
-        "  closed  open  -  D  #4",
+        "  open    open  -  #1  A",
+        "  draft   open  -  #2  B",
+        "  merged  open  -  #3  C",
+        "  closed  open  -  #4  D",
       }, texts(rows))
     end)
 
@@ -320,7 +304,7 @@ describe("the rendered task list", function()
 
       local rows = render.render(with_states({ "merged", false }), { width = 80 })
 
-      H.eq("          open  -  B  #2", rows[3].text)
+      H.eq("          open  -  #2  B", rows[3].text)
     end)
   end)
 
@@ -342,9 +326,9 @@ describe("the rendered task list", function()
     }, groups_on(rows[2]))
     H.eq({
       "LoomStatusOpen",
-      "LoomMeta",
       "LoomRequest",
       "LoomResearch",
+      "LoomMeta",
     }, groups_on(rows[3]))
     H.eq(glyph.urgent, highlighted(rows[2], 2))
     H.eq("#412", highlighted(rows[2], 3))
@@ -423,10 +407,10 @@ describe(":Loom tasks", function()
     filled(buf, 5)
     H.eq({
       "acme/shop (2)",
-      "  open   urgent  chore   Ship it",
-      "  open           review  Review the cart",
+      "  open   urgent  chore             Ship it",
+      "  open           review            Review the cart",
       "no repo (1)",
-      "  doing          ?       Fix CI           claude-1",
+      "  doing          ?       claude-1  Fix CI",
     }, lines(buf))
   end)
 
@@ -439,8 +423,8 @@ describe(":Loom tasks", function()
 
     H.eq({
       "Acme/Tools (2)",
-      "  open   urgent  ?       Urgent",
-      "  open           ?       Older",
+      "  open   urgent  ?                 Urgent",
+      "  open           ?                 Older",
     }, vim.list_slice(lines(0), 4, 6))
   end)
 
@@ -472,7 +456,7 @@ describe(":Loom tasks", function()
     filled(buf, 4)
     call("task.add", { title = "New", repo = "acme/shop" })
     H.wait("the new task to appear", function()
-      return lines(buf)[3] == "  open           ?      New"
+      return lines(buf)[3] == "  open           ?                New"
     end)
   end)
 
@@ -481,7 +465,7 @@ describe(":Loom tasks", function()
     filled(0, 5)
     keys("gn")
     filled(0, 2)
-    H.eq({ "no repo (1)", "  doing  ?  Fix CI  claude-1" }, lines(0))
+    H.eq({ "no repo (1)", "  doing  ?  claude-1  Fix CI" }, lines(0))
     H.eq({ "loom tasks: needs triage only" }, said)
     keys("gn")
     filled(0, 5)
@@ -494,8 +478,8 @@ describe(":Loom tasks", function()
     keys("ga")
     filled(0, 7)
     H.eq({
-      "  done             -       Already done",
-      "  dropped          -       Given up",
+      "  done             -                 Already done",
+      "  dropped          -                 Given up",
     }, vim.list_slice(lines(0), 6, 7))
     keys("ga")
     filled(0, 5)
@@ -600,7 +584,7 @@ describe(":Loom tasks", function()
     keys("p")
     H.eq({ { "urgent", "high", "normal", "low" }, "Priority of Ship it" }, prompt)
     H.wait("the task to sink below the normal one", function()
-      return lines(0)[3] == "  open   low  chore   Ship it"
+      return lines(0)[3] == "  open   low  chore             Ship it"
     end)
     H.eq("low", call("task.get", { id = ship.id }).priority)
   end)
@@ -629,10 +613,10 @@ describe(":Loom tasks", function()
       filled(0, 5)
     end
 
-    it("end the row as text that / finds", function()
+    it("follow the priority as text that / finds", function()
       list_with_a_request_and_research()
 
-      H.eq("  open           review  Review the cart            asked  research", lines(0)[3])
+      H.eq("  open           asked  research  review            Review the cart", lines(0)[3])
       H.eq(3, vim.fn.search("research"))
     end)
   end)
@@ -677,7 +661,7 @@ describe(":Loom tasks", function()
       H.eq({ "review  Someone asked for a review.", "chore   Upkeep." }, offered[1])
       H.eq("Category of Review the cart", offered[2])
       H.wait("the row to show the new category", function()
-        return lines(0)[3] == "  open           chore  Review the cart"
+        return lines(0)[3] == "  open           chore            Review the cart"
       end)
       H.eq({ by = "person" }, call("task.get", { id = review.id }).triage)
     end)

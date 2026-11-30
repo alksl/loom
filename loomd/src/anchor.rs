@@ -132,7 +132,12 @@ pub fn lines(text: &str, start: u32, end: u32) -> Option<String> {
 
 /// Moves `start..=end` (1-based) to the single place `snippet` occurs in `text`. Leaves them alone
 /// and returns `Drifted` when the text is missing or the snippet occurs zero or several times.
-fn relocate(text: Option<&str>, snippet: &str, start: &mut u32, end: &mut u32) -> AnchorState {
+pub(crate) fn relocate(
+    text: Option<&str>,
+    snippet: &str,
+    start: &mut u32,
+    end: &mut u32,
+) -> AnchorState {
     let Some(text) = text else {
         return AnchorState::Drifted;
     };

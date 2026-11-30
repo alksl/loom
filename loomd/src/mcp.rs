@@ -381,6 +381,10 @@ fn task_push(
             let repo = params["repo"].as_str()?;
             follows(Stream::repo(repo)).then(|| requested_push(params, repo))
         }
+        "task.commented" => {
+            let repo = params["repo"].as_str()?;
+            follows(Stream::repo(repo)).then(|| commented_push(params, repo))
+        }
         "task.changed" => {
             let changed: Vec<&str> = params["changed"]
                 .as_array()
@@ -615,6 +619,27 @@ fn requested_push(task: &Value, repo: &str) -> CustomNotification {
     push(content, meta)
 }
 
+/// A comment on the research of `task`, a task of the followed `repo`: who wrote it, the lines and
+/// their text, then the comment.
+fn commented_push(task: &Value, repo: &str) -> CustomNotification {
+    let id = task["id"].as_str().unwrap_or_default();
+    let title = task["title"].as_str().unwrap_or_default();
+    let comment = &task["comment"];
+    let by = comment["by"].as_str().unwrap_or("unknown");
+    let (start, end) = (&comment["start"], &comment["end"]);
+    let mut content = format!(
+        "Task {id} in {repo}, \"{title}\", has a comment from {by} on lines {start}-{end} of \
+         its research:\n\n"
+    );
+    for line in comment["snippet"].as_str().unwrap_or_default().lines() {
+        content += &format!("> {line}\n");
+    }
+    content += &format!("\n{}\n", comment["body"].as_str().unwrap_or_default());
+    let meta = json!({"kind": "task", "event": "commented", "id": id, "repo": repo,
+                      "comment": comment["id"]});
+    push(content, meta)
+}
+
 /// A task's title, then where it came from and how it is triaged, then its body when known.
 fn describe(task: &Value) -> String {
     let mut out = format!("{}\n", task["title"].as_str().unwrap_or_default());
@@ -701,6 +726,22 @@ struct ResearchArgs {
     author: String,
 }
 
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+struct ResearchEditArgs {
+    id: String,
+    /// The text to replace, which must occur exactly once in the research file
+    old: String,
+    /// What replaces it
+    new: String,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+struct CommentDoneArgs {
+    id: String,
+    /// The comment's id
+    comment: String,
+}
+
 fn claude() -> String {
     "claude".to_owned()
 }
@@ -759,6 +800,9 @@ struct TasksListArgs {
     /// Only tasks with a pending request, or with false only those without one
     #[serde(skip_serializing_if = "Option::is_none")]
     requested: Option<bool>,
+    /// Only tasks with comments on their research, or with false only those without
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commented: Option<bool>,
     /// List archived tasks instead
     #[serde(skip_serializing_if = "Option::is_none")]
     archived: Option<bool>,
@@ -1275,6 +1319,24 @@ impl Bridge {
     )]
     async fn task_research(&self, Parameters(args): Parameters<ResearchArgs>) -> ToolResult {
         self.blocking(move |inner| inner.call("task.research", json!(args)))
+            .await
+    }
+
+    #[tool(
+        description = "Change text in a task's research file in place: replace `old`, which must \
+                       occur exactly once, with `new`. Answer a comment on the research this way."
+    )]
+    async fn task_research_edit(
+        &self,
+        Parameters(args): Parameters<ResearchEditArgs>,
+    ) -> ToolResult {
+        self.blocking(move |inner| inner.call("task.research_edit", json!(args)))
+            .await
+    }
+
+    #[tool(description = "Clear a comment on a task's research, once the research answers it.")]
+    async fn task_comment_done(&self, Parameters(args): Parameters<CommentDoneArgs>) -> ToolResult {
+        self.blocking(move |inner| inner.call("task.comment_done", json!(args)))
             .await
     }
 

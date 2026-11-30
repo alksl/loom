@@ -21,20 +21,20 @@ urgent first and then the oldest. `<CR>` on a header toggles its fold. At 80 col
 
 ```
 acme/shop (3)
-  open   doing  urgent  review  Apply the di…  #412  claude-01…
-  draft  open           ci      Fix the flak…  #415              asked  research
-         open   low     chore   Move the pri…
+  open   doing  urgent                   review  #412  claude-01…  Apply the di…
+  draft  open           asked  research  ci      #415              Fix the flak…
+         open   low                      chore                     Move the pri…
 no repo (1)
-         open           ?       Tidy the dot…
+         open                            ?                         Tidy the dot…
 ```
 
 A row is the [upstream state](#upstream-states) of its issue or pull request, the status, the
-priority (blank for normal), the category, the title, the issue or pull request number, the session
-or person holding the claim, and marks for a pending request and a research file. An open or doing
-task that needs triage has `?` before the category guessed for it, if any. Columns line up down the
-whole list, a column no task fills takes no space, the claim is cut to 10 columns and the title to
-fit the window as it was at the last redraw. All of it is text, so `/` finds a title, a key, a
-session or, without icons, a state.
+priority (blank for normal), and marks for a pending request and a research file; then the category,
+the issue or pull request number and the session or person holding the claim; and last the title. An
+open or doing task that needs triage has `?` before the category guessed for it, if any. Columns
+line up down the whole list, a column no task fills takes no space, the claim is cut to 10 columns
+and the title to fit the window as it was at the last redraw. All of it is text, so `/` finds a
+title, a key, a session or, without icons, a state.
 
 `dd` and `x` take a count or a visual range.
 
@@ -106,6 +106,23 @@ The list's keys work here too; `g?` lists them by where they work.
   body they edit as usual, with counts, registers and `.`.
 - **Behind `<localleader>`, anywhere:** those six keys, `gt` and `gx`, so every action is
   reachable from the body too.
+- **`R` on a visual selection of research lines:** comment on those lines, in a small buffer that
+  sends on `:w`, for the session following the task's repo to answer. A selection in the body
+  stays the built-in `R`, and one that leaves the research warns and sends nothing.
+
+A pending comment shows under the last line it is on, in virtual lines that leave the research's
+lines as they are, and those lines are highlighted with `LoomRequest`:
+
+```
+── Research ────────────────────────────────────────────────
+It is dropped in `Cart#total`.
+person · 2 minutes ago · comment, pending
+  Which cart, the empty one?
+```
+
+When the research has changed under a comment so that its lines are gone or repeated, the comment
+is listed under the Research rule instead, with the lines it was on quoted after `>`. The session
+answers by editing the research and clearing the comment, and the comment disappears with it.
 
 `u` stays undo everywhere; reopening a closed task is the list's.
 

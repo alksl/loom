@@ -46,6 +46,7 @@ local function bound_body(buf, state, first, last)
   })
 end
 
+--- Draws the highlights of `part`, and the virtual lines of any comments, `offset` rows down.
 local function highlight(buf, part, offset)
   for _, mark in ipairs(part.highlights) do
     local row, start_col, end_col, group = unpack(mark)
@@ -53,6 +54,9 @@ local function highlight(buf, part, offset)
       end_col = end_col,
       hl_group = group,
     })
+  end
+  for _, virt in ipairs(part.virt or {}) do
+    vim.api.nvim_buf_set_extmark(buf, colors, virt.row + offset, 0, { virt_lines = virt.lines })
   end
 end
 
@@ -220,6 +224,59 @@ local function open_research(buf)
   vim.cmd.edit(vim.fn.fnameescape(research.file))
 end
 
+--- The 1-based lines of the research that the rows `first` to `last` of `buf` show, or nil when
+--- any of them shows something else.
+local function research_lines(buf, first, last)
+  local state = buffers[buf]
+  local research = state.tail and state.tail.research
+  if not research then
+    return
+  end
+  local top = vim.api.nvim_buf_line_count(buf) - #state.tail.lines + research.row
+  local start, finish = first - top + 1, last - top + 1
+  if start >= 1 and finish <= research.lines then
+    return start, finish
+  end
+end
+
+--- Opens a comment on the research lines selected in `buf`, or warns when the selection leaves
+--- the research. Called with the visual selection still on, which it ends.
+function M.comment(buf)
+  local first = vim.fn.line("v") - 1
+  local last = vim.fn.line(".") - 1
+  first, last = math.min(first, last), math.max(first, last)
+  vim.api.nvim_feedkeys(vim.keycode("<Esc>"), "nx", false)
+  local start, finish = research_lines(buf, first, last)
+  if not start then
+    return vim.notify(
+      "loom: select lines of the research to comment on them",
+      vim.log.levels.WARN
+    )
+  end
+  local task = buffers[buf].task
+  local text = vim.split(task.research.text, "\n")
+  local snippet = table.concat(text, "\n", start, finish) .. "\n"
+  actions.comment(task, { start = start, ["end"] = finish, snippet = snippet })
+end
+
+--- Whether the visual selection in the current window lies wholly inside the body of `buf`.
+local function selection_in_body(buf)
+  local first, last = M.body_range(buf)
+  local a, b = vim.fn.line("v") - 1, vim.fn.line(".") - 1
+  return math.min(a, b) >= first and math.max(a, b) < last
+end
+
+--- Maps `R` in visual mode in `buf` to a comment on the selected research lines. In the body it
+--- stays the built-in `R`.
+local function map_comment(buf)
+  vim.keymap.set("x", "R", function()
+    if selection_in_body(buf) then
+      return "R"
+    end
+    return ("<Cmd>lua require('loom.task').comment(%d)<CR>"):format(buf)
+  end, { buffer = buf, expr = true, nowait = true, desc = "Comment on the selected research" })
+end
+
 --- Maps `<localleader>` and `lhs` in `buf` to `fn` called with the buffer's task as it is now.
 local function map_action(buf, lhs, desc, fn)
   vim.keymap.set("n", "<localleader>" .. lhs, function()
@@ -312,6 +369,7 @@ local function help()
     help_line("gt", "Open the task's worktree, or offer to create one"),
     help_line("ge", "Open the research file"),
     help_line("g?", "List these keys"),
+    help_line("R, visual", "Comment on the selected research lines"),
     "Outside the body, where nothing is edited; in the body they edit as usual:",
   }
   for _, key in ipairs(editing_keys) do
@@ -383,6 +441,7 @@ local function create(id)
     open_research(buf)
   end, { buffer = buf, desc = "Open the research file" })
   map_actions(buf)
+  map_comment(buf)
   return buf
 end
 

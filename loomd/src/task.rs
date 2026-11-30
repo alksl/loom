@@ -70,6 +70,9 @@ pub struct Frontmatter {
     /// What someone asked a session to do with the task, until `task.set` clears it.
     #[serde(default)]
     pub request: Option<Request>,
+    /// Comments on lines of the task's research, until `task.comment_done` clears each.
+    #[serde(default)]
+    pub comments: Vec<Comment>,
     #[serde(default)]
     pub replies: Vec<Reply>,
 }
@@ -80,6 +83,19 @@ pub struct Request {
     pub at: String,
     #[serde(default)]
     pub body: String,
+}
+
+/// A comment on lines `start..=end` (1-based) of the research file. As on a note's anchor, the
+/// snippet is authoritative and the range is a hint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Comment {
+    pub id: String,
+    pub by: String,
+    pub at: String,
+    pub body: String,
+    pub start: u32,
+    pub end: u32,
+    pub snippet: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -298,6 +314,7 @@ impl Upsert {
                 claimed_at: None,
                 locked: vec![],
                 request: None,
+                comments: vec![],
                 replies: vec![],
             },
             body: self.body.clone().unwrap_or_default(),
@@ -453,6 +470,7 @@ Someone asked for a review of the discount change.
                 claimed_at: None,
                 locked: vec![],
                 request: None,
+                comments: vec![],
                 replies: vec![],
             }
         );
@@ -711,7 +729,7 @@ Someone asked for a review of the discount change.
     }
 
     #[test]
-    fn upsert_never_rewrites_body_priority_repo_worktree_claim_or_request() {
+    fn upsert_never_rewrites_body_priority_repo_worktree_claim_request_or_comments() {
         let mut existing = example();
         existing.body = "Edited by hand.\n".into();
         existing.meta.priority = Priority::Urgent;
@@ -724,6 +742,15 @@ Someone asked for a review of the discount change.
             at: "2026-11-15T10:10:00Z".into(),
             body: String::new(),
         });
+        existing.meta.comments = vec![Comment {
+            id: "01JD2L".into(),
+            by: "person".into(),
+            at: "2026-11-15T10:30:00Z".into(),
+            body: "Which cart?".into(),
+            start: 5,
+            end: 5,
+            snippet: "In the cart.\n".into(),
+        }];
 
         let mut upsert = upsert();
         upsert.body = Some("From the source.\n".into());

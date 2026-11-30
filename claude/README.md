@@ -36,7 +36,8 @@ forward to loomd:
 
 - Notes: `notes_list`, `note_get`, `note_reply`, `note_set_status`, `notes_refresh`.
 - Tasks: `tasks_list`, `task_get`, `task_add`, `task_set`, `task_claim`, `task_release`,
-  `task_done`, `task_reply`, `task_research`, `task_request_done`.
+  `task_done`, `task_reply`, `task_research`, `task_research_edit`, `task_request_done`,
+  `task_comment_done`.
 - Plans: `plans_list`, `plan_get`, `plan_add`, `plan_set`, `plan_reply`, `plan_expand`,
   `plan_start`, `plan_complete`, `plan_archive`, and `plan_goal_check` for the Stop hook.
 - Waiting: `tasks_wait {plan?, timeout_s?}` returns as soon as a step of an in-progress plan is
@@ -80,9 +81,9 @@ worktree's notes.
 - `needs_triage`: tasks that need triage.
 - `plan`: each change to the plan's steps, a step becoming unblocked, each new revision of the
   plan, and the plan becoming completable.
-- `repo`: the repo's new tasks, requests on its tasks, changes to their status, claim, worktree,
-  category or research, and a task becoming unblocked. `repo: true` is the session's own, and the
-  name is matched ignoring case.
+- `repo`: the repo's new tasks, requests and research comments on its tasks, changes to their
+  status, claim, worktree, category or research, and a task becoming unblocked. `repo: true` is the
+  session's own, and the name is matched ignoring case.
 
 A successful `task_claim` on a step of a plan makes the session follow that plan's revisions and
 the unblocks of its unclaimed steps for the rest of the session; `tasks_follow` lists it as
@@ -117,6 +118,11 @@ A request on a task with no repo reaches nobody and stays pending.
 `tasks_list {requested: true}` lists the pending requests, and `task_request_done` clears one.
 `task_research` appends findings to the task's research file as `claude`, or as the `author` a
 subagent passes, and `task_get` returns it as `research: {file, text}`.
+
+A comment on lines of the research arrives as an `event="commented"` push with the quoted lines
+and the comment's id in `comment`. The session answers by changing the research with
+`task_research_edit`, which replaces one exact occurrence, then clears the comment with
+`task_comment_done`. `tasks_list {commented: true}` lists the tasks with comments still pending.
 
 ## Skills
 

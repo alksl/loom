@@ -205,7 +205,7 @@ end
 
 local function reply(buf)
   local slug = buffers[buf].slug
-  actions.compose("loom://reply/plan/" .. slug, function(body, cb)
+  actions.compose("loom://reply/plan/" .. slug, "reply", function(body, cb)
     client.call("plan.reply", {
       slug = slug,
       author = vim.env.USER or "person",

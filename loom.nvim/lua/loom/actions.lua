@@ -43,10 +43,10 @@ function M.reopen()
   end
 end
 
---- Opens a small buffer called `name` under the current window, or goes to it when it is open.
---- Writing it passes its text to `send(body, cb)`, which calls `cb(err)`; the buffer closes once
---- that succeeds.
-function M.compose(name, send)
+--- Opens a small markdown buffer called `name` below the current window, or goes to it when it is
+--- open. Writing it calls `send(body, done)` with its text, unless that is empty, when it warns that
+--- an empty `what` is not sent. `done(err)` closes the buffer, or reports `err` and keeps it.
+function M.compose(name, what, send)
   local win = vim.fn.bufwinid(name)
   if win ~= -1 then
     return vim.api.nvim_set_current_win(win)
@@ -62,7 +62,7 @@ function M.compose(name, send)
     callback = function()
       local body = vim.trim(table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n"))
       if body == "" then
-        return vim.notify("loom: an empty reply is not sent")
+        return vim.notify(("loom: an empty %s is not sent"):format(what))
       end
       send(body, function(err)
         M.report(err)
@@ -76,8 +76,24 @@ end
 
 --- Opens a small buffer under the list; writing it sends its text as a reply to `task`.
 function M.reply(task)
-  M.compose("loom://reply/" .. task.id, function(body, cb)
-    client.call("task.reply", { id = task.id, author = "person", body = body }, cb)
+  M.compose("loom://reply/" .. task.id, "reply", function(body, done)
+    client.call("task.reply", { id = task.id, author = "person", body = body }, done)
+  end)
+end
+
+--- Opens a small buffer like `reply`'s; writing it sends its text as a comment on the lines of
+--- `task`'s research that `anchor`, `{start, end, snippet}`, names.
+function M.comment(task, anchor)
+  local name = ("loom://comment/%s/%d-%d"):format(task.id, anchor.start, anchor["end"])
+  M.compose(name, "comment", function(body, done)
+    client.call("task.comment", {
+      id = task.id,
+      by = "person",
+      body = body,
+      start = anchor.start,
+      ["end"] = anchor["end"],
+      snippet = anchor.snippet,
+    }, done)
   end)
 end
 
