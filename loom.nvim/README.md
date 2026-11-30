@@ -21,20 +21,20 @@ urgent first and then the oldest. `<CR>` on a header toggles its fold. At 80 col
 
 ```
 acme/shop (3)
-  open   doing  urgent  review  Apply the di…  #412  claude-01…
-  draft  open           ci      Fix the flak…  #415              asked  research
-         open   low     chore   Move the pri…
+  open   doing  urgent                   review  #412  claude-01…  Apply the di…
+  draft  open           asked  research  ci      #415              Fix the flak…
+         open   low                      chore                     Move the pri…
 no repo (1)
-         open           ?       Tidy the dot…
+         open                            ?                         Tidy the dot…
 ```
 
 A row is the [upstream state](#upstream-states) of its issue or pull request, the status, the
-priority (blank for normal), the category, the title, the issue or pull request number, the session
-or person holding the claim, and marks for a pending request and a research file. An open or doing
-task that needs triage has `?` before the category guessed for it, if any. Columns line up down the
-whole list, a column no task fills takes no space, the claim is cut to 10 columns and the title to
-fit the window as it was at the last redraw. All of it is text, so `/` finds a title, a key, a
-session or, without icons, a state.
+priority (blank for normal), and marks for a pending request and a research file; then the category,
+the issue or pull request number and the session or person holding the claim; and last the title. An
+open or doing task that needs triage has `?` before the category guessed for it, if any. Columns
+line up down the whole list, a column no task fills takes no space, the claim is cut to 10 columns
+and the title to fit the window as it was at the last redraw. All of it is text, so `/` finds a
+title, a key, a session or, without icons, a state.
 
 `dd` and `x` take a count or a visual range.
 

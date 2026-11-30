@@ -117,23 +117,23 @@ local function mark_cell(present, name, word, group)
   return { present and glyph_or(name, word) or "", group }
 end
 
---- A task's cells, `{text, group?}` each, in the order of the row's columns: the state at its
---- source first, so a pull request's state lines up down the left edge.
+--- A task's cells, `{text, group?}` each, in the order of the row's columns: the icons first,
+--- the state at its source leading so a pull request's state lines up down the left edge.
 local function cells(task)
   return {
     upstream_cell(task),
     { glyph_or(task.status, task.status), highlights.status(task.status) },
     priority_cell(task),
-    category_cell(task),
-    { task.title },
-    key_cell(task),
-    claim_cell(task),
     mark_cell(task.request, "request", "asked", "LoomRequest"),
     mark_cell(task.research, "research", "research", "LoomResearch"),
+    category_cell(task),
+    key_cell(task),
+    claim_cell(task),
+    { task.title },
   }
 end
 
-local upstream_column, category_column, title_column, claim_column = 1, 4, 5, 7
+local upstream_column, category_column, claim_column, title_column = 1, 6, 8, 9
 
 --- The columns given up when a row is wider than the window, in order, each as `{column, the
 --- width it is cut to at most}`: the title to its minimum, a state longer than the known ones,
