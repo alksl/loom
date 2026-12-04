@@ -6,8 +6,7 @@ and each Claude session reaches it through `loom mcp`, an MCP server the session
 
 A note is a review comment anchored to lines of code in a worktree. A task is something to do,
 which a session claims and works; a plan is a tree of tasks. [`PROTOCOL.md`](PROTOCOL.md) specifies
-the files, loomd's methods, its events and its error codes. What to build next is in the newest
-file in [`.plans/`](.plans/).
+the files, loomd's methods, its events and its error codes.
 
 ## Layout
 
