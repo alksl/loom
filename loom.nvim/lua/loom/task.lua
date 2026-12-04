@@ -26,7 +26,7 @@ function M.body_range(buf)
 end
 
 --- How wide to draw `buf`: the text width of its window, `max_width` at most.
-local function width(buf)
+function M.width(buf)
   local win = vim.fn.bufwinid(buf)
   if win == -1 then
     return max_width
@@ -81,7 +81,7 @@ local function draw(buf, task)
   local state = buffers[buf]
   local stat = vim.uv.fs_stat(task.file)
   local view = render.render(task, {
-    width = width(buf),
+    width = M.width(buf),
     now = os.time(),
     updated = stat and stat.mtime.sec,
   })

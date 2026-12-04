@@ -43,9 +43,10 @@ function M.reopen()
   end
 end
 
---- Opens a small buffer under the list; writing it sends its text as a reply to `task`.
-function M.reply(task)
-  local name = "loom://reply/" .. task.id
+--- Opens a small buffer called `name` under the current window, or goes to it when it is open.
+--- Writing it passes its text to `send(body, cb)`, which calls `cb(err)`; the buffer closes once
+--- that succeeds.
+function M.compose(name, send)
   local win = vim.fn.bufwinid(name)
   if win ~= -1 then
     return vim.api.nvim_set_current_win(win)
@@ -63,7 +64,7 @@ function M.reply(task)
       if body == "" then
         return vim.notify("loom: an empty reply is not sent")
       end
-      client.call("task.reply", { id = task.id, author = "person", body = body }, function(err)
+      send(body, function(err)
         M.report(err)
         if not err and vim.api.nvim_buf_is_valid(buf) then
           vim.api.nvim_buf_delete(buf, { force = true })
@@ -71,6 +72,23 @@ function M.reply(task)
       end)
     end,
   })
+end
+
+--- Opens a small buffer under the list; writing it sends its text as a reply to `task`.
+function M.reply(task)
+  M.compose("loom://reply/" .. task.id, function(body, cb)
+    client.call("task.reply", { id = task.id, author = "person", body = body }, cb)
+  end)
+end
+
+--- Lists the normal-mode keys of `buf` with what each does.
+function M.help(buf)
+  local lines = {}
+  for _, map in ipairs(vim.api.nvim_buf_get_keymap(buf, "n")) do
+    table.insert(lines, ("%-4s  %s"):format(map.lhs, map.desc))
+  end
+  table.sort(lines)
+  vim.notify(table.concat(lines, "\n"))
 end
 
 --- Shows `task`'s worktree, or with none offers to make, record and show one.

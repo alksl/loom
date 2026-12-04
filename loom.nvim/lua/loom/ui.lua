@@ -1,11 +1,14 @@
 -- The `:Loom` buffers. Each is a view with one row per line that cannot be edited: a worktree's
 -- notes, with status and the latest reply as virtual text, the tasks by repo with the keys to
--- triage them, the plans, or one plan's task tree. A view redraws on every event it wants.
+-- triage them, or the plans by status. A view redraws on every event it wants. A task and a plan
+-- each have a buffer of their own, in `loom.task` and `loom.plan`.
 
 local actions = require("loom.actions")
 local client = require("loom.client")
 local list_render = require("loom.list_render")
 local loom = require("loom")
+local plan_buffer = require("loom.plan")
+local plan_render = require("loom.plan_render")
 local task_buffer = require("loom.task")
 
 local M = {}
@@ -101,8 +104,14 @@ local function show(name, spec)
   return buf
 end
 
-for _, event in ipairs({ "note.added", "note.changed", "task.added", "task.changed",
-  "plan.changed" }) do
+for _, event in ipairs({
+  "note.added",
+  "note.changed",
+  "task.added",
+  "task.changed",
+  "task.unblocked",
+  "plan.changed",
+}) do
   client.listen(event, function(params)
     for buf, view in pairs(views) do
       if vim.api.nvim_buf_is_loaded(buf) and view.wants(event, params) then
@@ -211,10 +220,6 @@ end
 
 -- Tasks
 
-local function claim(task)
-  return task.claimed_by and ("  [%s]"):format(task.claimed_by) or ""
-end
-
 local filters = {} -- the task list's toggles: triage, all, and repo as a group key
 
 local function fold_header()
@@ -233,9 +238,9 @@ local function list_row(row)
   return row
 end
 
---- How wide the window showing the task list is, for its text; the editor's width when none is.
-local function list_width()
-  local win = vim.fn.bufwinid("loom://tasks")
+--- How wide the window showing the view `name` is, for its text; the editor's width when none is.
+local function list_width(name)
+  local win = vim.fn.bufwinid(name)
   if win == -1 then
     return vim.o.columns
   end
@@ -244,14 +249,27 @@ end
 
 --- The rows of the task list: a header row per repo, then its tasks by priority and age.
 local function task_rows(tasks)
-  return vim.tbl_map(list_row, list_render.render(tasks, { width = list_width() }))
+  return vim.tbl_map(list_row, list_render.render(tasks, { width = list_width("loom://tasks") }))
 end
 
---- The fold level of line `v:lnum` in a task list: each repo header starts a fold over its tasks.
+--- The fold level of line `v:lnum` in a list: each header row starts a fold over the rows under
+--- it, a repo's tasks or the plans of a status.
 function M.foldexpr()
   local view = views[vim.api.nvim_get_current_buf()]
   local row = view and view.rows and view.rows[vim.v.lnum]
   return row and row.header and ">1" or "1"
+end
+
+--- Folds the rows under each header row of the list in `buf`, in every window that shows it.
+local function fold_by_header(buf)
+  vim.api.nvim_create_autocmd("BufWinEnter", {
+    buffer = buf,
+    callback = function()
+      vim.wo[0][0].foldmethod = "expr"
+      vim.wo[0][0].foldexpr = "v:lua.require'loom.ui'.foldexpr()"
+      vim.wo[0][0].foldlevel = 1
+    end,
+  })
 end
 
 --- Flips the task list's filter `name`, to `value` when given, and says what the list now shows.
@@ -287,15 +305,6 @@ local function selected(buf)
     table.insert(tasks, row.task)
   end
   return tasks
-end
-
-local function help(buf)
-  local lines = {}
-  for _, map in ipairs(vim.api.nvim_buf_get_keymap(buf, "n")) do
-    table.insert(lines, ("%-4s  %s"):format(map.lhs, map.desc))
-  end
-  table.sort(lines)
-  vim.notify(table.concat(lines, "\n"))
 end
 
 --- A mapping's function that calls `fn(task)` with the task under the cursor in `buf`, if any.
@@ -360,88 +369,88 @@ function M.tasks()
         toggle_repo(buf)
       end)
       map("g?", "List these keys", function()
-        help(buf)
+        actions.help(buf)
       end)
-      vim.api.nvim_create_autocmd("BufWinEnter", {
-        buffer = buf,
-        callback = function()
-          vim.wo[0][0].foldmethod = "expr"
-          vim.wo[0][0].foldexpr = "v:lua.require'loom.ui'.foldexpr()"
-          vim.wo[0][0].foldlevel = 1
-        end,
-      })
+      fold_by_header(buf)
     end,
   })
 end
 
 -- Plans
 
-local function plan_rows(plan)
-  local p = plan.progress
-  local rows = { { file = plan.file, text = ("%s  %s  open %d, doing %d, done %d, dropped %d")
-    :format(plan.title, plan.status, p.open, p.doing, p.done, p.dropped) } }
-  local function add(tasks, depth)
-    for _, task in ipairs(tasks) do
-      table.insert(rows, { file = task.file, text = ("%s%-5s  %s%s"):format(
-        ("  "):rep(depth), task.status, task.title, claim(task)) })
-      add(task.children or {}, depth + 1)
+--- Shows plan `slug` in the current window, as `loom.plan` draws it. An unknown slug reports
+--- loomd's error and shows nothing.
+function M.plan(slug)
+  return plan_buffer.open(slug)
+end
+
+--- How many ready steps each plan has, by slug, from the ready tasks.
+local function ready_by_plan(tasks)
+  local counts = {}
+  for _, task in ipairs(tasks) do
+    if task.plan then
+      counts[task.plan] = (counts[task.plan] or 0) + 1
     end
   end
-  add(plan.tree or {}, 1)
-  return rows
+  return counts
 end
 
---- Shows plan `slug` and its task tree in the current window. An unknown slug reports loomd's
---- error and shows nothing.
-function M.plan(slug)
-  local _, err = loom.plan(slug)
-  if err then
-    vim.notify(err.message, vim.log.levels.ERROR)
-    return
+--- The row of the plan list for `row`, as `plan_render` drew it, with what `<CR>` does on it.
+local function plan_list_row(row)
+  if row.header then
+    row.open = fold_header
+  else
+    row.open = function()
+      M.plan(row.plan.slug)
+    end
   end
-  return show("loom://plan/" .. slug, {
-    fetch = function(cb)
-      loom.plan(slug, function(e, plan)
-        cb(e, plan and plan_rows(plan))
-      end)
-    end,
-    wants = function(event, params)
-      if event == "plan.changed" then
-        return params.slug == slug
-      end
-      return (event == "task.added" or event == "task.changed") and params.plan == slug
-    end,
-  })
+  return row
 end
 
---- Shows every plan that is not archived in the current window; `<CR>` shows a plan's view.
+local function plan_list_rows(plans, tasks)
+  local rows = plan_render.list(plans, {
+    width = list_width("loom://plans"),
+    ready = ready_by_plan(tasks),
+  })
+  return vim.tbl_map(plan_list_row, rows)
+end
+
+--- Passes `cb(err, rows)` the rows of the plan list: the plans, and their ready steps.
+local function fetch_plans(cb)
+  loom.plans({}, function(err, plans)
+    if err then
+      return cb(err)
+    end
+    loom.tasks({ ready = true }, function(e, tasks)
+      cb(e, tasks and plan_list_rows(plans, tasks))
+    end)
+  end)
+end
+
+--- Starts the proposed plan under the cursor in `buf`.
+local function start_plan(buf)
+  local row = current(buf)
+  if row and row.plan then
+    client.call("plan.start", { slug = row.plan.slug }, actions.report)
+  end
+end
+
+--- Shows every plan that is not archived in the current window, in progress first, then proposed
+--- and completed; `<CR>` shows a plan's view and `s` starts a proposed plan.
 function M.plans()
   return show("loom://plans", {
-    fetch = function(cb)
-      loom.plans({}, function(err, plans)
-        if err then
-          return cb(err)
-        end
-        local slug_w, status_w = 1, 1
-        for _, plan in ipairs(plans) do
-          slug_w, status_w = math.max(slug_w, #plan.slug), math.max(status_w, #plan.status)
-        end
-        cb(nil, vim.tbl_map(function(plan)
-          local p = plan.progress
-          return {
-            file = plan.file,
-            text = ("%-" .. slug_w .. "s  %-" .. status_w .. "s  open %d, doing %d, done %d, "
-              .. "dropped %d  %s"):format(plan.slug, plan.status, p.open, p.doing, p.done,
-              p.dropped, plan.title),
-            open = function()
-              M.plan(plan.slug)
-            end,
-          }
-        end, plans))
-      end)
-    end,
+    fetch = fetch_plans,
     wants = function(event)
-      return event == "plan.changed"
+      return event == "plan.changed" or event == "task.unblocked"
+    end,
+    keymaps = function(buf)
+      vim.keymap.set("n", "s", function()
+        start_plan(buf)
+      end, { buffer = buf, nowait = true, desc = "Start the proposed plan" })
+      vim.keymap.set("n", "g?", function()
+        actions.help(buf)
+      end, { buffer = buf, desc = "List these keys" })
+      fold_by_header(buf)
     end,
   })
 end

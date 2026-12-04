@@ -158,15 +158,16 @@ local function row_width(widths)
 end
 
 --- How wide each column of `rows_cells` is: its widest cell, 0 for a column no cell fills, then
---- cut in the order of `cuts` until the row fits `width` or nothing more can be cut.
-local function column_widths(rows_cells, width)
+--- cut in the order of `cut_order`, as `cuts` is, until the row fits `width` or nothing more can
+--- be cut.
+function M.column_widths(rows_cells, width, cut_order)
   local widths = {}
   for _, row in ipairs(rows_cells) do
     for i, cell in ipairs(row) do
       widths[i] = math.max(widths[i] or 0, vim.api.nvim_strwidth(cell[1]))
     end
   end
-  for _, step in ipairs(cuts) do
+  for _, step in ipairs(cut_order) do
     local column, least = unpack(step)
     local over = row_width(widths) - width
     if over <= 0 then
@@ -177,8 +178,10 @@ local function column_widths(rows_cells, width)
   return widths
 end
 
---- A row of `row_cells`, each padded to its column's width, as `{text, highlights}`.
-local function join(row_cells, widths)
+--- A row of `row_cells`, each padded to its column's width, as `{text, highlights}`. A cell with
+--- `spans`, each `{start_col, end_col, group}` in bytes within the cell, is coloured by those
+--- instead of by its own group.
+function M.join(row_cells, widths)
   local text, highlights = gap, {}
   for i, cell in ipairs(row_cells) do
     if widths[i] > 0 then
@@ -186,7 +189,14 @@ local function join(row_cells, widths)
       if text ~= gap then
         text = text .. gap
       end
-      if cell[2] and shown ~= "" then
+      if cell.spans then
+        for _, span in ipairs(cell.spans) do
+          local from, to, group = unpack(span)
+          if from < #shown then
+            table.insert(highlights, { #text + from, #text + math.min(to, #shown), group })
+          end
+        end
+      elseif cell[2] and shown ~= "" then
         table.insert(highlights, { #text, #text + #shown, cell[2] })
       end
       text = text .. shown .. (" "):rep(widths[i] - vim.api.nvim_strwidth(shown))
@@ -213,7 +223,7 @@ end
 local function task_rows(tasks, widths)
   local rows = {}
   for _, task in ipairs(tasks) do
-    local row = join(cells(task), widths)
+    local row = M.join(cells(task), widths)
     row.task, row.repo = task, M.repo_key(task)
     table.insert(rows, row)
   end
@@ -225,7 +235,7 @@ end
 --- `{text, highlights, repo, header?, task?}`, with each highlight a `{start_col, end_col, group}`
 --- in bytes.
 function M.render(tasks, opts)
-  local widths = column_widths(vim.tbl_map(cells, tasks), opts.width)
+  local widths = M.column_widths(vim.tbl_map(cells, tasks), opts.width, cuts)
   local rows = {}
   for _, group in ipairs(repo_groups(tasks)) do
     group.tasks = by_priority(group.tasks)

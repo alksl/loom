@@ -1,4 +1,4 @@
--- One Nerd Font glyph per task field and state, shared by the task list and the task buffer.
+-- One Nerd Font glyph per task or plan field and state, shared by the task and plan views.
 -- `require("loom").setup { icons = … }` turns them off or replaces single ones.
 
 local M = {}
@@ -30,6 +30,15 @@ M.defaults = {
   upstream_draft = "\u{f040}", -- nf-fa-pencil
   upstream_merged = "\u{f419}", -- nf-oct-git_merge
   upstream_closed = "\u{f057}", -- nf-fa-times_circle
+  plan_proposed = "\u{f0eb}", -- nf-fa-lightbulb_o
+  plan_in_progress = "\u{f144}", -- nf-fa-play_circle
+  plan_completed = "\u{f11e}", -- nf-fa-flag_checkered
+  goal = "\u{f140}", -- nf-fa-bullseye
+  ready = "\u{f04b}", -- nf-fa-play
+  blocked = "\u{f023}", -- nf-fa-lock
+  completable = "\u{f00c}", -- nf-fa-check
+  bar_done = "\u{2588}", -- a full block; with icons off the bar is [##--]
+  bar_todo = "\u{2591}", -- a light shade
 }
 
 local glyphs = M.defaults
