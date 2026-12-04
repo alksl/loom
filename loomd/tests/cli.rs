@@ -469,6 +469,27 @@ fn cli_task_commands_add_list_set_claim_release_reply_and_finish_a_task() {
 }
 
 #[test]
+fn cli_task_list_ready_skips_a_blocked_task_and_claim_force_takes_it() {
+    let daemon = Daemon::start();
+    let repo = Repo::new();
+    let cwd = &repo.path;
+    let blocker = daemon.json(cwd, &["task", "add", "Blocker"]);
+    let blocker = blocker["id"].as_str().unwrap();
+    let blocked = daemon.json(cwd, &["task", "add", "Blocked", "--blocked-by", blocker]);
+    let blocked = blocked["id"].as_str().unwrap();
+
+    let ready = daemon.json(cwd, &["task", "list", "--ready"]);
+    let refused = daemon.loom(cwd, &["task", "claim", blocked]);
+    let forced = daemon.json(cwd, &["task", "claim", blocked, "--force"]);
+
+    assert_eq!(ready.as_array().unwrap().len(), 1, "{ready}");
+    assert_eq!(ready[0]["id"], blocker);
+    assert!(!refused.status.success());
+    assert!(stderr(&refused).contains("Blocker"), "{}", stderr(&refused));
+    assert_eq!(forced["status"], "doing");
+}
+
+#[test]
 fn cli_task_request_research_and_drop_a_task() {
     let daemon = Daemon::start();
     let repo = Repo::new();
@@ -593,6 +614,64 @@ fn cli_plan_commands_run_a_plan_from_proposal_to_archived_doc() {
 }
 
 #[test]
+fn cli_plan_goal_prints_a_goal_command_and_fails_without_a_goal() {
+    let daemon = Daemon::start();
+    let repo = Repo::new();
+    let cwd = &repo.path;
+    daemon.ok(
+        cwd,
+        &[
+            "plan",
+            "add",
+            "cart-fix",
+            "Fix the cart",
+            "--goal",
+            "Tax is\n  right",
+        ],
+    );
+    daemon.ok(cwd, &["plan", "add", "loose", "No goal"]);
+
+    let goal = daemon.ok(cwd, &["plan", "goal", "cart-fix"]);
+    let missing = daemon.loom(cwd, &["plan", "goal", "loose"]);
+
+    assert_eq!(
+        goal,
+        "/goal Work the loom plan cart-fix for this repo with the loom:plan and loom:tasks \
+         skills until this holds: Tax is right\n"
+    );
+    assert!(!missing.status.success());
+    assert!(
+        stderr(&missing).contains("plan loose has no goal"),
+        "{}",
+        stderr(&missing)
+    );
+}
+
+#[test]
+fn cli_plan_reply_appends_a_reply_by_the_author_given() {
+    let daemon = Daemon::start();
+    let repo = Repo::new();
+    let cwd = &repo.path;
+    daemon.ok(cwd, &["plan", "add", "cart-fix", "Fix the cart"]);
+
+    let replied = daemon.json(
+        cwd,
+        &[
+            "plan",
+            "reply",
+            "cart-fix",
+            "-m",
+            "Decided: keep the discount.",
+            "--author",
+            "anton",
+        ],
+    );
+
+    assert_eq!(replied["replies"][0]["author"], "anton");
+    assert_eq!(replied["replies"][0]["body"], "Decided: keep the discount.");
+}
+
+#[test]
 fn cli_github_source_upserts_one_task_per_thread_into_a_real_loomd() {
     let daemon = Daemon::start();
     let repo = Repo::new();
@@ -668,6 +747,29 @@ fn cli_repo_json_prints_repo_worktree_main_and_branch_without_loomd() {
             "branch": "feat",
         })
     );
+}
+
+#[test]
+fn cli_repo_list_prints_each_configured_repo_and_json_prints_the_result() {
+    let repo = Repo::new();
+    let path = repo.path.to_str().unwrap().to_owned();
+    let daemon = Daemon::start_with(|vault| {
+        let text = format!(
+            "[[repo]]\nname = \"acme/shop\"\npath = \"{path}\"\ndescription = \"The shop.\"\n\
+             [[repo]]\nname = \"acme/gone\"\npath = \"/nonexistent/gone\"\n"
+        );
+        std::fs::write(vault.join("repos.toml"), text).unwrap();
+    });
+
+    let listed = daemon.ok(&repo.path, &["repo", "list"]);
+    let json = daemon.json(&repo.path, &["repo", "list"]);
+
+    assert_eq!(
+        listed,
+        format!("acme/shop  {path}  The shop.\nacme/gone  /nonexistent/gone  (missing)\n")
+    );
+    assert_eq!(json[0]["worktrees"], json!([path]));
+    assert_eq!(json[1]["missing"], true);
 }
 
 #[test]

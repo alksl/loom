@@ -12,7 +12,7 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
 use serde::Serialize;
 
 use super::plans::Batch;
-use super::tasks::{categories, research_task};
+use super::tasks::{active, categories, research_task};
 use super::{RpcError, Shared, State};
 use crate::categories::Categories;
 use crate::index::{self, Kind};
@@ -138,11 +138,14 @@ fn handle_task(state: &mut State, file: &Path, archived: bool) -> Result<(), Rpc
     if !file.exists() {
         if let Some(row) = state.index.task_by_file(file)? {
             if let Some(plan) = &row.meta.plan {
-                batch.touch(state, plan)?;
+                batch.touch(state, plan)?.mark("steps");
             }
             state.index.remove(file)?;
             state.seen_tasks.remove(file);
             state.emit_task_changed(&row.meta, file, vec![], Some("deleted"));
+            if active(&row.meta) {
+                state.emit_unblocked(&row.meta.id)?;
+            }
         }
         state.finish(batch);
         return Ok(());

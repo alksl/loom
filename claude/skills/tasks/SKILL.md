@@ -1,6 +1,6 @@
 ---
 name: tasks
-description: Use when working loom tasks or plans — claiming and finishing a task, triaging tasks that need a category, following a task stream, answering a request on a task, writing research findings, running a plan's steps, or archiving a finished plan into a doc. Also when a `<channel source="plugin:loom:loom" kind="task">` or `kind="plan"` tag arrives, or `task_claim` says a task belongs to another worktree or repo. Covers the claim contract, `tasks_list`, `tasks_follow`, triage with `task_set`, requests with `task_research` and `task_request_done`, and the `plan_*` tools. Trigger on "loom task", "claim a task", "triage", "research request", "task_research", "loom plan", "archive the plan", "tasks_follow". To add a task, see `loom:todo`.
+description: Use when working loom tasks or plans — claiming and finishing a task, triaging tasks that need a category, following a task stream, answering a request on a task, writing research findings, running a plan's steps, or archiving a finished plan into a doc. Also when a `<channel source="plugin:loom:loom" kind="task">` or `kind="plan"` tag arrives, or `task_claim` says a task belongs to another worktree or repo. Covers the claim contract, `tasks_list`, `tasks_follow`, triage with `task_set`, requests with `task_research` and `task_request_done`, and running a plan with `plan_start`, `plan_complete` and `plan_archive`. Trigger on "loom task", "claim a task", "triage", "research request", "task_research", "archive the plan", "tasks_follow". To add a task, see `loom:todo`; to draft or revise a plan, see `loom:plan`.
 ---
 
 # Working loom tasks and plans
@@ -27,17 +27,19 @@ Whether you commit or only stage your work is decided by how you were started, n
 
 1. Pick a task. `tasks_list` lists open and doing tasks, filtered by `status`, `category`, `plan`,
    `source`, `repo` (`<owner>/<name>`, any case), `worktree`, `claimed_by`, `needs_triage`,
-   `requested` and `archived`, and `claimed: false` lists only unclaimed tasks. `task_get` gives
-   the body, the replies so far and the research; read the replies, since a person may have
-   answered an earlier question there.
+   `requested` and `archived`, and `claimed: false` lists only unclaimed tasks. `ready: true` lists
+   only the tasks a claim would take now: open, unclaimed, unblocked, and in no plan or a started
+   one. `task_get` gives the body, the replies so far and the research; read the replies, since a
+   person may have answered an earlier question there.
 2. Claim it with `task_claim`.
    - When an unclaimed task's `worktree`, or with none its `repo`, is not this session's, the
      claim is not made and the answer says where the task belongs. Stop and ask the user. Call
      `task_claim` again with `confirmed: true` only if they agree; otherwise leave the task alone.
    - A task in a plan is claimable only once the plan is `in_progress`; a `not in progress` error
      means wait for `plan_start`.
-   - A task whose `blocked` is true waits on the tasks in `blocked_by`. loomd lets you claim it,
-     but finish or ask about the blockers first.
+   - A task whose `blocked` is true waits on the tasks in `blocked_by`, and `task_claim` refuses
+     it, naming each open blocker and who holds it (loomd's `-32014`). Take another ready step.
+     Pass `force` only when the person asks you to override the order.
 3. Do the work in the task's worktree, following that repository's conventions for tests.
 4. Answer with `task_reply`: what you changed and where it is, or what you need. One or two
    sentences. A plan's decisions are later read from the replies, so name a decision and its
@@ -52,11 +54,17 @@ Nothing is pushed until you follow a stream. `tasks_follow` takes one or more of
 `tasks_unfollow` stops them.
 
 - `{repo: "<owner>/<name>"}`, any case, or `{repo: true}` for this session's repo (an error when
-  it has none): tasks added for the repo, requests on them, and changes to their status, claim,
-  worktree, category or research, deletion or archiving.
+  it has none): tasks added for the repo, requests on them, changes to their status, claim,
+  worktree, category or research, deletion or archiving, and a task becoming unblocked.
 - `{category: "<name>"}`: tasks added with that category, or triaged into it later.
 - `{needs_triage: true}`: each task that comes to need triage.
-- `{plan: "<slug>"}`: each change to the plan's steps, and the plan becoming completable.
+- `{plan: "<slug>"}`: each change to the plan's steps, a step becoming unblocked, each new
+  revision of the plan, and the plan becoming completable.
+
+Claiming a step of a plan also follows that plan's revisions and the unblocks of its unclaimed
+steps for the rest of the session, listed as `{revisions: "<slug>"}`. An `event="revised"` push
+means the plan changed: re-read it with `plan_get` before your next step. An `event="unblocked"`
+push means that step's last blocker closed and it can be claimed now.
 
 Each push arrives as a `<channel source="plugin:loom:loom" kind="task" …>` tag whose `event` and
 `id` attributes say what happened to which task, or a `kind="plan"` tag naming the plan by
@@ -100,16 +108,19 @@ claim, reprioritize, assign or close what you triage.
 
 ## Plans
 
-1. `plan_add {slug, title, body, repos, steps}` writes a `proposed` plan with its top-level steps.
-2. `plan_expand {slug, parent, steps}` deepens a step as the work reaches it.
-3. `plan_start {slug}` moves it to `in_progress` and makes its steps claimable. Start only a plan
+Drafting, revising and resuming a plan is `loom:plan`. Running one:
+
+1. `plan_start {slug}` moves it to `in_progress` and makes its steps claimable. Start only a plan
    the person has agreed to.
-4. Follow it with `tasks_follow {plan: "<slug>"}`, or read the whole tree with status, claims and
-   blockers from `plan_get`. Each step is worked under the contract above.
-5. A `kind="plan" event="completable"` push, or `completable` in `plan_get`, means no step is open
+2. Take its steps with `tasks_list {plan, ready: true}` and work each under the contract above.
+   With nothing ready but steps for your repo still open, call `tasks_wait`. A dispatcher follows
+   `{plan: "<slug>"}`, or reads the tree with status, claims and blockers from `plan_get`. Either
+   keeps your session going while the plan has a goal and a step for your repo, until you
+   `tasks_unfollow` it, unless you hold one of its steps.
+3. A `kind="plan" event="completable"` push, or `completable` in `plan_get`, means no step is open
    or doing. `plan_complete {slug}` closes it, only once the person agrees it is done or asked you
    to close it.
-6. `plan_archive {slug, body}` turns a completed plan into a doc, and `body` is that doc. Write it
+4. `plan_archive {slug, body}` turns a completed plan into a doc, and `body` is that doc. Write it
    from `plan_get` and each step's `task_get`: the overview, then the decisions and their reasons
    from the replies. Write for a colleague about to work in this area: what the system now does and
    why it is shaped that way, not the order the steps ran in. loomd writes it to the plan's `doc`

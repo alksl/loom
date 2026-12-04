@@ -1,0 +1,20 @@
+{
+  "description": "Keeps a session working a loom plan with a goal until its part is done",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "plugin:loom:loom",
+            "tool": "plan_goal_check",
+            "input": {
+              "stop_hook_active": "${stop_hook_active}"
+            },
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

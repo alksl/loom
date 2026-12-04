@@ -11,12 +11,17 @@ The subcommands are thin wrappers over loomd's methods, and `--json` prints a me
 
 - `loom note add|list|show|rm|refresh`
 - `loom task add|list|show|set|claim|release|done|reply|drop|request|research`
-- `loom plan add|list|show|set|expand|start|complete|archive`
+- `loom plan add|list|show|set|reply|expand|start|complete|archive|goal`
+- `loom repo list`, one line per repo in `repos.toml`: its name, its main checkout, and its
+  description or `(missing)` when the path is not there
 - `loom reindex`
 
 `loom note add lib/cart.rb:39-40 -m <body>` anchors a note to those lines, and `--rev` pins it to a
-commit. `loom task upsert` reads one `task.upsert` params object as JSON on stdin and prints the
-result as JSON, for source scripts.
+commit. `loom task list --ready` lists the tasks a claim would take now, and `loom task claim
+--force` claims a task whose blockers are still open. `loom task upsert` reads one `task.upsert`
+params object as JSON on stdin and prints the result as JSON, for source scripts. `loom plan goal
+<slug>` prints a `/goal` command built from the plan's goal, which `claude -p "$(loom plan goal
+<slug>)"` uses to start a worker, and fails when the plan has no goal.
 
 These run without loomd:
 
@@ -56,12 +61,13 @@ A variable already set keeps its value. `loom init` writes no files and starts n
 | `bin/` | the two binaries' entry points; `bin/loom.rs` is the CLI |
 | `daemon/` | loomd itself: `tasks.rs` and `plans.rs` serve `task.*` and `plan.*` |
 | `daemon/watch.rs` | announces files saved outside loomd |
-| `daemon/repo.rs` | what loomd reads from a worktree's git repo when a note is added |
+| `daemon/repo.rs` | what loomd reads from git: a worktree's remote and branch, a repo's worktrees |
 | `client.rs` | the CLI's and `loom mcp`'s socket client; responses and events share a connection |
 | `mcp.rs` | `loom mcp` |
 | `note.rs` | the note files |
 | `anchor.rs` | anchor refresh, which relocates a note's anchor against its worktree's git history |
 | `task.rs`, `plan.rs`, `categories.rs` | the v2 task and plan files and `categories.toml` |
+| `repos.rs` | `repos.toml`, the repos loom knows |
 | `index.rs` | the SQLite index over the vault's files; delete it at any time and it is rebuilt |
 | `paths.rs` | the socket, vault and index paths, for every binary |
 

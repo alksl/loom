@@ -269,8 +269,11 @@ fn respond(shared: &Shared, conn: usize, tx: &Sender<String>, line: &str) -> Opt
 }
 
 fn error_response(id: Value, error: RpcError) -> String {
-    json!({"jsonrpc": "2.0", "id": id, "error": {"code": error.code, "message": error.message}})
-        .to_string()
+    let mut body = json!({"code": error.code, "message": error.message});
+    if let Some(data) = error.data {
+        body["data"] = data;
+    }
+    json!({"jsonrpc": "2.0", "id": id, "error": body}).to_string()
 }
 
 fn call(
@@ -301,6 +304,7 @@ fn call(
         "task.research" => tasks::research(&mut shared.lock(), parse(params)?),
         "task.request" => tasks::request(&mut shared.lock(), parse(params)?),
         "category.list" => tasks::category_list(&shared.lock()),
+        "repo.list" => tasks::repo_list(&shared.lock()),
         "plan.add" => plans::add(&mut shared.lock(), parse(params)?),
         "plan.get" => plans::get(&shared.lock(), parse(params)?),
         "plan.list" => plans::list(&shared.lock(), parse(params)?),
@@ -563,11 +567,14 @@ const ALREADY_EXISTS: i64 = -32010;
 const PLAN_NOT_PROPOSED: i64 = -32011;
 const TASK_CLOSED: i64 = -32012;
 const ARCHIVED: i64 = -32013;
+const BLOCKED: i64 = -32014;
+const PLAN_REVISED: i64 = -32015;
 
 #[derive(Debug)]
 struct RpcError {
     code: i64,
     message: String,
+    data: Option<Value>,
 }
 
 impl RpcError {
@@ -575,6 +582,7 @@ impl RpcError {
         RpcError {
             code,
             message: message.to_string(),
+            data: None,
         }
     }
 }
@@ -601,6 +609,12 @@ impl From<index::Error> for RpcError {
 
 impl From<crate::categories::Error> for RpcError {
     fn from(e: crate::categories::Error) -> RpcError {
+        RpcError::new(NOTE_FILE_ERROR, e)
+    }
+}
+
+impl From<crate::repos::Error> for RpcError {
+    fn from(e: crate::repos::Error) -> RpcError {
         RpcError::new(NOTE_FILE_ERROR, e)
     }
 }

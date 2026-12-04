@@ -553,6 +553,143 @@ fn task_claim_is_held_by_one_and_released_by_it() {
 }
 
 #[test]
+fn task_claim_of_a_blocked_task_fails_naming_each_open_blocker() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let schema = add(&mut client, json!({"title": "Schema"}));
+    client.ok("task.claim", json!({"id": schema["id"], "by": "alice"}));
+    let done = add(
+        &mut client,
+        json!({"title": "Done already", "status": "done"}),
+    );
+    let task = add(
+        &mut client,
+        json!({"title": "t", "blocked_by": [schema["id"], done["id"]]}),
+    );
+
+    let error = client
+        .call("task.claim", json!({"id": task["id"], "by": "bob"}))
+        .unwrap_err();
+
+    assert_eq!(error["code"], -32014);
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.contains(schema["id"].as_str().unwrap()),
+        "{message}"
+    );
+    assert!(message.contains("Schema"), "{message}");
+    assert!(message.contains("alice"), "{message}");
+    assert!(!message.contains(done["id"].as_str().unwrap()), "{message}");
+}
+
+#[test]
+fn task_claim_blocked_comes_after_closed_and_before_someone_elses_claim() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let blocker = add(&mut client, json!({"title": "Blocker"}));
+    let dropped = add(
+        &mut client,
+        json!({"title": "t", "status": "dropped", "blocked_by": [blocker["id"]]}),
+    );
+    let held = add(
+        &mut client,
+        json!({"title": "t", "blocked_by": [blocker["id"]]}),
+    );
+    client.ok(
+        "task.claim",
+        json!({"id": held["id"], "by": "carol", "force": true}),
+    );
+
+    let closed = client.error_code("task.claim", json!({"id": dropped["id"], "by": "bob"}));
+    let blocked = client.error_code("task.claim", json!({"id": held["id"], "by": "bob"}));
+
+    assert_eq!(closed, -32012);
+    assert_eq!(blocked, -32014);
+}
+
+#[test]
+fn task_claim_with_force_takes_a_blocked_task() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let blocker = add(&mut client, json!({"title": "Blocker"}));
+    let task = add(
+        &mut client,
+        json!({"title": "t", "blocked_by": [blocker["id"]]}),
+    );
+
+    let claimed = client.ok(
+        "task.claim",
+        json!({"id": task["id"], "by": "anton", "force": true}),
+    );
+
+    assert_eq!(claimed["claimed_by"], "anton");
+    assert_eq!(claimed["status"], "doing");
+    assert_eq!(claimed["blocked"], true);
+}
+
+#[test]
+fn task_list_ready_lists_open_unclaimed_unblocked_tasks_outside_unstarted_plans() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let free = add(&mut client, json!({"title": "free"}));
+    let claimed = add(&mut client, json!({"title": "claimed"}));
+    client.ok("task.claim", json!({"id": claimed["id"], "by": "me"}));
+    add(
+        &mut client,
+        json!({"title": "blocked", "blocked_by": [free["id"]]}),
+    );
+    let done = add(&mut client, json!({"title": "done", "status": "done"}));
+    let after_done = add(
+        &mut client,
+        json!({"title": "after done", "blocked_by": [done["id"]]}),
+    );
+    client.ok(
+        "plan.add",
+        json!({"slug": "later", "title": "Later",
+                                 "steps": [{"title": "proposed step"}]}),
+    );
+    let started = client.ok(
+        "plan.add",
+        json!({"slug": "now", "title": "Now",
+                                               "steps": [{"title": "started step"}]}),
+    );
+    client.ok("plan.start", json!({"slug": "now"}));
+
+    let ready = client.ok("task.list", json!({"ready": true}));
+
+    assert_eq!(
+        ids(&ready),
+        [
+            free["id"].as_str().unwrap(),
+            after_done["id"].as_str().unwrap(),
+            started["tree"][0]["id"].as_str().unwrap(),
+        ]
+    );
+}
+
+#[test]
+fn task_unblocked_is_sent_when_a_blocker_is_deleted_by_hand() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let blocker = add(&mut client, json!({"title": "Blocker"}));
+    let task = add(
+        &mut client,
+        json!({"title": "t", "blocked_by": [blocker["id"]]}),
+    );
+    client.ok("subscribe", json!({}));
+
+    std::fs::remove_file(file(&blocker)).unwrap();
+
+    let changed = client.event();
+    let unblocked = client.event();
+    assert_eq!(changed["method"], "task.changed");
+    assert_eq!(changed["params"]["deleted"], true);
+    assert_eq!(unblocked["method"], "task.unblocked");
+    assert_eq!(unblocked["params"]["id"], task["id"]);
+    client.no_event();
+}
+
+#[test]
 fn task_release_locks_the_status_only_when_it_moves_it() {
     const ID: &str = "01JD2F8K6T3W9Q4N7B5X0C1M2P";
     let daemon = Daemon::start_with(|vault| {
@@ -952,6 +1089,111 @@ fn task_categories_are_reread_when_the_file_changes() {
         client.error_code("task.get", json!({"id": task["id"]})),
         -32004
     );
+}
+
+/// A `repos.toml` naming `acme/shop` at `path`.
+fn repos_toml(path: &str) -> String {
+    format!("[[repo]]\nname = \"acme/shop\"\npath = \"{path}\"\ndescription = \"The shop.\"\n")
+}
+
+#[test]
+fn repo_list_gives_each_repos_worktrees_and_marks_a_missing_path() {
+    let shop = Repo::new("shop");
+    let linked = shop.path.parent().unwrap().join("shop-fix");
+    common::git(
+        &shop.path,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "fix",
+            linked.to_str().unwrap(),
+        ],
+    );
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    assert_eq!(client.ok("repo.list", json!({})), json!([]));
+    let text = format!(
+        "{}[[repo]]\nname = \"acme/gone\"\npath = \"/nonexistent/gone\"\n",
+        repos_toml(&shop.worktree())
+    );
+
+    std::fs::write(daemon.vault().join("repos.toml"), text).unwrap();
+    let listed = client.ok("repo.list", json!({}));
+
+    assert_eq!(
+        listed,
+        json!([
+            {"name": "acme/shop", "path": shop.worktree(), "description": "The shop.",
+             "worktrees": [shop.worktree(), linked.canonicalize().unwrap()],
+             "missing": false},
+            {"name": "acme/gone", "path": "/nonexistent/gone", "description": null,
+             "worktrees": [], "missing": true},
+        ])
+    );
+}
+
+#[test]
+fn repo_list_gives_a_path_outside_git_an_error_and_still_lists_the_rest() {
+    let shop = Repo::new("shop");
+    let plain = tempfile::tempdir().unwrap();
+    let plain_path = plain.path().to_str().unwrap();
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let text = format!(
+        "[[repo]]\nname = \"acme/plain\"\npath = \"{plain_path}\"\n{}",
+        repos_toml(&shop.worktree())
+    );
+
+    std::fs::write(daemon.vault().join("repos.toml"), text).unwrap();
+    let listed = client.ok("repo.list", json!({}));
+
+    let plain_entry = &listed[0];
+    assert_eq!(plain_entry["worktrees"], json!([]));
+    assert_eq!(plain_entry["missing"], false);
+    let error = plain_entry["error"].as_str().unwrap();
+    assert!(error.contains(plain_path), "{error}");
+    assert_eq!(listed[1]["worktrees"], json!([shop.worktree()]));
+    assert!(listed[1].get("error").is_none(), "{}", listed[1]);
+}
+
+#[test]
+fn repo_list_rejects_a_bad_repos_toml() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+
+    let twice = format!(
+        "{}{}",
+        repos_toml("/a"),
+        repos_toml("/b").replace("acme/shop", "ACME/Shop")
+    );
+    std::fs::write(daemon.vault().join("repos.toml"), twice).unwrap();
+
+    assert_eq!(client.error_code("repo.list", json!({})), -32004);
+    std::fs::write(daemon.vault().join("repos.toml"), repos_toml("relative")).unwrap();
+    assert_eq!(client.error_code("repo.list", json!({})), -32004);
+}
+
+#[test]
+fn task_repo_must_be_in_repos_toml_once_it_names_any() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let task = add(&mut client, json!({"title": "t", "repo": "acme/other"}));
+
+    std::fs::write(daemon.vault().join("repos.toml"), repos_toml("/src/shop")).unwrap();
+
+    assert_eq!(
+        client.error_code("task.add", json!({"title": "t", "repo": "acme/shpo"})),
+        -32602
+    );
+    assert_eq!(
+        client.error_code("task.set", json!({"id": task["id"], "repo": "acme/shpo"})),
+        -32602
+    );
+    add(&mut client, json!({"title": "t", "repo": "Acme/Shop"}));
+    client.ok("task.set", json!({"id": task["id"], "repo": "acme/shop"}));
+    client.ok("task.set", json!({"id": task["id"], "title": "kept repo"}));
 }
 
 #[test]

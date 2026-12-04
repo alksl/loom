@@ -69,6 +69,24 @@ pub fn info(path: &Path) -> Result<Info> {
     })
 }
 
+/// Every worktree of the repo whose main checkout is `path`, canonicalized: the main one first,
+/// then the linked ones by path.
+pub fn worktrees(path: &Path) -> Result<Vec<PathBuf>> {
+    let repo = gix::open(path).map_err(|e| Error::Open {
+        path: path.to_owned(),
+        source: e,
+    })?;
+    let canonical = |p: PathBuf| p.canonicalize().unwrap_or(p);
+    let mut linked = repo
+        .worktrees()?
+        .iter()
+        .map(|proxy| Ok(canonical(proxy.base()?)))
+        .collect::<Result<Vec<_>>>()?;
+    linked.sort();
+    let main = repo.workdir().map(|w| canonical(w.to_owned()));
+    Ok(main.into_iter().chain(linked).collect())
+}
+
 /// The full SHA of commit `rev` in the repo containing `worktree`.
 pub fn resolve(worktree: &Path, rev: &str) -> Result<String> {
     let repo = gix::open(worktree).map_err(|e| Error::Open {
