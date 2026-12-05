@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::tasks::{OneOrMany, Step, categories, invalid, research_file};
+use super::tasks::{OneOrMany, Step, categories, check_repo, invalid, repos, research_file};
 use super::{
     ALREADY_EXISTS, ARCHIVED, DUPLICATE_ID, NOT_FOUND, PLAN_NOT_COMPLETE, PLAN_NOT_IN_PROGRESS,
-    PLAN_NOT_PROPOSED, PLAN_UNFINISHED, RpcError, State, now,
+    PLAN_NOT_PROPOSED, PLAN_REVISED, PLAN_UNFINISHED, RpcError, State, now,
 };
 use crate::categories::Categories;
 use crate::index::{PlanRow, TaskRow};
@@ -42,7 +42,12 @@ fn completable(status: Status, progress: Progress) -> bool {
 #[derive(Default)]
 pub(super) struct Batch {
     plans: Vec<Touch>,
+    /// Who made the request, echoed on `plan.changed` so a session can skip its own revisions.
+    pub(super) by: Option<String>,
 }
+
+/// The `changed` names that make a new revision: the plan's content, its steps, its replies.
+const REVISING: [&str; 7] = ["title", "body", "goal", "repos", "doc", "replies", "steps"];
 
 pub(super) struct Touch {
     slug: String,
@@ -50,6 +55,15 @@ pub(super) struct Touch {
     changed: Vec<String>,
     /// `added` or `archived`, set to true in the event.
     flag: Option<&'static str>,
+}
+
+impl Touch {
+    /// Adds `field` to what changed, once.
+    pub(super) fn mark(&mut self, field: &str) {
+        if !self.changed.iter().any(|f| f == field) {
+            self.changed.push(field.to_owned());
+        }
+    }
 }
 
 impl Batch {
@@ -230,7 +244,7 @@ impl State {
         let params = json!({
             "slug": row.meta.slug, "file": row.file, "status": row.meta.status,
             "progress": progress, "completable": completable(row.meta.status, progress),
-            "changed": [], "deleted": true,
+            "changed": [], "deleted": true, "revision": row.meta.revision,
         });
         self.emit("plan.changed", None, params);
         Ok(())
@@ -240,31 +254,61 @@ impl State {
     /// archived, or whose progress moved.
     pub(super) fn finish(&mut self, batch: Batch) {
         for touch in batch.plans {
-            if let Err(e) = self.announce(touch) {
+            if let Err(e) = self.announce(touch, batch.by.as_deref()) {
                 eprintln!("loomd: plan.changed: {}", e.message);
             }
         }
     }
 
-    fn announce(&mut self, mut touch: Touch) -> Result<(), RpcError> {
+    /// Writes the next revision into the plan at `file` and returns it.
+    fn bump_revision(&mut self, file: &Path) -> Result<u64, RpcError> {
+        let updated = plan::update(file, |plan| {
+            let mut plan = plan.clone();
+            plan.meta.revision += 1;
+            plan
+        })?;
+        self.seen_plans
+            .insert(file.to_owned(), updated.plan.clone());
+        self.index.upsert(file)?;
+        Ok(updated.plan.meta.revision)
+    }
+
+    fn announce(&mut self, mut touch: Touch, by: Option<&str>) -> Result<(), RpcError> {
         let Ok(row) = self.find_plan(&touch.slug) else {
             // A task can name a plan that doesn't exist; there is nothing to announce.
             return Ok(());
         };
         let progress = self.progress(&touch.slug)?;
+        if touch.flag.is_some() {
+            // A plan added or archived with its steps is one change, not a revision.
+            touch.changed.retain(|field| field != "steps");
+        }
         if progress != touch.progress && touch.flag != Some("added") {
             touch.changed.push("progress".to_owned());
         }
         if touch.changed.is_empty() && touch.flag.is_none() {
             return Ok(());
         }
+        let revised = touch.flag.is_none()
+            && touch
+                .changed
+                .iter()
+                .any(|field| REVISING.contains(&field.as_str()));
+        let mut revision = row.meta.revision;
+        if revised {
+            revision = self.bump_revision(&row.file)?;
+            touch.mark("revision");
+        }
         let mut params = json!({
             "slug": row.meta.slug, "file": row.file, "status": row.meta.status,
             "progress": progress, "completable": completable(row.meta.status, progress),
-            "changed": touch.changed,
+            "changed": touch.changed, "revision": revision,
         });
         if let Some(flag) = touch.flag {
             params[flag] = json!(true);
+        }
+        if let Some(by) = by {
+            params["by"] = json!(by);
         }
         self.emit("plan.changed", None, params);
         Ok(())
@@ -286,6 +330,7 @@ pub(super) struct AddParams {
     title: String,
     #[serde(default)]
     body: String,
+    goal: Option<String>,
     #[serde(default)]
     repos: Vec<String>,
     doc: Option<String>,
@@ -305,13 +350,17 @@ pub(super) fn add(state: &mut State, params: AddParams) -> Result<Value, RpcErro
         ));
     }
     let categories = categories(state)?;
+    let known = repos(state)?;
+    for repo in &params.repos {
+        check_repo(&known, repo)?;
+    }
     let slug = params.slug;
     let repo = only_repo(&params.repos);
     let tasks = params
         .steps
         .into_iter()
         .map(|step| {
-            let task = state.prepare_task(&categories, step.into_add(&slug, None))?;
+            let task = state.prepare_task(&categories, &known, step.into_add(&slug, None))?;
             Ok(with_repo(task, repo))
         })
         .collect::<Result<Vec<_>, RpcError>>()?;
@@ -322,6 +371,8 @@ pub(super) fn add(state: &mut State, params: AddParams) -> Result<Value, RpcErro
             created: now(),
             title: params.title,
             status: Status::Proposed,
+            revision: 0,
+            goal: params.goal,
             repos: params.repos,
             doc: params.doc,
             replies: vec![],
@@ -397,17 +448,48 @@ pub(super) struct SetParams {
     slug: String,
     title: Option<String>,
     body: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    goal: Option<Option<String>>,
     repos: Option<Vec<String>>,
     #[serde(default, deserialize_with = "present")]
     doc: Option<Option<String>>,
+    revision: Option<u64>,
+    by: Option<String>,
+}
+
+/// Fails with `-32015` when the caller's `revision` is not the plan's current one.
+fn check_revision(row: &PlanRow, revision: Option<u64>) -> Result<(), RpcError> {
+    let current = row.meta.revision;
+    match revision {
+        Some(seen) if seen != current => {
+            let mut error = RpcError::new(
+                PLAN_REVISED,
+                format!(
+                    "plan {} is at revision {current}, not {seen}; re-read it with plan.get",
+                    row.meta.slug
+                ),
+            );
+            error.data = Some(json!({"revision": current}));
+            Err(error)
+        }
+        _ => Ok(()),
+    }
 }
 
 pub(super) fn set(state: &mut State, params: SetParams) -> Result<Value, RpcError> {
     let row = state.writable_plan(&params.slug)?;
+    check_revision(&row, params.revision)?;
     if let Some(doc) = &params.doc {
         check_doc(doc.as_deref())?;
     }
-    let mut batch = Batch::default();
+    let known = repos(state)?;
+    for repo in params.repos.iter().flatten() {
+        check_repo(&known, repo)?;
+    }
+    let mut batch = Batch {
+        by: params.by.clone(),
+        ..Batch::default()
+    };
     state.write_plan(&mut batch, &row.file, |plan| {
         let mut plan = plan.clone();
         if let Some(title) = &params.title {
@@ -415,6 +497,9 @@ pub(super) fn set(state: &mut State, params: SetParams) -> Result<Value, RpcErro
         }
         if let Some(body) = &params.body {
             plan.body = body.clone();
+        }
+        if let Some(goal) = &params.goal {
+            plan.meta.goal = goal.clone();
         }
         if let Some(repos) = &params.repos {
             plan.meta.repos = repos.clone();
@@ -433,6 +518,7 @@ pub(super) struct ReplyParams {
     slug: String,
     author: String,
     body: String,
+    by: Option<String>,
 }
 
 pub(super) fn reply(state: &mut State, params: ReplyParams) -> Result<Value, RpcError> {
@@ -442,7 +528,10 @@ pub(super) fn reply(state: &mut State, params: ReplyParams) -> Result<Value, Rpc
         at: now(),
         body: params.body,
     };
-    let mut batch = Batch::default();
+    let mut batch = Batch {
+        by: params.by.clone(),
+        ..Batch::default()
+    };
     state.write_plan(&mut batch, &row.file, |plan| {
         let mut plan = plan.clone();
         plan.meta.replies.push(reply.clone());
@@ -457,10 +546,13 @@ pub(super) struct ExpandParams {
     slug: String,
     parent: Option<String>,
     steps: Vec<Step>,
+    revision: Option<u64>,
+    by: Option<String>,
 }
 
 pub(super) fn expand(state: &mut State, params: ExpandParams) -> Result<Value, RpcError> {
     let row = state.writable_plan(&params.slug)?;
+    check_revision(&row, params.revision)?;
     if !matches!(row.meta.status, Status::Proposed | Status::InProgress) {
         return Err(RpcError::new(
             PLAN_NOT_IN_PROGRESS,
@@ -477,18 +569,23 @@ pub(super) fn expand(state: &mut State, params: ExpandParams) -> Result<Value, R
         }
     }
     let categories = categories(state)?;
+    let known = repos(state)?;
     let tasks = params
         .steps
         .into_iter()
         .map(|step| {
             let task = state.prepare_task(
                 &categories,
+                &known,
                 step.into_add(&params.slug, params.parent.clone()),
             )?;
             Ok(with_repo(task, only_repo(&row.meta.repos)))
         })
         .collect::<Result<Vec<_>, RpcError>>()?;
-    let mut batch = Batch::default();
+    let mut batch = Batch {
+        by: params.by.clone(),
+        ..Batch::default()
+    };
     for task in tasks {
         state.create_task(&mut batch, &categories, task)?;
     }

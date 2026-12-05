@@ -9,13 +9,14 @@ use serde_json::{Value, json};
 
 use super::plans::Batch;
 use super::{
-    ALREADY_CLAIMED, ALREADY_EXISTS, ARCHIVED, DUPLICATE_ID, INVALID_PARAMS, NOT_FOUND,
+    ALREADY_CLAIMED, ALREADY_EXISTS, ARCHIVED, BLOCKED, DUPLICATE_ID, INVALID_PARAMS, NOT_FOUND,
     PLAN_NOT_IN_PROGRESS, RpcError, State, TASK_CLOSED, canonical, now, repo,
 };
 use crate::categories::Categories;
 use crate::index::{Kind, TaskRow};
 use crate::note::Reply;
 use crate::plan;
+use crate::repos::Repos;
 use crate::task::{
     self, Frontmatter, Lockable, Priority, Request, Status, Task, Triage, TriageBy, Upsert, present,
 };
@@ -40,6 +41,42 @@ impl<T> OneOrMany<T> {
 /// `categories.toml` as it is now. It is read for each request, so a change applies at once.
 pub(super) fn categories(state: &State) -> Result<Categories, RpcError> {
     Ok(Categories::load(&state.vault.join("categories.toml"))?)
+}
+
+/// `repos.toml` as it is now, read for each request like `categories.toml`.
+pub(super) fn repos(state: &State) -> Result<Repos, RpcError> {
+    Ok(Repos::load(&state.vault.join("repos.toml"))?)
+}
+
+/// Fails unless a write may name the repo `name`.
+pub(super) fn check_repo(repos: &Repos, name: &str) -> Result<(), RpcError> {
+    if repos.accepts(name) {
+        Ok(())
+    } else {
+        Err(invalid(format!("repo {name:?} is not in repos.toml")))
+    }
+}
+
+pub(super) fn active(meta: &Frontmatter) -> bool {
+    matches!(meta.status, Status::Open | Status::Doing)
+}
+
+/// The error for claiming a task with open blockers, naming each with its title and holder.
+fn blocked_error(id: &str, blockers: &[TaskRow]) -> RpcError {
+    let names: Vec<String> = blockers
+        .iter()
+        .map(|row| {
+            let holder = match &row.meta.claimed_by {
+                Some(by) => format!("claimed by {by}"),
+                None => "unclaimed".to_owned(),
+            };
+            format!("{} \"{}\" ({holder})", row.meta.id, row.meta.title)
+        })
+        .collect();
+    RpcError::new(
+        BLOCKED,
+        format!("task {id} is blocked by {}", names.join(", ")),
+    )
 }
 
 /// Whether the task is open or doing and needs triage: the state `task.needs_triage` announces.
@@ -168,16 +205,40 @@ impl State {
 
     /// Whether a task in `blocked_by` is open or doing.
     fn blocked(&self, meta: &Frontmatter) -> Result<bool, RpcError> {
+        Ok(!self.open_blockers(meta)?.is_empty())
+    }
+
+    /// The tasks in `blocked_by` that are open or doing.
+    fn open_blockers(&self, meta: &Frontmatter) -> Result<Vec<TaskRow>, RpcError> {
+        let mut open = Vec::new();
         for id in &meta.blocked_by {
             let rows = self.index.tasks_by_id(id)?;
-            if rows
-                .iter()
-                .any(|row| matches!(row.meta.status, Status::Open | Status::Doing))
-            {
-                return Ok(true);
-            }
+            open.extend(rows.into_iter().filter(|row| active(&row.meta)));
         }
-        Ok(false)
+        Ok(open)
+    }
+
+    /// Sends `task.unblocked` for each open or doing task that `closed`, a blocker just done,
+    /// dropped or deleted, was the last open blocker of.
+    pub(super) fn emit_unblocked(&mut self, closed: &str) -> Result<(), RpcError> {
+        for row in self.index.tasks()? {
+            let meta = &row.meta;
+            if row.archived
+                || !active(meta)
+                || !meta.blocked_by.iter().any(|id| id == closed)
+                || self.blocked(meta)?
+            {
+                continue;
+            }
+            self.emit_task_unblocked(meta);
+        }
+        Ok(())
+    }
+
+    fn emit_task_unblocked(&mut self, meta: &Frontmatter) {
+        let params = json!({"id": meta.id, "plan": meta.plan, "repo": meta.repo,
+                            "worktree": meta.worktree});
+        self.emit("task.unblocked", meta.worktree.as_deref(), params);
     }
 
     fn add_task_computed(
@@ -287,8 +348,12 @@ impl State {
     pub(super) fn prepare_task(
         &mut self,
         categories: &Categories,
+        repos: &Repos,
         params: AddParams,
     ) -> Result<Task, RpcError> {
+        if let Some(repo) = &params.repo {
+            check_repo(repos, repo)?;
+        }
         if params.source.is_some() != params.external_id.is_some() {
             return Err(invalid(
                 "source and external_id come together or not at all",
@@ -429,8 +494,20 @@ impl State {
             before.and_then(|b| b.meta.plan.clone()),
             task.meta.plan.clone(),
         ];
+        let steps_changed = match before {
+            None => true,
+            Some(before) => {
+                before.meta.plan != task.meta.plan
+                    || before.meta.parent != task.meta.parent
+                    || (before.meta.status != Status::Dropped
+                        && task.meta.status == Status::Dropped)
+            }
+        };
         for plan in plans.iter().flatten() {
-            batch.touch(self, plan)?;
+            let touch = batch.touch(self, plan)?;
+            if steps_changed {
+                touch.mark("steps");
+            }
         }
         self.seen_tasks.insert(file.to_owned(), task.clone());
         self.index.upsert(file)?;
@@ -446,6 +523,18 @@ impl State {
         if !needed && active_needs(&task.meta, categories) {
             let value = self.task_json(task, file, categories)?;
             self.emit("task.needs_triage", worktree, value);
+        }
+        if before.is_some_and(|before| active(&before.meta)) && !active(&task.meta) {
+            self.emit_unblocked(&task.meta.id)?;
+        }
+        if let Some(before) = before
+            && before.meta.blocked_by != task.meta.blocked_by
+            && active(&task.meta)
+            && !self.is_archived_task(file)
+            && self.blocked(&before.meta)?
+            && !self.blocked(&task.meta)?
+        {
+            self.emit_task_unblocked(&task.meta);
         }
         Ok(())
     }
@@ -522,6 +611,7 @@ pub(super) struct AddParams {
     parent: Option<String>,
     #[serde(default)]
     blocked_by: Vec<String>,
+    by: Option<String>,
 }
 
 /// What `plan.add` and `plan.expand` take for each new task.
@@ -559,6 +649,7 @@ impl Step {
             plan: Some(plan.to_owned()),
             parent,
             blocked_by: self.blocked_by,
+            by: None,
         }
     }
 }
@@ -568,8 +659,9 @@ pub(super) fn add(state: &mut State, params: AddParams) -> Result<Value, RpcErro
     if let Some(plan) = &params.plan {
         state.writable_plan(plan)?;
     }
-    let task = state.prepare_task(&categories, params)?;
     let mut batch = Batch::default();
+    batch.by = params.by.clone();
+    let task = state.prepare_task(&categories, &repos(state)?, params)?;
     let (task, file) = state.create_task(&mut batch, &categories, task)?;
     state.finish(batch);
     state.task_json(&task, &file, &categories)
@@ -646,6 +738,19 @@ pub(super) struct ListParams {
     requested: Option<bool>,
     #[serde(default)]
     archived: bool,
+    #[serde(default)]
+    ready: bool,
+}
+
+/// Whether a task can be claimed and worked now, with no override.
+fn ready(state: &State, meta: &Frontmatter) -> Result<bool, RpcError> {
+    if meta.status != Status::Open || meta.claimed_by.is_some() || state.blocked(meta)? {
+        return Ok(false);
+    }
+    match &meta.plan {
+        Some(slug) => Ok(state.find_plan(slug)?.meta.status == plan::Status::InProgress),
+        None => Ok(true),
+    }
 }
 
 pub(super) fn list(state: &State, params: ListParams) -> Result<Value, RpcError> {
@@ -685,6 +790,7 @@ pub(super) fn list(state: &State, params: ListParams) -> Result<Value, RpcError>
             && params
                 .requested
                 .is_none_or(|requested| requested == meta.request.is_some())
+            && (!params.ready || ready(state, meta)?)
         {
             entries.push(state.task_entry_json(&row, &categories)?);
         }
@@ -717,6 +823,7 @@ pub(super) struct SetParams {
     blocked_by: Option<Vec<String>>,
     #[serde(default, deserialize_with = "present")]
     request: Option<Option<Value>>,
+    by: Option<String>,
 }
 
 /// `task` with the fields of `params` written, the given `worktree` already resolved.
@@ -725,6 +832,7 @@ fn apply_set(
     params: &SetParams,
     worktree: Option<Option<&Worktree>>,
     categories: &Categories,
+    repos: &Repos,
 ) -> Result<Task, RpcError> {
     let mut task = task.clone();
     let meta = &mut task.meta;
@@ -738,6 +846,9 @@ fn apply_set(
         meta.url = url.clone();
     }
     if let Some(repo) = &params.repo {
+        if let Some(name) = repo {
+            check_repo(repos, name)?;
+        }
         meta.repo = repo.clone();
     }
     if let Some(worktree) = worktree {
@@ -793,6 +904,7 @@ fn apply_set(
 pub(super) fn set(state: &mut State, params: SetParams) -> Result<Value, RpcError> {
     let row = state.writable_task(&params.id)?;
     let categories = categories(state)?;
+    let repos = repos(state)?;
     let worktree = match &params.worktree {
         Some(Some(path)) => Some(Some(resolve_worktree(path)?)),
         Some(None) => Some(None),
@@ -801,9 +913,10 @@ pub(super) fn set(state: &mut State, params: SetParams) -> Result<Value, RpcErro
     let worktree = worktree.as_ref().map(Option::as_ref);
 
     let mut batch = Batch::default();
+    batch.by = params.by.clone();
     let updated =
         state.write_task_checked(&mut batch, &row.file, &categories, |state, current| {
-            let checked = apply_set(current, &params, worktree, &categories)?;
+            let checked = apply_set(current, &params, worktree, &categories, &repos)?;
             if checked.meta.plan != current.meta.plan
                 && let Some(plan) = &checked.meta.plan
             {
@@ -820,6 +933,9 @@ pub(super) fn set(state: &mut State, params: SetParams) -> Result<Value, RpcErro
 pub(super) struct ClaimParams {
     id: String,
     by: String,
+    /// Claim even while a task in `blocked_by` is open.
+    #[serde(default)]
+    force: bool,
 }
 
 pub(super) fn claim(state: &mut State, params: ClaimParams) -> Result<Value, RpcError> {
@@ -845,6 +961,12 @@ pub(super) fn claim(state: &mut State, params: ClaimParams) -> Result<Value, Rpc
                     PLAN_NOT_IN_PROGRESS,
                     format!("plan {slug} is not in progress"),
                 ));
+            }
+        }
+        if !params.force {
+            let blockers = state.open_blockers(meta)?;
+            if !blockers.is_empty() {
+                return Err(blocked_error(&meta.id, &blockers));
             }
         }
         if let Some(holder) = &meta.claimed_by {
@@ -992,6 +1114,30 @@ pub(super) fn research(state: &mut State, params: ResearchParams) -> Result<Valu
     state.seen_research.insert(file, text);
     state.emit_task_changed(&row.meta, &row.file, vec!["research".to_owned()], None);
     state.task_with_research_json(&row)
+}
+
+/// Each repo in `repos.toml` with its worktrees: `missing` when its path is not there, and the
+/// git `error` when the path is not a repo.
+pub(super) fn repo_list(state: &State) -> Result<Value, RpcError> {
+    let mut entries = Vec::new();
+    for repo in repos(state)?.repos {
+        let missing = !repo.path.exists();
+        let mut entry = json!({
+            "name": repo.name,
+            "path": repo.path,
+            "description": repo.description,
+            "worktrees": [],
+            "missing": missing,
+        });
+        if !missing {
+            match repo::worktrees(&repo.path) {
+                Ok(worktrees) => entry["worktrees"] = json!(worktrees),
+                Err(e) => entry["error"] = json!(e.to_string()),
+            }
+        }
+        entries.push(entry);
+    }
+    Ok(json!(entries))
 }
 
 pub(super) fn category_list(state: &State) -> Result<Value, RpcError> {

@@ -140,6 +140,52 @@ fn plan_add_checks_its_slug_and_doc() {
 }
 
 #[test]
+fn plan_repos_and_step_repos_must_be_in_repos_toml_once_it_names_any() {
+    let daemon = Daemon::start_with(|vault| {
+        std::fs::write(
+            vault.join("repos.toml"),
+            "[[repo]]\nname = \"acme/shop\"\npath = \"/src/shop\"\n",
+        )
+        .unwrap();
+    });
+    let mut client = daemon.client();
+    add_plan(&mut client, "cart-fix", json!([{"title": "Code"}]));
+
+    for (method, params) in [
+        (
+            "plan.add",
+            json!({"slug": "a", "title": "A", "repos": ["acme/shpo"]}),
+        ),
+        (
+            "plan.add",
+            json!({"slug": "b", "title": "B", "steps": [{"title": "s", "repo": "acme/shpo"}]}),
+        ),
+        (
+            "plan.set",
+            json!({"slug": "cart-fix", "repos": ["acme/shpo"]}),
+        ),
+        (
+            "plan.expand",
+            json!({"slug": "cart-fix", "steps": [{"title": "s", "repo": "acme/shpo"}]}),
+        ),
+    ] {
+        assert_eq!(
+            client.error_code(method, params.clone()),
+            -32602,
+            "{method} {params}"
+        );
+    }
+    assert_eq!(
+        client.ok("plan.list", json!({})).as_array().unwrap().len(),
+        1
+    );
+    client.ok(
+        "plan.set",
+        json!({"slug": "cart-fix", "repos": ["ACME/shop"]}),
+    );
+}
+
+#[test]
 fn plan_expand_deepens_the_tree_under_a_step() {
     let daemon = Daemon::start();
     let mut client = daemon.client();
@@ -476,7 +522,7 @@ fn plan_events_follow_the_task_events_of_the_same_request() {
         params,
         json!({"slug": "ev", "file": plan["file"], "status": "proposed",
                "progress": {"open": 1, "doing": 0, "done": 0, "dropped": 0},
-               "completable": false, "changed": [], "added": true})
+               "completable": false, "changed": [], "added": true, "revision": 0})
     );
     events.no_event();
 
@@ -500,6 +546,232 @@ fn plan_events_follow_the_task_events_of_the_same_request() {
 }
 
 #[test]
+fn plan_step_is_unblocked_once_after_task_changed_when_its_last_blocker_closes() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let plan = add_plan(
+        &mut client,
+        "deps",
+        json!([{"title": "One"}, {"title": "Two"}, {"title": "Three"}]),
+    );
+    let [one, two, three] = [0, 1, 2].map(|i| plan["tree"][i]["id"].clone());
+    client.ok("plan.start", json!({"slug": "deps"}));
+    client.ok("task.set", json!({"id": three, "blocked_by": [one, two]}));
+    let mut events = daemon.client();
+    events.ok("subscribe", json!({}));
+
+    client.ok("task.set", json!({"id": one, "status": "done"}));
+    let (after_one, _) = methods_until_plan_changed(&mut events);
+    client.ok("task.set", json!({"id": two, "status": "dropped"}));
+    let (after_two, _) = methods_until_plan_changed(&mut events);
+    client.ok("task.set", json!({"id": one, "title": "One, renamed"}));
+    let after_rename = events.event();
+
+    assert_eq!(after_one, ["task.changed"]);
+    assert_eq!(after_two, ["task.changed", "task.unblocked"]);
+    assert_eq!(after_rename["method"], "task.changed");
+    events.no_event();
+}
+
+#[test]
+fn plan_step_is_unblocked_when_task_set_drops_its_last_open_blocker() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let plan = add_plan(
+        &mut client,
+        "deps",
+        json!([{"title": "One"}, {"title": "Two"}, {"title": "Three"}]),
+    );
+    let [one, two, three] = [0, 1, 2].map(|i| plan["tree"][i]["id"].clone());
+    client.ok("task.set", json!({"id": three, "blocked_by": [one, two]}));
+    let mut events = daemon.client();
+    events.ok("subscribe", json!({}));
+
+    client.ok("task.set", json!({"id": three, "blocked_by": [one]}));
+    let still_blocked = events.event();
+    events.no_event();
+    client.ok("task.set", json!({"id": three, "blocked_by": []}));
+    let changed = events.event();
+    let unblocked = events.event();
+    client.ok("task.set", json!({"id": three, "blocked_by": [one]}));
+    client.ok(
+        "task.set",
+        json!({"id": three, "status": "dropped", "blocked_by": []}),
+    );
+
+    assert_eq!(still_blocked["method"], "task.changed");
+    assert_eq!(changed["method"], "task.changed");
+    assert_eq!(unblocked["method"], "task.unblocked");
+    assert_eq!(unblocked["params"]["id"], three);
+    assert_eq!(events.event()["method"], "task.changed");
+    assert_eq!(events.event()["method"], "task.changed");
+    assert_eq!(events.event()["method"], "plan.changed");
+    events.no_event();
+}
+
+#[test]
+fn plan_unblocked_event_names_the_task_its_plan_repo_and_worktree() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let plan = add_plan(
+        &mut client,
+        "deps",
+        json!([{"title": "One"}, {"title": "Two"}]),
+    );
+    let [one, two] = [0, 1].map(|i| plan["tree"][i]["id"].clone());
+    client.ok("task.set", json!({"id": two, "blocked_by": [one]}));
+    let mut events = daemon.client();
+    events.ok("subscribe", json!({}));
+
+    client.ok("task.set", json!({"id": one, "status": "done"}));
+    let changed = events.event();
+    let unblocked = events.event();
+
+    assert_eq!(changed["method"], "task.changed");
+    assert_eq!(
+        unblocked,
+        json!({"jsonrpc": "2.0", "method": "task.unblocked",
+               "params": {"id": two, "plan": "deps", "repo": "acme/shop", "worktree": null}})
+    );
+}
+
+fn revision(client: &mut Client, slug: &str) -> Value {
+    client.ok("plan.get", json!({"slug": slug}))["revision"].clone()
+}
+
+#[test]
+fn plan_revision_counts_content_changes_but_not_claims_or_progress() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let plan = add_plan(
+        &mut client,
+        "rev",
+        json!([{"title": "One"}, {"title": "Two"}]),
+    );
+    let [one, two] = [0, 1].map(|i| plan["tree"][i]["id"].clone());
+    let mut seen = vec![revision(&mut client, "rev")];
+
+    client.ok("plan.start", json!({"slug": "rev"}));
+    client.ok("task.claim", json!({"id": one, "by": "me"}));
+    client.ok("task.release", json!({"id": one}));
+    client.ok("task.set", json!({"id": one, "status": "done"}));
+    seen.push(revision(&mut client, "rev"));
+    client.ok("plan.set", json!({"slug": "rev", "title": "Renamed"}));
+    seen.push(revision(&mut client, "rev"));
+    client.ok(
+        "plan.reply",
+        json!({"slug": "rev", "author": "a", "body": "Decided."}),
+    );
+    seen.push(revision(&mut client, "rev"));
+    let expanded = client.ok(
+        "plan.expand",
+        json!({"slug": "rev", "steps": [{"title": "Three"}]}),
+    );
+    let three = expanded["tree"][2]["id"].clone();
+    seen.push(revision(&mut client, "rev"));
+    client.ok("task.set", json!({"id": two, "status": "dropped"}));
+    seen.push(revision(&mut client, "rev"));
+    let added = client.ok("task.add", json!({"title": "Four", "plan": "rev"}));
+    seen.push(revision(&mut client, "rev"));
+    client.ok("task.set", json!({"id": added["id"], "parent": three}));
+    seen.push(revision(&mut client, "rev"));
+    client.ok(
+        "task.set",
+        json!({"id": added["id"], "plan": null, "parent": null}),
+    );
+    seen.push(revision(&mut client, "rev"));
+
+    assert_eq!(
+        seen,
+        json!([0, 0, 1, 2, 3, 4, 5, 6, 7])
+            .as_array()
+            .unwrap()
+            .clone()
+    );
+}
+
+#[test]
+fn plan_revision_rides_on_plan_changed_with_the_writer() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let plan = add_plan(&mut client, "rev", json!([]));
+    assert_eq!(plan["revision"], 0);
+    let mut events = daemon.client();
+    events.ok("subscribe", json!({}));
+
+    let set = client.ok(
+        "plan.set",
+        json!({"slug": "rev", "body": "New.\n", "by": "claude-1@/src/a"}),
+    );
+    let event = events.event();
+
+    assert_eq!(set["revision"], 1);
+    assert_eq!(event["method"], "plan.changed");
+    assert_eq!(event["params"]["revision"], 1);
+    assert_eq!(event["params"]["changed"], json!(["body", "revision"]));
+    assert_eq!(event["params"]["by"], "claude-1@/src/a");
+    events.no_event();
+}
+
+#[test]
+fn plan_set_and_expand_with_a_stale_revision_fail_naming_the_current_one() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    add_plan(&mut client, "rev", json!([]));
+    client.ok(
+        "plan.set",
+        json!({"slug": "rev", "title": "Once", "revision": 0}),
+    );
+
+    let set = client
+        .call(
+            "plan.set",
+            json!({"slug": "rev", "title": "Twice", "revision": 0}),
+        )
+        .unwrap_err();
+    let expand = client
+        .call(
+            "plan.expand",
+            json!({"slug": "rev", "revision": 0, "steps": [{"title": "s"}]}),
+        )
+        .unwrap_err();
+    let fresh = client.ok(
+        "plan.expand",
+        json!({"slug": "rev", "revision": 1, "steps": [{"title": "s"}]}),
+    );
+
+    for error in [&set, &expand] {
+        assert_eq!(error["code"], -32015, "{error}");
+        assert_eq!(error["data"]["revision"], 1, "{error}");
+        assert!(
+            error["message"].as_str().unwrap().contains("revision 1"),
+            "{error}"
+        );
+    }
+    assert_eq!(fresh["title"], "Once");
+    assert_eq!(fresh["revision"], 2);
+}
+
+#[test]
+fn plan_revision_is_bumped_by_a_hand_edit_and_written_back() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let plan = add_plan(&mut client, "hand", json!([]));
+    client.ok("subscribe", json!({}));
+
+    let text = std::fs::read_to_string(file(&plan)).unwrap();
+    std::fs::write(file(&plan), text.replace("The overview.", "Rewritten.")).unwrap();
+    let event = client.event();
+
+    assert_eq!(event["params"]["revision"], 1);
+    assert_eq!(event["params"]["changed"], json!(["body", "revision"]));
+    let saved = std::fs::read_to_string(file(&plan)).unwrap();
+    assert!(saved.contains("revision: 1"), "{saved}");
+    assert!(saved.contains("Rewritten."), "{saved}");
+    client.no_event();
+}
+
+#[test]
 fn plan_watcher_announces_hand_edits() {
     let daemon = Daemon::start();
     let mut client = daemon.client();
@@ -511,7 +783,7 @@ fn plan_watcher_announces_hand_edits() {
 
     let event = client.event();
     assert_eq!(event["method"], "plan.changed");
-    assert_eq!(event["params"]["changed"], json!(["body"]));
+    assert_eq!(event["params"]["changed"], json!(["body", "revision"]));
     client.no_event();
 
     std::fs::remove_file(file(&plan)).unwrap();

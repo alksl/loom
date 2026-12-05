@@ -1,0 +1,217 @@
+#!/usr/bin/env bash
+#
+# Two headless Claude sessions, one in each of two throwaway repos, carry one loom plan to
+# completion against a temporary loomd, with nothing relayed between them. Alpha's first session
+# is asked for one step, so the goal hook blocks its stop; a second alpha session works the rest,
+# including a decision recorded on the plan that beta, waiting on both alpha steps, has to follow.
+#
+# Needs `claude` logged in. Runs against <tmp>/loomd.sock and <tmp>/vault only, and removes <tmp>
+# on exit; E2E_KEEP=1 keeps it and prints where. E2E_GOAL=1 starts beta with the plan's goal as
+# its /goal, from `loom plan goal`, and checks in beta's transcript that Claude Code evaluated it.
+# The project dirs Claude Code makes under ~/.claude/projects for the two repos go on exit too.
+#
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+session_timeout=${E2E_TIMEOUT:-600}
+one_step_prompt="Work one step of the loom plan for this repo."
+prompt="Work the loom plan for this repo with the loom:plan and loom:tasks skills until \
+its goal is met."
+line="Alpha says hello from the e2e plan."
+heading="# Quoted from alpha"
+
+tmp=$(mktemp -d)
+loomd_pid=
+poller_pid=
+# Where Claude Code keeps a cwd's transcripts and memory: the path with each other character a dash.
+projects_dir() {
+  echo "$HOME/.claude/projects/$(printf '%s' "$1" | sed 's/[^A-Za-z0-9]/-/g')"
+}
+cleanup() {
+  [ -z "$poller_pid" ] || kill "$poller_pid" 2>/dev/null || true
+  [ -z "$loomd_pid" ] || kill "$loomd_pid" 2>/dev/null || true
+  rm -rf "$(projects_dir "$tmp/alpha")" "$(projects_dir "$tmp/beta")"
+  if [ "${E2E_KEEP:-}" = 1 ]; then
+    echo "kept $tmp"
+  else
+    rm -rf "$tmp"
+  fi
+}
+trap cleanup EXIT
+
+# The sessions must not inherit this shell's Claude session, if it runs inside one.
+for var in $(compgen -e | grep '^CLAUDE' || true); do
+  unset "$var"
+done
+
+cargo build -q -p loomd --manifest-path "$root/Cargo.toml"
+export PATH="$root/target/debug:$PATH"
+export LOOM_SOCKET="$tmp/loomd.sock"
+export LOOM_VAULT="$tmp/vault"
+mkdir -p "$LOOM_VAULT"
+
+loomd --socket "$LOOM_SOCKET" --vault "$LOOM_VAULT" >"$tmp/loomd.log" 2>&1 &
+loomd_pid=$!
+for _ in $(seq 50); do
+  [ -S "$LOOM_SOCKET" ] && break
+  sleep 0.1
+done
+
+make_repo() {
+  local name=$1
+  local dir="$tmp/$name"
+  mkdir -p "$dir"
+  git -C "$dir" init -q -b main
+  git -C "$dir" config user.name "e2e"
+  git -C "$dir" config user.email "e2e@example.com"
+  git -C "$dir" remote add origin "git@example.com:e2e/$name.git"
+  echo "# $name" >"$dir/README.md"
+  git -C "$dir" add README.md
+  git -C "$dir" commit -q -m "Add the README"
+}
+make_repo alpha
+make_repo beta
+cat >"$LOOM_VAULT/repos.toml" <<EOF
+[[repo]]
+name = "e2e/alpha"
+path = "$tmp/alpha"
+
+[[repo]]
+name = "e2e/beta"
+path = "$tmp/beta"
+EOF
+
+loom plan add e2e "Greet beta from alpha" \
+  --goal "BETA.md in e2e/beta quotes the line in ALPHA.md from e2e/alpha as the plan's replies \
+decide, and both are committed." \
+  --repo e2e/alpha --repo e2e/beta \
+  -m "Alpha writes a line; beta quotes it. Each repo's step is worked by a session in that repo." \
+  >/dev/null
+alpha_step=$(loom task add "Write ALPHA.md" --json --plan e2e --repo e2e/alpha \
+  -m "Create ALPHA.md in e2e/alpha holding exactly this one line, and commit it: $line" |
+  jq -r .id)
+decide_step=$(loom task add "Decide BETA.md's heading" --json --plan e2e --repo e2e/alpha \
+  -m "Record this decision on the plan with plan_reply, and change no files: BETA.md starts \
+with the line \`$heading\`." |
+  jq -r .id)
+beta_step=$(loom task add "Quote alpha in BETA.md" --json --plan e2e --repo e2e/beta \
+  --blocked-by "$alpha_step" --blocked-by "$decide_step" \
+  -m "Create BETA.md in e2e/beta that quotes the line in e2e/alpha's ALPHA.md, read from the \
+path repos_list gives for e2e/alpha, following the decisions in the plan's replies, and commit \
+it." |
+  jq -r .id)
+loom plan start e2e >/dev/null
+start_revision=$(loom plan show e2e --json | jq .revision)
+
+# Each step's status every half second, for the order of alpha's steps and beta's claim.
+(
+  while :; do
+    loom task list --plan e2e --status open --status doing --status done --status dropped --json \
+      2>/dev/null | jq -c '[.[] | {id, status}]' || true
+    sleep 0.5
+  done
+) >"$tmp/steps.log" &
+poller_pid=$!
+
+# Runs a session in repo `$1`, writing `$tmp/$2.jsonl`, with the prompt `$3`; a fourth argument
+# `persist` keeps its transcript under ~/.claude/projects.
+run_session() {
+  local repo=$1
+  local name=$2
+  local prompt=$3
+  local persistence=--no-session-persistence
+  [ "${4:-}" != persist ] || persistence=
+  (
+    cd "$tmp/$repo"
+    # Bash(git:*) misses a chained `cd … && git …`; ~1 run in 5 stalls on it. Accepted: don't widen.
+    timeout "$session_timeout" claude -p "$prompt" \
+      --plugin-dir "$root/claude" \
+      --dangerously-load-development-channels plugin:loom@inline \
+      --setting-sources project,local \
+      --permission-mode dontAsk \
+      --allowedTools 'mcp__plugin_loom_loom__*' 'Bash(git:*)' Read Write Edit Skill \
+      --output-format stream-json --verbose --include-hook-events \
+      ${persistence:+"$persistence"} \
+      </dev/null >"$tmp/$name.jsonl" 2>"$tmp/$name.err"
+    echo $? >"$tmp/$name.exit"
+  )
+}
+{
+  run_session alpha alpha "$one_step_prompt"
+  run_session alpha alpha-rest "$prompt"
+} &
+alpha_pid=$!
+if [ "${E2E_GOAL:-}" = 1 ]; then
+  run_session beta beta "$(loom plan goal e2e)" persist &
+else
+  run_session beta beta "$prompt" &
+fi
+beta_pid=$!
+wait "$alpha_pid" "$beta_pid" || true
+
+failed=0
+check() {
+  local what=$1
+  shift
+  if "$@" >/dev/null 2>&1; then
+    echo "pass: $what"
+  else
+    echo "FAIL: $what"
+    failed=1
+  fi
+}
+
+plan=$(loom plan show e2e --json)
+alpha_line=$(head -n1 "$tmp/alpha/ALPHA.md" 2>/dev/null || true)
+
+completable() { jq -e '.completable == true' <<<"$plan"; }
+committed() { [ -n "$(git -C "$tmp/$1" log --format=%H -- "$2")" ]; }
+quotes_alpha() { [ -n "$alpha_line" ] && grep -qF "$alpha_line" "$tmp/beta/BETA.md"; }
+# At the first poll that saw beta's step leave open, both alpha steps were already done.
+claimed_after_done() {
+  jq -se --arg a "$alpha_step" --arg d "$decide_step" --arg b "$beta_step" '
+    map(select(any(.[]; .id == $b and .status != "open"))) | first
+    | all(.[]; (.id != $a and .id != $d) or .status == "done")' "$tmp/steps.log"
+}
+replied() {
+  jq -e --argjson r "$start_revision" '.revision > $r and (.replies | length) > 0' <<<"$plan"
+}
+follows_decision() { [ "$(head -n1 "$tmp/beta/BETA.md")" = "$heading" ]; }
+hook_blocked_alpha() {
+  jq -se 'any(.[]; .subtype == "hook_response" and .hook_event == "Stop"
+    and ((.output // "") | contains("\"decision\":\"block\"") and contains("is not met yet")))' \
+    "$tmp/alpha.jsonl"
+}
+
+check "the plan reaches completable" completable
+check "alpha has its commit of ALPHA.md" committed alpha ALPHA.md
+check "beta has its commit of BETA.md" committed beta BETA.md
+check "BETA.md quotes the line from alpha" quotes_alpha
+check "the goal hook blocked alpha's early stop, quoting the goal" hook_blocked_alpha
+check "beta's step was claimed only after both alpha steps were done" claimed_after_done
+check "alpha's plan_reply raised the plan's revision" replied
+check "beta followed the decision in the plan's reply" follows_decision
+
+# Claude Code records /goal in the transcript only: a goal_status attachment per evaluation.
+if [ "${E2E_GOAL:-}" = 1 ]; then
+  session=$(jq -r 'select(.type == "system" and .subtype == "init") | .session_id' \
+    "$tmp/beta.jsonl" | head -n1)
+  transcript="$(projects_dir "$tmp/beta")/$session.jsonl"
+  goal_set() { grep -q 'Goal set: ' "$transcript"; }
+  goal_met() {
+    jq -se 'any(.[]; .attachment.type == "goal_status" and .attachment.met == true)' "$transcript"
+  }
+  check "beta's /goal was set from loom plan goal" goal_set
+  check "Claude Code evaluated beta's /goal as met" goal_met
+  echo "beta's /goal evaluations: $(jq -sc '[.[] | select(.attachment.type == "goal_status")
+    | .attachment.met]' "$transcript" 2>/dev/null)"
+fi
+
+for name in alpha alpha-rest beta; do
+  echo "$name session: exit $(cat "$tmp/$name.exit" 2>/dev/null || echo '?')," \
+    "$(jq -s '[.[] | select(.type == "assistant") | .message.content[]? |
+      select(.type == "tool_use")] | length' "$tmp/$name.jsonl") tool calls," \
+    "denied: $(jq -sc '[.[] | select(.type == "result") | .permission_denials[]?.tool_name]' \
+      "$tmp/$name.jsonl")"
+done
+exit "$failed"

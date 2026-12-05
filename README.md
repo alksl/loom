@@ -18,7 +18,7 @@ Each part has its own README with the details.
 - [`loom.nvim/`](loom.nvim/README.md) is the Neovim plugin: `:Loom` for a worktree's notes,
   `:Loom tasks` to triage tasks, `:Loom plans` and `:Loom plan <slug>`, and a Lua API.
 - [`claude/`](claude/README.md) is the Claude Code plugin. Its README covers the MCP tools a
-  session gets, what is pushed to it, and the skills.
+  session gets, what is pushed to it, the Stop hook that keeps a plan's goal, and the skills.
 - [`systemd/`](systemd/README.md) holds the user units that start `loomd` on the first connection.
 - [`sources/`](sources/github/README.md) holds example scripts that feed tasks into loom;
   `sources/github/` turns GitHub notifications into tasks.

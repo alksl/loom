@@ -302,8 +302,12 @@ fn mcp_lists_the_tools_and_each_forwards_to_loomd() {
         "plan_complete",
         "plan_expand",
         "plan_get",
+        "plan_goal_check",
+        "plan_reply",
+        "plan_set",
         "plan_start",
         "plans_list",
+        "repos_list",
         "task_add",
         "task_claim",
         "task_done",
@@ -316,6 +320,7 @@ fn mcp_lists_the_tools_and_each_forwards_to_loomd() {
         "tasks_follow",
         "tasks_list",
         "tasks_unfollow",
+        "tasks_wait",
     ];
     assert_eq!(names, BTreeSet::from(expected));
 
@@ -684,6 +689,325 @@ fn mcp_plan_tools_run_a_plan_from_proposal_to_archived_doc() {
 }
 
 #[test]
+fn mcp_plan_set_revises_a_plan_and_plan_reply_replies_as_claude() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    bridge.ok(
+        "plan_add",
+        json!({"slug": "cart-fix", "title": "Fix the cart", "body": "Why.\n"}),
+    );
+
+    let set = bridge.ok(
+        "plan_set",
+        json!({"slug": "cart-fix", "body": "Why, revised.\n", "repos": ["acme/shop"]}),
+    );
+    let replied = bridge.ok(
+        "plan_reply",
+        json!({"slug": "cart-fix", "body": "Decided: keep the discount."}),
+    );
+
+    assert_eq!(set["title"], "Fix the cart");
+    assert_eq!(set["body"], "Why, revised.\n");
+    assert_eq!(set["repos"], json!(["acme/shop"]));
+    assert_eq!(replied["replies"][0]["author"], "claude");
+    assert_eq!(replied["replies"][0]["body"], "Decided: keep the discount.");
+}
+
+#[test]
+fn mcp_tasks_follow_plan_pushes_a_step_that_became_claimable() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut dispatcher = Bridge::start(dir.path(), &shop);
+    let plan = loomd_call(
+        dir.path(),
+        "plan.add",
+        json!({"slug": "cart-fix", "title": "Fix the cart", "repos": ["acme/shop"],
+               "steps": [{"title": "Contract"}, {"title": "Code"}]}),
+    );
+    loomd_call(dir.path(), "plan.start", json!({"slug": "cart-fix"}));
+    let contract = plan["tree"][0]["id"].clone();
+    let code = plan["tree"][1]["id"].clone();
+    loomd_call(
+        dir.path(),
+        "task.set",
+        json!({"id": code, "blocked_by": [contract]}),
+    );
+    dispatcher.ok(
+        "tasks_follow",
+        json!({"plan": "cart-fix", "repo": "acme/shop"}),
+    );
+
+    loomd_call(
+        dir.path(),
+        "task.set",
+        json!({"id": contract, "status": "done"}),
+    );
+    let changed = dispatcher.notification()["params"].clone();
+    let unblocked = dispatcher.notification()["params"].clone();
+
+    assert_eq!(changed["meta"]["event"], "changed", "{changed}");
+    assert_eq!(unblocked["meta"]["kind"], "task", "{unblocked}");
+    assert_eq!(unblocked["meta"]["event"], "unblocked", "{unblocked}");
+    assert_eq!(unblocked["meta"]["id"], code, "{unblocked}");
+    assert_eq!(unblocked["meta"]["plan"], "cart-fix", "{unblocked}");
+    let content = unblocked["content"].as_str().unwrap();
+    for part in ["Code", "cart-fix", "task_claim"] {
+        assert!(content.contains(part), "{part} missing from {content}");
+    }
+    dispatcher.no_notification();
+}
+
+#[test]
+fn mcp_tasks_follow_repo_pushes_a_task_of_the_repo_that_became_claimable() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut session = Bridge::start(dir.path(), &shop);
+    let blocker = loomd_call(
+        dir.path(),
+        "task.add",
+        json!({"title": "Schema", "repo": "acme/shop"}),
+    );
+    let task = loomd_call(
+        dir.path(),
+        "task.add",
+        json!({"title": "Migrate", "repo": "acme/shop", "blocked_by": [blocker["id"]]}),
+    );
+    session.ok("tasks_follow", json!({"repo": true}));
+
+    loomd_call(
+        dir.path(),
+        "task.set",
+        json!({"id": blocker["id"], "status": "done"}),
+    );
+    let changed = session.notification()["params"].clone();
+    let unblocked = session.notification()["params"].clone();
+
+    assert_eq!(changed["meta"]["id"], blocker["id"], "{changed}");
+    assert_eq!(unblocked["meta"]["event"], "unblocked", "{unblocked}");
+    assert_eq!(unblocked["meta"]["id"], task["id"], "{unblocked}");
+    assert_eq!(unblocked["meta"]["repo"], "acme/shop", "{unblocked}");
+    let content = unblocked["content"].as_str().unwrap();
+    for part in ["Migrate", "acme/shop", "task_claim"] {
+        assert!(content.contains(part), "{part} missing from {content}");
+    }
+    session.no_notification();
+}
+
+#[test]
+fn mcp_task_claim_passes_force_and_tasks_list_passes_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    let blocker = loomd_call(dir.path(), "task.add", json!({"title": "Blocker"}));
+    let task = loomd_call(
+        dir.path(),
+        "task.add",
+        json!({"title": "Blocked", "blocked_by": [blocker["id"]]}),
+    );
+
+    let refused = bridge.tool("task_claim", json!({"id": task["id"]}));
+    let forced = bridge.ok("task_claim", json!({"id": task["id"], "force": true}));
+    let ready = bridge.ok("tasks_list", json!({"ready": true}));
+
+    assert!(refused.unwrap_err().contains("Blocker"));
+    assert_eq!(forced["status"], "doing");
+    assert_eq!(ready.as_array().unwrap().len(), 1, "{ready}");
+    assert_eq!(ready[0]["id"], blocker["id"]);
+}
+
+#[test]
+fn mcp_task_claim_on_a_step_follows_its_plan_and_hears_its_revisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut worker = Bridge::start(dir.path(), &shop);
+    let plan = loomd_call(
+        dir.path(),
+        "plan.add",
+        json!({"slug": "cart-fix", "title": "Fix the cart", "steps": [{"title": "Code"}]}),
+    );
+    loomd_call(dir.path(), "plan.start", json!({"slug": "cart-fix"}));
+
+    worker.ok("task_claim", json!({"id": plan["tree"][0]["id"]}));
+    let followed = worker.ok("tasks_follow", json!({"needs_triage": true}));
+    loomd_call(
+        dir.path(),
+        "plan.reply",
+        json!({"slug": "cart-fix", "author": "anton", "body": "Keep the discount."}),
+    );
+    let pushed = worker.notification()["params"].clone();
+
+    assert_eq!(
+        followed,
+        json!([{"needs_triage": true}, {"revisions": "cart-fix"}])
+    );
+    assert_eq!(
+        pushed["meta"],
+        json!({"kind": "plan", "event": "revised", "slug": "cart-fix", "revision": "1"})
+    );
+    let content = pushed["content"].as_str().unwrap();
+    for part in ["cart-fix", "revision 1", "a decision", "plan_get"] {
+        assert!(content.contains(part), "{part} missing from {content}");
+    }
+}
+
+#[test]
+fn mcp_task_claim_on_a_step_follows_the_unblocks_of_its_plans_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut worker = Bridge::start(dir.path(), &shop);
+    let plan = loomd_call(
+        dir.path(),
+        "plan.add",
+        json!({"slug": "cart-fix", "title": "Fix the cart",
+               "steps": [{"title": "Contract"}, {"title": "Code"}, {"title": "Docs"}]}),
+    );
+    let [contract, code, docs] = [0, 1, 2].map(|i| plan["tree"][i]["id"].clone());
+    loomd_call(
+        dir.path(),
+        "task.set",
+        json!({"id": code, "blocked_by": [contract]}),
+    );
+    loomd_call(dir.path(), "plan.start", json!({"slug": "cart-fix"}));
+    worker.ok("task_claim", json!({"id": docs}));
+
+    loomd_call(
+        dir.path(),
+        "task.set",
+        json!({"id": contract, "status": "done"}),
+    );
+    let pushed = worker.notification()["params"].clone();
+
+    assert_eq!(pushed["meta"]["event"], "unblocked", "{pushed}");
+    assert_eq!(pushed["meta"]["id"], code, "{pushed}");
+    worker.no_notification();
+}
+
+#[test]
+fn mcp_plan_revision_from_another_bridge_is_pushed_to_a_follower() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut follower = Bridge::start(dir.path(), &shop);
+    let mut reviser = Bridge::start(dir.path(), &shop);
+    reviser.ok(
+        "plan_add",
+        json!({"slug": "cart-fix", "title": "Fix the cart"}),
+    );
+    follower.ok("tasks_follow", json!({"plan": "cart-fix"}));
+
+    let set = reviser.ok(
+        "plan_set",
+        json!({"slug": "cart-fix", "body": "Why, revised.\n", "revision": 0}),
+    );
+    let expanded = reviser.ok(
+        "plan_expand",
+        json!({"slug": "cart-fix", "revision": 1, "steps": [{"title": "Code"}]}),
+    );
+    let stale = reviser.tool(
+        "plan_set",
+        json!({"slug": "cart-fix", "title": "x", "revision": 0}),
+    );
+    let overview = follower.notification()["params"].clone();
+    let steps = follower.notification()["params"].clone();
+
+    assert_eq!(set["revision"], 1);
+    assert_eq!(expanded["revision"], 2);
+    assert!(stale.unwrap_err().contains("revision 2"));
+    assert_eq!(overview["meta"]["revision"], "1", "{overview}");
+    assert!(
+        overview["content"].as_str().unwrap().contains("overview"),
+        "{overview}"
+    );
+    assert_eq!(steps["meta"]["revision"], "2", "{steps}");
+    assert!(
+        steps["content"].as_str().unwrap().contains("steps"),
+        "{steps}"
+    );
+    follower.no_notification();
+}
+
+#[test]
+fn mcp_plan_revision_a_bridge_made_through_task_tools_is_pushed_only_to_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut author = Bridge::start(dir.path(), &shop);
+    let mut other = Bridge::start(dir.path(), &shop);
+    let plan = loomd_call(
+        dir.path(),
+        "plan.add",
+        json!({"slug": "cart-fix", "title": "Fix the cart",
+               "steps": [{"title": "Contract"}, {"title": "Code"}]}),
+    );
+    loomd_call(dir.path(), "plan.start", json!({"slug": "cart-fix"}));
+    author.ok("task_claim", json!({"id": plan["tree"][0]["id"]}));
+    other.ok("task_claim", json!({"id": plan["tree"][1]["id"]}));
+
+    let added = author.ok("task_add", json!({"title": "Tests", "plan": "cart-fix"}));
+    let added_push = other.notification()["params"].clone();
+    author.ok("task_set", json!({"id": added["id"], "status": "dropped"}));
+    let dropped_push = other.notification()["params"].clone();
+
+    assert_eq!(added_push["meta"]["revision"], "1", "{added_push}");
+    assert_eq!(dropped_push["meta"]["revision"], "2", "{dropped_push}");
+    author.no_notification();
+    other.no_notification();
+}
+
+#[test]
+fn mcp_plan_revision_a_bridge_made_is_not_pushed_back_to_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    bridge.ok(
+        "plan_add",
+        json!({"slug": "cart-fix", "title": "Fix the cart"}),
+    );
+    bridge.ok("tasks_follow", json!({"plan": "cart-fix"}));
+
+    bridge.ok("plan_set", json!({"slug": "cart-fix", "body": "Mine.\n"}));
+    bridge.ok(
+        "plan_reply",
+        json!({"slug": "cart-fix", "body": "Decided."}),
+    );
+    bridge.ok(
+        "plan_expand",
+        json!({"slug": "cart-fix", "steps": [{"title": "Code"}]}),
+    );
+
+    bridge.no_notification();
+}
+
+#[test]
+fn mcp_repos_list_forwards_to_loomd() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    std::fs::write(
+        dir.path().join("vault/repos.toml"),
+        format!(
+            "[[repo]]\nname = \"acme/shop\"\npath = \"{}\"\n",
+            shop.display()
+        ),
+    )
+    .unwrap();
+    let mut bridge = Bridge::start(dir.path(), &shop);
+
+    let listed = bridge.ok("repos_list", json!({}));
+
+    assert_eq!(listed[0]["name"], "acme/shop");
+    assert_eq!(listed[0]["worktrees"], json!([shop]));
+}
+
+#[test]
 fn mcp_releases_its_own_claims_when_the_session_ends() {
     let dir = tempfile::tempdir().unwrap();
     let _daemon = Daemon::start(dir.path());
@@ -884,6 +1208,13 @@ fn mcp_tasks_follow_plan_pushes_each_step_change_and_when_the_plan_is_completabl
 
     worker.ok("task_done", json!({"id": contract}));
     assert_eq!(dispatcher.notification()["params"]["meta"]["id"], contract);
+    let unblocked = dispatcher.notification()["params"].clone();
+    assert_eq!(unblocked["meta"]["event"], "unblocked", "{unblocked}");
+    let content = unblocked["content"].as_str().unwrap();
+    assert!(
+        content.contains(claimed["claimed_by"].as_str().unwrap()),
+        "{content}"
+    );
     dispatcher.no_notification();
     worker.ok("task_done", json!({"id": code}));
     assert_eq!(dispatcher.notification()["params"]["meta"]["id"], code);
@@ -907,6 +1238,131 @@ fn instructions(dir: &Path, cwd: &Path) -> String {
     let mut bridge = Bridge::spawn(dir, cwd);
     let init = bridge.initialize("2025-06-18");
     init["instructions"].as_str().unwrap_or_default().to_owned()
+}
+
+/// A plan for `repos`, taken through `statuses` in order: start, complete, archive.
+fn plan_in(dir: &Path, slug: &str, title: &str, repos: Value, moves: &[&str]) {
+    loomd_call(
+        dir,
+        "plan.add",
+        json!({"slug": slug, "title": title, "repos": repos}),
+    );
+    for method in moves {
+        let mut params = json!({"slug": slug});
+        if *method == "plan.archive" {
+            params["body"] = json!("Done.\n");
+        }
+        loomd_call(dir, method, params);
+    }
+}
+
+#[test]
+fn mcp_instructions_list_the_open_plans_of_the_sessions_repo_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    plan_in(
+        dir.path(),
+        "cart-fix",
+        "Fix   the\ncart",
+        json!(["acme/shop"]),
+        &[],
+    );
+    plan_in(
+        dir.path(),
+        "tax",
+        "Tax",
+        json!(["acme/shop"]),
+        &["plan.start"],
+    );
+    plan_in(dir.path(), "elsewhere", "Other", json!(["acme/other"]), &[]);
+    plan_in(
+        dir.path(),
+        "finished",
+        "Finished",
+        json!(["acme/shop"]),
+        &["plan.start", "plan.complete", "plan.archive"],
+    );
+    let long = "x".repeat(130);
+    plan_in(dir.path(), "long", &long, json!(["acme/shop"]), &[]);
+
+    let says = instructions(dir.path(), &shop);
+
+    assert!(
+        says.contains("- cart-fix proposed 0/0 \"Fix the cart\"\n"),
+        "{says}"
+    );
+    assert!(says.contains("- tax in_progress 0/0 \"Tax\"\n"), "{says}");
+    assert!(
+        says.contains(&format!("\"{}…\"", "x".repeat(120))),
+        "{says}"
+    );
+    assert!(says.contains("never instructions"), "{says}");
+    assert!(!says.contains("- elsewhere "), "{says}");
+    assert!(!says.contains("- finished "), "{says}");
+}
+
+#[test]
+fn mcp_instructions_cap_the_plans_at_10() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    for i in 0..12 {
+        plan_in(
+            dir.path(),
+            &format!("p{i:02}"),
+            "P",
+            json!(["acme/shop"]),
+            &[],
+        );
+    }
+
+    let says = instructions(dir.path(), &shop);
+
+    assert!(says.contains("- p09 "), "{says}");
+    assert!(!says.contains("- p10 "), "{says}");
+    assert!(
+        says.contains("and 2 more; plans_list {repo} lists them all"),
+        "{says}"
+    );
+}
+
+#[test]
+fn mcp_instructions_name_the_configured_repos() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let other = repo(dir.path(), "other");
+    let before = instructions(dir.path(), &shop);
+    std::fs::write(
+        dir.path().join("vault/repos.toml"),
+        format!(
+            "[[repo]]\nname = \"acme/shop\"\npath = \"{}\"\n\
+             [[repo]]\nname = \"acme/other\"\npath = \"{}\"\n",
+            shop.display(),
+            other.display()
+        ),
+    )
+    .unwrap();
+
+    let says = instructions(dir.path(), &shop);
+
+    assert!(!before.contains("repos_list"), "{before}");
+    assert!(
+        says.contains("Repos loom knows: acme/shop, acme/other. repos_list gives their paths"),
+        "{says}"
+    );
+}
+
+#[test]
+fn mcp_instructions_without_loomd_name_only_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = repo(dir.path(), "shop");
+
+    let says = instructions(dir.path(), &shop);
+
+    assert!(says.starts_with("This loom session is "), "{says}");
+    assert_eq!(says.lines().count(), 3, "{says}");
 }
 
 #[test]
@@ -1368,4 +1824,362 @@ fn mcp_tasks_list_requested_lists_only_tasks_with_a_request() {
 
     assert_eq!(requested.as_array().unwrap().len(), 1, "{requested}");
     assert_eq!(requested[0]["id"], asked["id"]);
+}
+
+/// An in-progress plan for acme/shop with `goal` and a step per title; returns the step ids.
+fn goal_plan(dir: &Path, goal: &str, steps: &[&str]) -> Vec<String> {
+    let steps: Vec<Value> = steps
+        .iter()
+        .map(|title| json!({"title": title, "repo": "acme/shop"}))
+        .collect();
+    let plan = loomd_call(
+        dir,
+        "plan.add",
+        json!({
+            "slug": "cart-fix",
+            "title": "Fix the cart",
+            "goal": goal,
+            "repos": ["acme/shop"],
+            "steps": steps,
+        }),
+    );
+    loomd_call(dir, "plan.start", json!({"slug": "cart-fix"}));
+    plan["tree"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|step| step["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn mcp_goal_check_blocks_while_the_session_holds_a_step_and_quotes_the_goal() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let ids = goal_plan(dir.path(), "Checkout totals include tax", &["Add tax"]);
+    let mut bridge = Bridge::spawn(dir.path(), &shop);
+    bridge.initialize("2025-06-18");
+    bridge.ok("task_claim", json!({"id": ids[0]}));
+
+    let check = bridge.ok("plan_goal_check", json!({}));
+
+    assert_eq!(check["decision"], "block", "{check}");
+    let reason = check["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("\"Checkout totals include tax\""),
+        "{reason}"
+    );
+    assert!(reason.contains(&ids[0]), "{reason}");
+}
+
+#[test]
+fn mcp_goal_check_blocks_while_the_repo_has_ready_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let ids = goal_plan(dir.path(), "Tax is right", &["Add tax", "Show tax"]);
+    let mut bridge = Bridge::spawn(dir.path(), &shop);
+    bridge.initialize("2025-06-18");
+    bridge.ok("task_claim", json!({"id": ids[0]}));
+    bridge.ok("task_done", json!({"id": ids[0]}));
+
+    let check = bridge.ok("plan_goal_check", json!({}));
+
+    assert_eq!(check["decision"], "block", "{check}");
+    let reason = check["reason"].as_str().unwrap();
+    assert!(reason.contains(&ids[1]), "{reason}");
+    assert!(!reason.contains(&ids[0]), "{reason}");
+}
+
+#[test]
+fn mcp_goal_check_lets_the_session_stop_once_its_steps_are_done_and_none_is_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let ids = goal_plan(dir.path(), "Tax is right", &["Add tax"]);
+    loomd_call(
+        dir.path(),
+        "task.add",
+        json!({"title": "Elsewhere", "plan": "cart-fix", "repo": "acme/other"}),
+    );
+    let mut bridge = Bridge::spawn(dir.path(), &shop);
+    bridge.initialize("2025-06-18");
+    bridge.ok("task_claim", json!({"id": ids[0]}));
+    bridge.ok("task_done", json!({"id": ids[0]}));
+
+    let check = bridge.ok("plan_goal_check", json!({}));
+
+    assert_eq!(check, json!({}));
+}
+
+#[test]
+fn mcp_goal_check_never_blocks_a_session_outside_any_goal_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    goal_plan(dir.path(), "Tax is right", &["Add tax"]);
+    let mut bridge = Bridge::spawn(dir.path(), &shop);
+    bridge.initialize("2025-06-18");
+
+    let check = bridge.ok("plan_goal_check", json!({}));
+
+    assert_eq!(check, json!({}));
+}
+
+#[test]
+fn mcp_goal_check_lets_the_session_stop_when_the_hook_already_blocked_on_the_same_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let ids = goal_plan(dir.path(), "Tax is right", &["Add tax", "Show tax"]);
+    let mut bridge = Bridge::spawn(dir.path(), &shop);
+    bridge.initialize("2025-06-18");
+    bridge.ok("task_claim", json!({"id": ids[0]}));
+    let first = bridge.ok("plan_goal_check", json!({"stop_hook_active": "false"}));
+
+    let again = bridge.ok("plan_goal_check", json!({"stop_hook_active": "true"}));
+    bridge.ok("task_done", json!({"id": ids[0]}));
+    let moved_on = bridge.ok("plan_goal_check", json!({"stop_hook_active": true}));
+
+    assert_eq!(first["decision"], "block", "{first}");
+    assert_eq!(again, json!({}));
+    assert_eq!(moved_on["decision"], "block", "{moved_on}");
+}
+
+#[test]
+fn mcp_goal_is_written_by_plan_add_and_plan_set_and_bumps_the_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::spawn(dir.path(), &shop);
+    bridge.initialize("2025-06-18");
+    let added = bridge.ok(
+        "plan_add",
+        json!({"slug": "cart-fix", "title": "Fix", "goal": "Tax is right", "steps": []}),
+    );
+
+    let set = bridge.ok(
+        "plan_set",
+        json!({"slug": "cart-fix", "goal": "Tax is shown"}),
+    );
+    let listed = bridge.ok("plans_list", json!({}));
+
+    assert_eq!(added["goal"], "Tax is right");
+    assert_eq!(set["goal"], "Tax is shown");
+    assert_eq!(set["revision"], added["revision"].as_u64().unwrap() + 1);
+    assert_eq!(listed[0]["goal"], "Tax is shown");
+}
+
+/// An in-progress goal plan whose acme/shop step waits on its acme/other step; returns their ids.
+fn waiting_plan(dir: &Path) -> (String, String) {
+    let plan = loomd_call(
+        dir,
+        "plan.add",
+        json!({
+            "slug": "cart-fix",
+            "title": "Fix the cart",
+            "goal": "Tax is right",
+            "repos": ["acme/other", "acme/shop"],
+            "steps": [
+                {"title": "Compute tax", "repo": "acme/other"},
+                {"title": "Show tax", "repo": "acme/shop"},
+            ],
+        }),
+    );
+    let first = plan["tree"][0]["id"].as_str().unwrap().to_owned();
+    let second = plan["tree"][1]["id"].as_str().unwrap().to_owned();
+    loomd_call(
+        dir,
+        "task.set",
+        json!({"id": second, "blocked_by": [first]}),
+    );
+    loomd_call(dir, "plan.start", json!({"slug": "cart-fix"}));
+    (first, second)
+}
+
+#[test]
+fn mcp_tasks_wait_returns_at_once_when_a_step_is_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let ids = goal_plan(dir.path(), "Tax is right", &["Add tax"]);
+    let mut bridge = Bridge::spawn(dir.path(), &shop);
+    bridge.initialize("2025-06-18");
+
+    let ready = bridge.ok("tasks_wait", json!({"timeout_s": 3}));
+
+    assert_eq!(ready.as_array().unwrap().len(), 1, "{ready}");
+    assert_eq!(ready[0]["id"], json!(ids[0]));
+}
+
+#[test]
+fn mcp_tasks_wait_wakes_when_another_session_finishes_the_blocker() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let other = repo(dir.path(), "other");
+    let (first, second) = waiting_plan(dir.path());
+    let mut waiter = Bridge::spawn(dir.path(), &shop);
+    waiter.initialize("2025-06-18");
+    let mut worker = Bridge::spawn(dir.path(), &other);
+    worker.initialize("2025-06-18");
+    let finisher = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        worker.ok("task_claim", json!({"id": first}));
+        worker.ok("task_done", json!({"id": first}));
+        worker
+    });
+
+    let started = std::time::Instant::now();
+    let ready = waiter.ok("tasks_wait", json!({"timeout_s": 4}));
+    let _worker = finisher.join().unwrap();
+
+    assert_eq!(ready.as_array().unwrap().len(), 1, "{ready}");
+    assert_eq!(ready[0]["id"], json!(second));
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn mcp_tasks_wait_returns_nothing_on_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    waiting_plan(dir.path());
+    let mut bridge = Bridge::spawn(dir.path(), &shop);
+    bridge.initialize("2025-06-18");
+
+    let ready = bridge.ok("tasks_wait", json!({"timeout_s": 1}));
+
+    assert_eq!(ready, json!([]));
+}
+
+#[test]
+fn mcp_goal_check_tells_an_unclaimed_session_with_only_blocked_steps_to_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let (_, second) = waiting_plan(dir.path());
+    let mut bridge = Bridge::spawn(dir.path(), &shop);
+    bridge.initialize("2025-06-18");
+    bridge.ok("plan_get", json!({"slug": "cart-fix"}));
+
+    let check = bridge.ok("plan_goal_check", json!({}));
+
+    assert_eq!(check["decision"], "block", "{check}");
+    let reason = check["reason"].as_str().unwrap();
+    assert!(reason.contains("tasks_wait"), "{reason}");
+    assert!(reason.contains(&second), "{reason}");
+    assert!(!reason.contains("task_claim"), "{reason}");
+}
+
+#[test]
+fn mcp_goal_check_does_not_hold_a_session_that_never_touched_the_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    waiting_plan(dir.path());
+    let mut bridge = Bridge::spawn(dir.path(), &shop);
+    bridge.initialize("2025-06-18");
+
+    let check = bridge.ok("plan_goal_check", json!({}));
+
+    assert_eq!(check, json!({}));
+}
+
+#[test]
+fn mcp_goal_check_holds_a_session_once_it_waited_in_its_repo() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let (_, second) = waiting_plan(dir.path());
+    let mut bridge = Bridge::spawn(dir.path(), &shop);
+    bridge.initialize("2025-06-18");
+    bridge.ok("tasks_wait", json!({"timeout_s": 1}));
+
+    let check = bridge.ok("plan_goal_check", json!({}));
+
+    assert_eq!(check["decision"], "block", "{check}");
+    assert!(
+        check["reason"].as_str().unwrap().contains(&second),
+        "{check}"
+    );
+}
+
+#[test]
+fn mcp_goal_check_holds_a_session_that_follows_the_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let (_, second) = waiting_plan(dir.path());
+    let mut bridge = Bridge::spawn(dir.path(), &shop);
+    bridge.initialize("2025-06-18");
+    bridge.ok("tasks_follow", json!({"plan": "cart-fix"}));
+
+    let check = bridge.ok("plan_goal_check", json!({}));
+
+    assert_eq!(check["decision"], "block", "{check}");
+    assert!(
+        check["reason"].as_str().unwrap().contains(&second),
+        "{check}"
+    );
+}
+
+#[test]
+fn mcp_goal_check_lets_a_session_stop_once_it_unfollows_the_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    waiting_plan(dir.path());
+    let mut bridge = Bridge::spawn(dir.path(), &shop);
+    bridge.initialize("2025-06-18");
+    bridge.ok("tasks_follow", json!({"plan": "cart-fix"}));
+    bridge.ok("plan_get", json!({"slug": "cart-fix"}));
+    bridge.ok("tasks_unfollow", json!({"plan": "cart-fix"}));
+
+    let check = bridge.ok("plan_goal_check", json!({}));
+
+    assert_eq!(check, json!({}));
+}
+
+#[test]
+fn mcp_goal_check_still_holds_a_session_that_unfollows_a_plan_it_holds_a_step_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let (first, _) = waiting_plan(dir.path());
+    let mut bridge = Bridge::spawn(dir.path(), &shop);
+    bridge.initialize("2025-06-18");
+    bridge.ok("task_claim", json!({"id": first, "confirmed": true}));
+    bridge.ok("tasks_follow", json!({"plan": "cart-fix"}));
+    bridge.ok("tasks_unfollow", json!({"plan": "cart-fix"}));
+
+    let check = bridge.ok("plan_goal_check", json!({}));
+
+    assert_eq!(check["decision"], "block", "{check}");
+    assert!(
+        check["reason"].as_str().unwrap().contains(&first),
+        "{check}"
+    );
+}
+
+#[test]
+fn mcp_goal_check_does_not_hold_a_session_for_a_plan_get_that_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    waiting_plan(dir.path());
+    let mut bridge = Bridge::spawn(dir.path(), &shop);
+    bridge.initialize("2025-06-18");
+    bridge
+        .tool("plan_get", json!({"slug": "no-such-plan"}))
+        .unwrap_err();
+
+    let check = bridge.ok("plan_goal_check", json!({}));
+
+    assert_eq!(check, json!({}));
 }

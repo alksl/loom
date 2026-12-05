@@ -23,6 +23,12 @@ pub struct Frontmatter {
     pub created: String,
     pub title: String,
     pub status: Status,
+    /// Counts the changes to the plan's content; loomd writes it, and a file without it is at 0.
+    #[serde(default)]
+    pub revision: u64,
+    /// One sentence saying when the plan is met; sessions working it keep going until then.
+    #[serde(default)]
+    pub goal: Option<String>,
     #[serde(default)]
     pub repos: Vec<String>,
     #[serde(default)]
@@ -139,6 +145,8 @@ The overview: why the plan exists and how its steps fit together.
                     created: "2026-11-15T09:00:00Z".into(),
                     title: "loom v2: tasks, plans and triage".into(),
                     status: Status::Proposed,
+                    revision: 0,
+                    goal: None,
                     repos: vec!["acme/shop".into()],
                     doc: None,
                     replies: vec![],

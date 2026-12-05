@@ -38,7 +38,10 @@ enum Command {
     #[command(subcommand)]
     Plan(PlanCommand),
     /// Print the cwd's repo, worktree, whether it is the main worktree, and branch
-    Repo,
+    Repo {
+        #[command(subcommand)]
+        command: Option<RepoCommand>,
+    },
     /// Rebuild loomd's index from the note files
     Reindex,
     /// Serve MCP on stdio for a Claude session, bridging to loomd
@@ -48,6 +51,12 @@ enum Command {
         /// zsh, bash or fish [default: from $SHELL]
         shell: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum RepoCommand {
+    /// List the repos in repos.toml, one per line, with their main checkout
+    List,
 }
 
 #[derive(Subcommand)]
@@ -131,6 +140,10 @@ enum TaskCommand {
         /// List archived tasks instead
         #[arg(long)]
         archived: bool,
+        /// Only tasks that can be claimed now: open, unclaimed, unblocked, and in no plan or one
+        /// in progress
+        #[arg(long)]
+        ready: bool,
     },
     /// Print a task
     Show { id: String },
@@ -153,6 +166,9 @@ enum TaskCommand {
         /// Who claims it [default: $USER@<worktree>]
         #[arg(long)]
         by: Option<String>,
+        /// Claim it even while a task it waits on is open
+        #[arg(long)]
+        force: bool,
     },
     /// Release a task's claim, anyone's unless --by names the holder
     Release {
@@ -237,6 +253,9 @@ enum PlanCommand {
         /// The plan's overview
         #[arg(short = 'm', long = "message")]
         body: Option<String>,
+        /// One sentence saying when the plan is met
+        #[arg(long)]
+        goal: Option<String>,
         /// A repo the plan touches, `<owner>/<name>`; repeat for several
         #[arg(long = "repo")]
         repos: Vec<String>,
@@ -258,6 +277,8 @@ enum PlanCommand {
     },
     /// Print a plan's overview and its tree of steps
     Show { slug: String },
+    /// Print a `/goal` command that has a Claude session work the plan until its goal holds
+    Goal { slug: String },
     /// Change a plan's fields; those not given keep their value
     Set {
         slug: String,
@@ -265,11 +286,22 @@ enum PlanCommand {
         title: Option<String>,
         #[arg(short = 'm', long = "message")]
         body: Option<String>,
+        #[arg(long)]
+        goal: Option<String>,
         /// The repos the plan touches, replacing the list; repeat for several
         #[arg(long = "repo")]
         repos: Vec<String>,
         #[arg(long)]
         doc: Option<PathBuf>,
+    },
+    /// Append a reply to a plan
+    Reply {
+        slug: String,
+        #[arg(short = 'm', long = "message")]
+        body: String,
+        /// [default: $USER]
+        #[arg(long)]
+        author: Option<String>,
     },
     /// Add steps to a plan, under --parent or at the top level
     Expand {
@@ -341,7 +373,10 @@ fn main() -> ExitCode {
         Command::Task(TaskCommand::Upsert) => upsert(cli.socket),
         Command::Task(command) => task(cli.socket, cli.json, command),
         Command::Plan(command) => plan(cli.socket, cli.json, command),
-        Command::Repo => repo_info(cli.json),
+        Command::Repo { command: None } => repo_info(cli.json),
+        Command::Repo {
+            command: Some(RepoCommand::List),
+        } => repo_list(cli.socket, cli.json),
         Command::Reindex => reindex(cli.socket, cli.json),
         Command::Mcp => loomd::mcp::run(cli.socket).map(|()| ExitCode::SUCCESS),
         Command::Init { shell } => init(cli.socket, shell),
@@ -434,6 +469,23 @@ fn repo_info(json: bool) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn repo_list(socket: Option<PathBuf>, json: bool) -> Result<ExitCode> {
+    let result = connect(socket)?.call("repo.list", json!({}))?;
+    if json {
+        print_json(&result);
+        return Ok(ExitCode::SUCCESS);
+    }
+    for repo in result.as_array().into_iter().flatten() {
+        let about = match (repo["missing"].as_bool(), repo["description"].as_str()) {
+            (Some(true), _) => "(missing)",
+            (_, Some(description)) => description,
+            _ => "-",
+        };
+        println!("{}  {}  {about}", text(&repo["name"]), text(&repo["path"]));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn upsert(socket: Option<PathBuf>) -> Result<ExitCode> {
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input)?;
@@ -476,6 +528,7 @@ fn task(socket: Option<PathBuf>, json: bool, command: TaskCommand) -> Result<Exi
             needs_triage,
             requested,
             archived,
+            ready,
         } => {
             let mut params = json!({"category": category, "plan": plan, "source": source,
                                     "repo": repo, "claimed_by": claimed_by,
@@ -494,6 +547,9 @@ fn task(socket: Option<PathBuf>, json: bool, command: TaskCommand) -> Result<Exi
             }
             if requested {
                 params["requested"] = json!(true);
+            }
+            if ready {
+                params["ready"] = json!(true);
             }
             ("task.list", without_nulls(params))
         }
@@ -518,7 +574,7 @@ fn task(socket: Option<PathBuf>, json: bool, command: TaskCommand) -> Result<Exi
             }
             ("task.set", Value::Object(params))
         }
-        TaskCommand::Claim { id, by } => {
+        TaskCommand::Claim { id, by, force } => {
             let by = match by {
                 Some(by) => by,
                 None => {
@@ -527,7 +583,11 @@ fn task(socket: Option<PathBuf>, json: bool, command: TaskCommand) -> Result<Exi
                     format!("{}@{}", user(), place.display())
                 }
             };
-            ("task.claim", json!({"id": id, "by": by}))
+            let mut params = json!({"id": id, "by": by});
+            if force {
+                params["force"] = json!(true);
+            }
+            ("task.claim", params)
         }
         TaskCommand::Release { id, by } => {
             ("task.release", without_nulls(json!({"id": id, "by": by})))
@@ -618,12 +678,14 @@ fn plan(socket: Option<PathBuf>, json: bool, command: PlanCommand) -> Result<Exi
             slug,
             title,
             body,
+            goal,
             repos,
             doc,
             steps: titles,
         } => {
             let params = json!({"slug": slug, "title": title, "body": body.map(markdown),
-                                "repos": repos, "doc": doc, "steps": steps(titles)});
+                                "goal": goal, "repos": repos, "doc": doc,
+                                "steps": steps(titles)});
             ("plan.add", without_nulls(params))
         }
         PlanCommand::List { status, repo } => {
@@ -634,21 +696,30 @@ fn plan(socket: Option<PathBuf>, json: bool, command: PlanCommand) -> Result<Exi
             ("plan.list", without_nulls(params))
         }
         PlanCommand::Show { slug } => ("plan.get", json!({"slug": slug})),
+        PlanCommand::Goal { slug } => return plan_goal(socket, &slug),
         PlanCommand::Set {
             slug,
             title,
             body,
+            goal,
             repos,
             doc,
         } => {
             let mut params = without_nulls(
                 json!({"slug": slug, "title": title, "body": body.map(markdown),
-                                     "doc": doc}),
+                                     "goal": goal, "doc": doc}),
             );
             if !repos.is_empty() {
                 params["repos"] = json!(repos);
             }
             ("plan.set", params)
+        }
+        PlanCommand::Reply { slug, body, author } => {
+            let author = author.unwrap_or_else(user);
+            (
+                "plan.reply",
+                json!({"slug": slug, "author": author, "body": body}),
+            )
         }
         PlanCommand::Expand {
             slug,
@@ -689,6 +760,21 @@ fn plan(socket: Option<PathBuf>, json: bool, command: PlanCommand) -> Result<Exi
     } else {
         print!("{}", plan_line(&result));
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Prints the `/goal` command for the plan `slug`, failing when the plan has no goal.
+fn plan_goal(socket: Option<PathBuf>, slug: &str) -> Result<ExitCode> {
+    let plan = connect(socket)?.call("plan.get", json!({"slug": slug}))?;
+    let Some(goal) = plan["goal"].as_str().filter(|g| !g.trim().is_empty()) else {
+        eprintln!("loom: plan {slug} has no goal");
+        return Ok(ExitCode::FAILURE);
+    };
+    println!(
+        "/goal Work the loom plan {slug} for this repo with the loom:plan and loom:tasks skills \
+         until this holds: {}",
+        goal.split_whitespace().collect::<Vec<_>>().join(" ")
+    );
     Ok(ExitCode::SUCCESS)
 }
 

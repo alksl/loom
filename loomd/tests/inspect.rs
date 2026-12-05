@@ -276,6 +276,8 @@ fn plan_inspect_prints_every_field_of_a_plan_as_json() {
             "status": "in_progress",
             "repos": ["acme/shop"],
             "doc": "/src/shop/docs/tasks.md",
+            "revision": 0,
+            "goal": null,
             "replies": [],
             "body": "The overview.\n",
         })]
