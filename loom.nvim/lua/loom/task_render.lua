@@ -303,4 +303,9 @@ function M.render(task, opts)
   }
 end
 
+M.ago = ago
+M.text_lines = text_lines
+M.rule = rule
+M.section = section
+
 return M

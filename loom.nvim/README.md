@@ -10,8 +10,8 @@ follows every worktree's events, and reconnects when loomd comes back. Its views
 |---|---|---|
 | `:Loom` | the current worktree's notes | opens the note file; `gd` goes to its anchor |
 | `:Loom tasks` | the vault's open and doing tasks, by repo | opens [the task](#the-task-buffer) |
-| `:Loom plans` | the plans that are not archived | shows the plan, as `:Loom plan` does |
-| `:Loom plan <slug>` | a plan's progress and task tree | opens the file under the cursor |
+| `:Loom plans` | [the plans](#the-plan-list) that are not archived, by status | shows the plan |
+| `:Loom plan <slug>` | [a plan's](#the-plan-view) progress, steps and decisions | opens a step |
 
 ## The task list
 
@@ -109,6 +109,75 @@ The list's keys work here too; `g?` lists them by where they work.
 
 `u` stays undo everywhere; reopening a closed task is the list's.
 
+## The plan list
+
+`:Loom plans` groups the plans that are not archived under a fold header per status: in progress,
+then proposed, then completed. At 80 columns, with `icons = false`:
+
+```
+in progress (2)
+  cart  Fix the cart    [###-------]  1/4  acme/shop           1 doing · 1 ready
+  ship  Ship the API    [##########]  3/3  acme/shop, acme/a…  completable
+proposed (1)
+  docs  Write the docs  [----------]  0/0
+completed (1)
+  tidy  Tidy the vault  [##########]  2/2
+```
+
+A row is the plan's status glyph (none without icons), its slug and title, a bar of its done steps
+out of those not dropped, its repos, and how many steps are doing and ready to claim, or
+`completable` once none is open or doing. The repos are cut first and then the title to fit the
+window. The list redraws when a plan changes or a step is unblocked.
+
+`<CR>` on a plan shows [its view](#the-plan-view), and on a header toggles its fold. `s` starts the
+proposed plan under the cursor, and `g?` lists the keys.
+
+## The plan view
+
+`:Loom plan <slug>` shows a plan in `loom://plan/<slug>`, which is where to watch agents work it.
+At 72 columns, with `icons = false`:
+
+```
+Fix the cart
+in progress · revision 4 · acme/shop, acme/api
+goal  Totals are right with discounts applied
+[#####---------------]  1/4 done · 1 doing · 1 ready
+<CR> step · gf file · r reply · ]] [[ jump · g? keys
+
+── Overview ────────────────────────────────────────────────────────────
+Discounts are applied after tax, so totals drift.
+
+Fix the **contract** first, then the formats.
+
+── Steps ───────────────────────────────────────────────────────────────
+  done   Contract  acme/shop
+  doing  Formats  acme/api  claude-…70R98Z
+    open   Owned writes  acme/api  blocked by Docs
+  open   Docs  acme/shop  ready
+
+── Decisions ───────────────────────────────────────────────────────────
+anton · 2 hours ago
+  Docs go last.
+```
+
+The overview has markdown's highlights. A step names its repo only when the plan has several, and
+the session holding its claim without the worktree, a ULID cut to its last six characters. `ready`
+marks a step a claim would take now: open, unclaimed and not blocked, in a started plan. `blocked
+by` names the step's open blockers by title. Decisions are the plan's replies.
+
+The view redraws when one of its steps changes or is unblocked, or the plan changes, and each
+window's cursor stays on the step it was on. Its help line lists only the keys that apply now.
+
+| Key | Does |
+|---|---|
+| `<CR>` | open the step's [task buffer](#the-task-buffer) |
+| `gf` | open the plan file |
+| `s` | start a proposed plan |
+| `C` | complete the plan, once no step is open or doing |
+| `r` | reply as `$USER`, in a small buffer that sends on `:w` |
+| `]]` / `[[` | go to the next or previous step; they take a count |
+| `g?` | list the keys |
+
 ## Upstream states
 
 A task from GitHub, or another source, carries the state of its pull request or issue there,
@@ -120,8 +189,7 @@ word, unhighlighted.
 
 ## Icons and highlights
 
-The task buffer and the task list use Nerd Font glyphs, the same one for a field or state in
-both.
+The task and plan views use Nerd Font glyphs, the same one for a field or state in each.
 
 ```lua
 require("loom").setup { icons = false }             -- words, in the same layout
@@ -138,7 +206,8 @@ default link that a colorscheme can set, apart from the upstream states' colours
 `task(id)`, `plans(filter)`, `plan(slug)` and `on(event, fn)`. Each blocks and returns
 `result, err`, or takes a trailing `cb(err, result)`.
 
-`require("loom.ui").task(id)` shows the task buffer, as `<CR>` in the list does.
+`require("loom.ui").task(id)` shows the task buffer, as `<CR>` in the list does, and
+`require("loom.ui").plan(slug)` the plan view.
 
 ## Specs
 

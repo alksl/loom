@@ -23,6 +23,15 @@ local links = {
   LoomPriorityHigh = "LoomState",
   LoomPriorityNormal = "Normal",
   LoomPriorityLow = "LoomReply",
+  LoomPlanProposed = "DiagnosticInfo",
+  LoomPlanInProgress = "DiagnosticWarn",
+  LoomPlanCompleted = "DiagnosticOk",
+  LoomReady = "DiagnosticOk",
+  LoomBlocked = "DiagnosticError",
+  LoomCompletable = "DiagnosticOk",
+  LoomProgressDone = "DiagnosticOk",
+  LoomProgressTodo = "NonText",
+  LoomHelp = "Comment",
 }
 
 --- GitHub's colours for a pull request's states, per `background`.
@@ -85,6 +94,11 @@ end
 --- The group for a task's `status`, such as LoomStatusDoing.
 function M.status(status)
   return "LoomStatus" .. capitalized(status)
+end
+
+--- The group for a plan's `status`, such as LoomPlanInProgress.
+function M.plan(status)
+  return "LoomPlan" .. status:gsub("_", " "):gsub("(%a+)", capitalized):gsub(" ", "")
 end
 
 --- The group for a task's `priority`, such as LoomPriorityUrgent.

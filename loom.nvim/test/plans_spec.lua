@@ -9,9 +9,19 @@ describe(":Loom plans", function()
 
   -- Plans created in the same second tie on `created`, so specs find a plan's line by its slug.
   local function slugs(buf)
-    return vim.tbl_map(function(line)
-      return line:match("^%S+")
-    end, lines(buf))
+    local found = {}
+    for _, line in ipairs(lines(buf)) do
+      table.insert(found, line:match("^  (%S+)"))
+    end
+    return found
+  end
+
+  local function row_of(buf, slug)
+    for row, line in ipairs(lines(buf)) do
+      if line:match("^  (%S+)") == slug then
+        return row
+      end
+    end
   end
 
   local function call(method, params)
@@ -30,6 +40,7 @@ describe(":Loom plans", function()
     call("plan.start", { slug = "cart" })
     call("task.claim", { id = cart.tree[1].id, by = "claude-1@/wt" })
     other = call("plan.add", { slug = "other", title = "Unrelated" })
+    require("loom.icons").setup(false)
   end)
 
   after_each(function()
@@ -37,37 +48,74 @@ describe(":Loom plans", function()
     daemon.kill()
   end)
 
-  it("lists the plans, one per line", function()
+  local function show_list()
     vim.cmd("Loom plans")
     local buf = vim.api.nvim_get_current_buf()
     H.wait("the list to fill", function()
-      return #lines(buf) == 2
+      return #lines(buf) == 4
     end)
+    return buf
+  end
+
+  it("groups the plans by status, with progress and the doing and ready steps", function()
+    local buf = show_list()
+
     H.eq({
-      "cart   in_progress  open 1, doing 1, done 0, dropped 0  Fix the cart",
-      "other  proposed     open 0, doing 0, done 0, dropped 0  Unrelated",
+      "in progress (1)",
+      "  cart   Fix the cart  [----------]  0/2  1 doing · 1 ready",
+      "proposed (1)",
+      "  other  Unrelated     [----------]  0/0",
     }, lines(buf))
   end)
 
   it("opens the plan's view on <CR>", function()
-    vim.cmd("Loom plans")
-    H.wait("the list to fill", function()
-      return #lines(0) == 2
-    end)
-    vim.api.nvim_win_set_cursor(0, { 1, 0 })
+    local buf = show_list()
+
+    vim.api.nvim_win_set_cursor(0, { row_of(buf, "cart"), 0 })
     vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+
     H.eq("loom://plan/cart", vim.api.nvim_buf_get_name(0))
     H.wait("the plan view to fill", function()
-      return #lines(0) == 3
+      return vim.startswith(lines(0)[1], "Fix the cart")
+    end)
+  end)
+
+  it("folds a status's plans on <CR> on its header", function()
+    show_list()
+
+    vim.api.nvim_win_set_cursor(0, { 1, 0 })
+    vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+
+    H.eq(1, vim.fn.foldclosed(2))
+    H.eq(-1, vim.fn.foldclosed(4))
+  end)
+
+  it("starts the proposed plan under the cursor on s", function()
+    local buf = show_list()
+
+    vim.api.nvim_win_set_cursor(0, { row_of(buf, "other"), 0 })
+    vim.api.nvim_feedkeys("s", "x", false)
+
+    H.wait("the plan to move under in progress", function()
+      return lines(buf)[1] == "in progress (2)"
+    end)
+    H.eq("in_progress", call("plan.get", { slug = "other" }).status)
+  end)
+
+  it("marks a plan completable once its last step is done", function()
+    local buf = show_list()
+
+    for _, task in ipairs(call("task.list", { plan = "cart" })) do
+      call("task.set", { id = task.id, status = "done" })
+    end
+
+    H.wait("the completable mark", function()
+      return lines(buf)[2] == "  cart   Fix the cart  [##########]  2/2  completable"
     end)
   end)
 
   it("updates when a plan is added, archived or deleted", function()
-    vim.cmd("Loom plans")
-    local buf = vim.api.nvim_get_current_buf()
-    H.wait("the list to fill", function()
-      return #lines(buf) == 2
-    end)
+    local buf = show_list()
     call("plan.add", { slug = "docs", title = "Write docs" })
     H.wait("the new plan to appear", function()
       return vim.list_contains(slugs(buf), "docs")
