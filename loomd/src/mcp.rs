@@ -3,8 +3,9 @@
 //! It keeps no state beyond its loomd connection, the name it claims tasks as, where its cwd is,
 //! and what the session follows. Tools forward to protocol methods. The bridge subscribes to every
 //! event, and pushes as a `notifications/claude/channel` notification each new note in the
-//! session's worktree or one it follows, and each task event in a task stream it follows. When
-//! loomd is down, tools fail naming the socket and the next call reconnects.
+//! session's worktree, one it follows or one a followed plan is worked in, and each task event in a
+//! task stream it follows. When loomd is down, tools fail naming the socket and the next call
+//! reconnects.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -87,7 +88,7 @@ fn session(cwd: &Path, place: &Place) -> String {
 
 /// The repo and worktree the session's cwd is in, read once at start.
 struct Place {
-    /// `<owner>/<name>`, or `None` without a remote or outside git.
+    /// The repo's name, or `None` without a remote or outside git.
     repo: Option<String>,
     /// The worktree's top, canonicalized, or `None` outside git.
     worktree: Option<PathBuf>,
@@ -191,7 +192,7 @@ enum Stream {
     NeedsTriage,
     Category(String),
     Plan(String),
-    /// An `<owner>/<name>`, lowercased since GitHub keeps capitals and matching ignores case.
+    /// A repo's name, lowercased since a remote's URL can hold capitals and matching ignores case.
     Repo(String),
     /// A plan's revisions and its steps' unblocks, followed from claiming one of its steps.
     Revisions(String),
@@ -216,6 +217,18 @@ impl Stream {
 impl Follows {
     fn tasks_json(&self) -> Value {
         Value::Array(self.tasks.iter().map(Stream::json).collect())
+    }
+
+    /// The slugs of the plans followed by name. A claim follows only a plan's revisions, and does
+    /// not count.
+    fn plans(&self) -> BTreeSet<String> {
+        self.tasks
+            .iter()
+            .filter_map(|stream| match stream {
+                Stream::Plan(plan) => Some(plan.clone()),
+                _ => None,
+            })
+            .collect()
     }
 }
 
@@ -243,7 +256,7 @@ impl Inner {
     }
 
     /// Turns `client`'s events into channel notifications, once there is a peer: new notes in the
-    /// cwd's worktree or a followed one, and events in a followed task stream.
+    /// cwd's worktree, a followed one or a followed plan's, and events in a followed task stream.
     fn forward(&self, client: &Arc<Client>) {
         let Some(peer) = self.peer.get().cloned() else {
             return;
@@ -266,7 +279,7 @@ impl Inner {
                 wakes.1.notify_all();
                 let previous = announced.take();
                 let pushed = match event["method"].as_str() {
-                    Some("note.added") => note_push(&event["params"], &cwd, &followed)
+                    Some("note.added") => note_push(&event["params"], &cwd, &followed, &client)
                         .into_iter()
                         .collect(),
                     Some("plan.changed") => plan_pushes(&event["params"], &followed, &session),
@@ -314,16 +327,55 @@ impl Inner {
     }
 }
 
-/// The channel notification for a new note in the cwd's worktree or a followed one.
-fn note_push(note: &Value, cwd: &Path, followed: &Mutex<Follows>) -> Option<CustomNotification> {
+/// The one channel notification for a new note, when it is in the cwd's worktree, a followed one,
+/// or one that an open or doing step of a followed plan points at. It names every such step.
+fn note_push(
+    note: &Value,
+    cwd: &Path,
+    followed: &Mutex<Follows>,
+    client: &Weak<Client>,
+) -> Option<CustomNotification> {
     let worktree = Path::new(note["repo"]["worktree"].as_str().unwrap_or_default());
+    let (follows_worktree, plans) = {
+        let followed = lock(followed);
+        (followed.worktrees.contains(worktree), followed.plans())
+    };
+    let steps = steps_at(worktree, &plans, client);
     if cwd.starts_with(worktree) {
-        Some(channel(note, None))
-    } else if lock(followed).worktrees.contains(worktree) {
-        Some(channel(note, Some(worktree)))
+        Some(channel(note, None, &steps))
+    } else if follows_worktree || !steps.is_empty() {
+        Some(channel(note, Some(worktree), &steps))
     } else {
         None
     }
+}
+
+/// The open and doing steps of `plans` that point at `worktree`, as loomd has them now. None when
+/// loomd cannot say.
+fn steps_at(worktree: &Path, plans: &BTreeSet<String>, client: &Weak<Client>) -> Vec<Value> {
+    if plans.is_empty() {
+        return vec![];
+    }
+    let found = client
+        .upgrade()
+        .and_then(|client| {
+            client
+                .call("worktree.get", json!({"worktree": worktree}))
+                .ok()
+        })
+        .unwrap_or_default();
+    found["tasks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|task| {
+            task["plan"]
+                .as_str()
+                .is_some_and(|plan| plans.contains(plan))
+        })
+        .filter(|task| matches!(task["status"].as_str(), Some("open" | "doing")))
+        .cloned()
+        .collect()
 }
 
 /// The channel notification for a task or plan event in a stream the session follows: a task
@@ -887,6 +939,15 @@ struct RefreshArgs {
     worktree: Option<PathBuf>,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+struct WorktreeArgs {
+    /// Any directory in the worktree; defaults to this session's
+    worktree: Option<PathBuf>,
+    /// Add the archived tasks
+    #[serde(default)]
+    archived: bool,
+}
+
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
 struct TasksListArgs {
     /// Statuses to list: open, doing, done, dropped [default: open and doing]
@@ -899,7 +960,7 @@ struct TasksListArgs {
     plan: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<String>,
-    /// `<owner>/<name>`
+    /// A repo's name, or the absolute path of a checkout
     #[serde(skip_serializing_if = "Option::is_none")]
     repo: Option<String>,
     /// A worktree's top, matched exactly
@@ -939,7 +1000,7 @@ struct TaskAddArgs {
     status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     url: Option<String>,
-    /// `<owner>/<name>`
+    /// A repo's name, or the absolute path of a checkout
     #[serde(skip_serializing_if = "Option::is_none")]
     repo: Option<String>,
     /// Any directory in the task's git worktree
@@ -978,7 +1039,7 @@ struct TaskSetArgs {
     status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     url: Option<String>,
-    /// `<owner>/<name>`
+    /// A repo's name, or the absolute path of a checkout
     #[serde(skip_serializing_if = "Option::is_none")]
     repo: Option<String>,
     /// Any directory in the task's git worktree
@@ -1018,7 +1079,7 @@ struct StepArgs {
     /// low, normal, high or urgent
     #[serde(skip_serializing_if = "Option::is_none")]
     priority: Option<String>,
-    /// `<owner>/<name>`
+    /// A repo's name, or the absolute path of a checkout
     #[serde(skip_serializing_if = "Option::is_none")]
     repo: Option<String>,
     /// Any directory in the step's git worktree
@@ -1033,7 +1094,7 @@ struct PlansListArgs {
     /// Statuses to list: proposed, in_progress, completed, archived [default: all but archived]
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<Vec<String>>,
-    /// Only plans touching this `<owner>/<name>`
+    /// Only plans touching this repo, by name or by the absolute path of a checkout
     #[serde(skip_serializing_if = "Option::is_none")]
     repo: Option<String>,
 }
@@ -1047,11 +1108,12 @@ struct TasksFollowArgs {
     #[serde(default)]
     needs_triage: bool,
     /// A plan's slug: each change to one of its steps or its documents, comments on those
-    /// documents, and when it becomes completable
+    /// documents, new review notes in the worktrees of its open and doing steps, and when it
+    /// becomes completable
     plan: Option<String>,
-    /// `true` for this session's repo, or an `<owner>/<name>`, matched ignoring case: tasks added
-    /// to it, requests on them, and changes to their status, claim, worktree, category or
-    /// documents, deletion or archiving
+    /// `true` for this session's repo, a repo's name, matched ignoring case, or the absolute
+    /// path of a checkout: tasks added to it, requests on them, and changes to their status,
+    /// claim, worktree, category or documents, deletion or archiving
     repo: Option<RepoArg>,
 }
 
@@ -1074,10 +1136,13 @@ impl TasksFollowArgs {
         match self.repo {
             Some(RepoArg::Own(true)) => {
                 let own =
-                    own.ok_or("this session has no repo: its cwd has no owner/name remote")?;
+                    own.ok_or("this session has no repo: its cwd has no remote that names one")?;
                 streams.push(Stream::repo(own));
             }
-            Some(RepoArg::Named(repo)) => streams.push(Stream::repo(&repo)),
+            Some(RepoArg::Named(repo)) => {
+                let name = repo::name(&repo).map_err(|e| e.to_string())?;
+                streams.push(Stream::repo(&name));
+            }
             Some(RepoArg::Own(false)) | None => {}
         }
         if streams.is_empty() {
@@ -1119,7 +1184,8 @@ struct PlanSetArgs {
     /// One sentence saying when the plan is met
     #[serde(skip_serializing_if = "Option::is_none")]
     goal: Option<String>,
-    /// The `<owner>/<name>` repos the plan touches, replacing the list
+    /// The repos the plan touches, each by name or by the absolute path of a checkout,
+    /// replacing the list
     #[serde(skip_serializing_if = "Option::is_none")]
     repos: Option<Vec<String>>,
     /// The absolute path its doc goes to when archived
@@ -1148,7 +1214,7 @@ struct PlanAddArgs {
     /// One sentence saying when the plan is met; sessions working its steps keep going until then
     #[serde(skip_serializing_if = "Option::is_none")]
     goal: Option<String>,
-    /// The `<owner>/<name>` repos the plan touches
+    /// The repos the plan touches, each by name or by the absolute path of a checkout
     #[serde(skip_serializing_if = "Option::is_none")]
     repos: Option<Vec<String>>,
     /// The absolute path its doc goes to when archived [default: the vault's docs/<slug>.md]
@@ -1221,7 +1287,8 @@ impl Bridge {
 
     #[tool(
         description = "Also push this session the new notes of the worktree containing a \
-                       directory. Returns the followed worktrees."
+                       directory. Following a plan with tasks_follow already does this for the \
+                       worktrees of its open and doing steps. Returns the followed worktrees."
     )]
     async fn notes_follow(&self, Parameters(args): Parameters<FollowArgs>) -> ToolResult {
         self.blocking(move |inner| {
@@ -1239,8 +1306,9 @@ impl Bridge {
     }
 
     #[tool(
-        description = "Stop pushing this session the new notes of a followed worktree. Returns \
-                       the followed worktrees."
+        description = "Stop pushing this session the new notes of a followed worktree. Notes \
+                       that come through a followed plan's step go on until tasks_unfollow \
+                       {plan}. Returns the followed worktrees."
     )]
     async fn notes_unfollow(&self, Parameters(args): Parameters<FollowArgs>) -> ToolResult {
         self.blocking(move |inner| {
@@ -1312,7 +1380,8 @@ impl Bridge {
     #[tool(
         description = "Push this session a task stream: tasks that come to need triage, tasks \
                        added or triaged into a category, the changes to a plan's steps and \
-                       documents and its becoming completable, or a repo's new tasks, the \
+                       documents, its becoming completable and the new review notes in the \
+                       worktrees of its open and doing steps, or a repo's new tasks, the \
                        requests on them and changes to their claim or documents. Returns the \
                        followed streams."
     )]
@@ -1326,7 +1395,10 @@ impl Bridge {
         .await
     }
 
-    #[tool(description = "Stop pushing this session a task stream. Returns the followed streams.")]
+    #[tool(
+        description = "Stop pushing this session a task stream, a plan's with the review notes it \
+                       brings; notes_follow keeps a worktree's. Returns the followed streams."
+    )]
     async fn tasks_unfollow(&self, Parameters(args): Parameters<TasksFollowArgs>) -> ToolResult {
         self.blocking(move |inner| {
             let streams = args.streams(inner.place.repo.as_deref())?;
@@ -1527,6 +1599,23 @@ impl Bridge {
     async fn repos_list(&self) -> ToolResult {
         self.blocking(move |inner| inner.call("repo.list", json!({})))
             .await
+    }
+
+    #[tool(
+        description = "Look up what a folder is for: the git worktree a directory is in, its \
+                       repo, and the tasks and plan steps, of any status, that point at it. Each \
+                       step has its plan's slug, title and status under `step_of`. `tasks` is \
+                       empty when no live one does; `archived` adds the archived ones."
+    )]
+    async fn worktree_get(&self, Parameters(args): Parameters<WorktreeArgs>) -> ToolResult {
+        self.blocking(move |inner| {
+            let dir = inner.cwd.join(args.worktree.unwrap_or_default());
+            inner.call(
+                "worktree.get",
+                json!({"worktree": dir, "archived": args.archived}),
+            )
+        })
+        .await
     }
 
     #[tool(
@@ -2016,8 +2105,9 @@ fn repo_slug(entry: &Value) -> Option<&str> {
 
 /// The channel notification for a newly added note: the note as a reader wants it, with the
 /// fields a client needs to find it again in `meta`. Meta keys are snake_case, and values strings.
-/// `from` is the followed worktree the note is in, or `None` for the session's own.
-fn channel(note: &Value, from: Option<&Path>) -> CustomNotification {
+/// `from` is the worktree the note is in, or `None` for the session's own, and `steps` are the
+/// steps of followed plans that point there.
+fn channel(note: &Value, from: Option<&Path>, steps: &[Value]) -> CustomNotification {
     let anchor = &note["anchor"];
     let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
     let mut meta = json!({"id": note["id"]});
@@ -2042,9 +2132,35 @@ fn channel(note: &Value, from: Option<&Path>) -> CustomNotification {
     let mut content = format!("Review note {} on {location}", text(&note["id"]));
     if let Some(worktree) = from {
         meta["worktree"] = json!(worktree);
-        content += &format!(" in the followed worktree {}", worktree.display());
+        // With steps, the session may follow only their plan.
+        let which = if steps.is_empty() {
+            "followed worktree"
+        } else {
+            "worktree"
+        };
+        content += &format!(" in the {which} {}", worktree.display());
     }
     content.push('\n');
+    if !steps.is_empty() {
+        let ids: Vec<&str> = steps
+            .iter()
+            .filter_map(|step| step["id"].as_str())
+            .collect();
+        let plans: BTreeSet<&str> = steps
+            .iter()
+            .filter_map(|step| step["plan"].as_str())
+            .collect();
+        meta["step"] = json!(ids.join(","));
+        meta["plan"] = json!(plans.into_iter().collect::<Vec<_>>().join(","));
+    }
+    for step in steps {
+        content += &format!(
+            "For step {} {} of the followed plan {}\n",
+            text(&step["id"]),
+            quote(&text(&step["title"])),
+            text(&step["plan"]),
+        );
+    }
     if let Some(snippet) = anchor["snippet"].as_str() {
         content += &format!("\n```\n{snippet}");
         if !snippet.ends_with('\n') {

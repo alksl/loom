@@ -27,7 +27,7 @@ pub struct Repos {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Repo {
-    /// `<owner>/<name>`, unique ignoring case.
+    /// Unique ignoring case.
     pub name: String,
     /// The main checkout.
     pub path: PathBuf,
@@ -65,7 +65,14 @@ impl Repos {
 
     /// Whether a write may name the repo `name`: any name when the file defines none.
     pub fn accepts(&self, name: &str) -> bool {
-        self.repos.is_empty() || self.repos.iter().any(|r| r.name.eq_ignore_ascii_case(name))
+        self.repos.is_empty() || self.find(name).is_some()
+    }
+
+    /// The repo called `name`, ignoring case.
+    pub fn find(&self, name: &str) -> Option<&Repo> {
+        self.repos
+            .iter()
+            .find(|r| r.name.eq_ignore_ascii_case(name))
     }
 }
 

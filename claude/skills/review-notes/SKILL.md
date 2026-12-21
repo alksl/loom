@@ -53,12 +53,17 @@ Without the channel nothing arrives on its own. When asked to go through the not
 
 ## Notes from other worktrees
 
-When you dispatch an agent into another worktree, call `notes_follow` with that worktree's path.
-From then on, notes added there are pushed to you as well, and the tag carries a `worktree`
-attribute that the text names too. `notes_unfollow` stops it, and both return the worktrees you
-follow. Notes from your own worktree never carry `worktree`.
+Following a plan with `tasks_follow {plan}` also pushes you the notes added in the worktrees its
+open and doing steps point at. When you dispatch an agent into a worktree no step of a followed plan
+points at, call `notes_follow` with that worktree's path instead. `notes_unfollow` ends only what
+`notes_follow` started, and `tasks_unfollow {plan}` ends a plan's.
 
-A note from a followed worktree belongs to the agent working there. Relay it to that agent or keep
+A note from another worktree carries a `worktree` attribute that the text names too; one from your
+own never does. When a followed plan's steps point at the note's worktree, `step` and `plan` hold
+their ids and slugs, comma-separated, and the text names each step. A note arrives once, however
+many of these match.
+
+A note from another worktree belongs to the agent working there. Relay it to that agent or keep
 track of it, but don't edit that worktree's code yourself unless that is your task.
 
 `notes_list` with `all: true` lists every worktree's notes, each with its `repo` and `worktree`,

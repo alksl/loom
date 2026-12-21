@@ -139,10 +139,10 @@ field is `null` when unset, and a list is `[]`.
   `locked`, an upsert that moves `upstream` onto the other side, or from null onto either, also
   sets `status`: `open` on the open side, `done` on the done side. A move within one side, such as
   `draft` to `open`, leaves `status` alone.
-- `repo`, string or null, `<owner>/<name>` as the forge shows it, such as `acme/shop`. The creator
-  or `task.set`; while `repos.toml` defines repos, a name these give must be in it. When a task is
-  given a `worktree` and no `repo`, loomd derives it from the last two path segments of the
-  worktree's default remote, without `.git`.
+- `repo`, string or null, the repo's name, such as `acme/shop`. The creator or `task.set`; while
+  `repos.toml` defines repos, a name these give must be in it. When a task is given a `worktree` and
+  no `repo`, loomd derives it from the last two path segments of the worktree's default remote,
+  without `.git`. A remote such as `../shop` gives none.
 - `worktree`, absolute path or null. The creator or `task.set`. loomd resolves it to the top of its
   git worktree, as `note.add` does.
 - `category`, string or null, a name from `categories.toml`. A source (as a rule), the local model,
@@ -240,8 +240,8 @@ The overview: why the plan exists and how its steps fit together.
   splicing the new value into the file, as loomd's other writes are.
 - `goal`, string or null. One sentence saying when the plan is met. `plan.add`, `plan.set` or a hand
   edit.
-- `repos`, list of `<owner>/<name>`, the repos the plan touches. `plan.add`, `plan.set`
-  or a hand edit; while `repos.toml` defines repos, the methods take only names in it.
+- `repos`, list of names, the repos the plan touches. `plan.add`, `plan.set` or a hand edit; while
+  `repos.toml` defines repos, the methods take only names in it.
 - `doc`, absolute path or null. Before archiving it is where the plan wants its doc, a file in a
   repo, set by `plan.add`, `plan.set` or by hand; null means `docs/<slug>.md` in the vault.
   `plan.archive` sets it to the absolute path it wrote, and that is the archived plan's pointer to
@@ -294,13 +294,13 @@ name = "acme/infra"
 path = "/home/me/code/infra"
 ```
 
-`name` and `path` are required and `description` is optional. Names are `<owner>/<name>` and
-unique ignoring ASCII case, and `path` is absolute (`-32004` otherwise). loomd rereads the file
-when it changes. When the file defines repos, `plan.add` and `plan.set` reject a `repos` entry not
-in it, and every write of a task's `repo` (`task.add`, `task.set` and the Steps of `plan.add` and
-`plan.expand`) rejects a name not in it, all with `-32602` and comparing names ignoring case. A
-repo a task takes from its `worktree`, and `task.upsert` from a source, are not checked. When the
-file is missing, any name is accepted.
+`name` and `path` are required and `description` is optional. Names are unique ignoring ASCII case,
+and `path` is absolute (`-32004` otherwise). A checkout is matched by the name loomd reads from its
+remote, the last two path segments. loomd rereads the file when it changes. When the file defines
+repos, `plan.add` and `plan.set` reject a `repos` entry not in it, and every write of a task's
+`repo` (`task.add`, `task.set` and the Steps of `plan.add` and `plan.expand`) rejects a name not in
+it, all with `-32602` and comparing names ignoring case. A repo a task takes from its `worktree`,
+and `task.upsert` from a source, are not checked. When the file is missing, any name is accepted.
 
 ## Shapes
 
@@ -408,6 +408,12 @@ from its `worktree`, gets the plan's when the plan's `repos` names exactly one, 
 Every `worktree` and `cwd` is resolved through symlinks before it is compared, so any spelling of
 the path works.
 
+A `repo`, an entry of `repos` and a Step's `repo` may also be the absolute path of any directory in
+a checkout. loomd replaces it with the name it reads from the checkout's default remote, spelled as
+in `repos.toml` when that has it, and then treats it as a name given that way, checks included. A
+path that gives no name fails with `-32003`. A relative path that is `.` or `..`, or starts with
+`./` or `../`, fails with `-32602`; any other, such as `a/b`, is read as a name.
+
 - **`note.add {worktree, anchor, body, kind?}`** → Note. `worktree` may be any directory inside a
   git worktree. `anchor` is an anchor without `state`. loomd fills in `id` (a ULID), `created`,
   `repo` (the worktree's top, its default remote's URL or `""`, and its branch or `"HEAD"`),
@@ -469,8 +475,9 @@ the same plan and not make a cycle (`-32602`). In `task.set`, a key left out kee
   `false`, which lists `tasks/`; `true` lists `archive/tasks/` instead, and then `status` defaults
   to every status. `claimed: false` lists only tasks without `claimed_by`, and `true` only those
   with one; `requested` does the same for `request`, and `commented` for a non-empty `comments`.
-  Every other filter left out matches everything; `repo` matches ignoring ASCII case, since GitHub
-  keeps the owner's capitals, and `worktree` matches the task's worktree exactly, after resolving.
+  Every other filter left out matches everything; `repo` matches ignoring ASCII case, since a
+  remote's URL can hold capitals, and `worktree` matches the task's worktree exactly, after
+  resolving.
   `ready: true` lists only the tasks a claim would take now: open, unclaimed, not `blocked`, and in
   no plan or one that is `in_progress`.
 - **`task.set {id, title?, body?, status?, url?, repo?, worktree?, category?, triage?, tags?,
@@ -520,6 +527,14 @@ the same plan and not make a cycle (`-32602`). In `task.set`, a key left out kee
   first and the linked ones by path. A `path` that does not exist gives `missing: true` and
   `worktrees: []`; one that exists but is not a git repo gives `worktrees: []` and an `error`
   string with the git error, a key no other entry has.
+- **`worktree.get {worktree, archived?}`** → `{worktree, repo, tasks: [TaskEntry]}`: the git
+  worktree that holds the directory `worktree`, its repo or null, and every task whose `worktree` is
+  that one, whatever its status, oldest first. `archived: true` adds the tasks in `archive/tasks/`.
+  Each entry also has `step_of`, `{slug, title, status}` of the plan the task is a step of, or null.
+  A task that only has the same `repo` is not listed, nor is one in a worktree nested in this one,
+  and `tasks` is `[]` when there is none to list. A directory outside git fails with `-32003`,
+  except that the top of a deleted worktree succeeds, with `repo: null`, when there is a task to
+  list. A relative path fails with `-32602`.
 
 ### Documents
 
@@ -602,7 +617,9 @@ plan event, reaches only the subscribers without a `cwd`. Filtering by category,
 the client's: `loom mcp` subscribes to everything and decides what to push.
 
 - **`note.added`**, params Note. Sent for `note.add`, and for a note file that appears in the vault
-  from outside loomd.
+  from outside loomd. A client following a plan calls `worktree.get` with the note's worktree when
+  this arrives, to see whether an open or doing step of the plan points there; the result lists
+  finished ones too.
 - **`note.changed`**, params `{id, file, worktree}`, plus `"deleted": true` when the file is gone.
   Sent once for each write loomd makes (reply, set_status, refresh, rm) and for each save or delete
   made outside loomd, such as nvim writing the file. A client showing the note should reload it.
@@ -654,13 +671,15 @@ The error object is `{code, message}`. The message is for people; clients branch
 - `-32600` invalid request: no `"jsonrpc": "2.0"` or no `method`.
 - `-32601` method not found.
 - `-32602` invalid params: a missing or mistyped field, such as an unknown `status`, a category not
-  in `categories.toml`, a repo not in `repos.toml`, a bad slug, or a `parent` outside the plan.
+  in `categories.toml`, a repo not in `repos.toml` or given as a path starting with a dot, a bad
+  slug, or a `parent` outside the plan.
 - `-32603` internal error: the index failed.
 - `-32001` no note or task has that id, no plan has that slug, or the owner has no such document or
   comment.
 - `-32002` more than one file has that id or slug, an `owner` is both a task and a plan, or more
   than one task file has that `(source, external_id)` or `key`; the message names every file.
-- `-32003` git: the worktree is not a git worktree, or a `rev` does not resolve.
+- `-32003` git: the worktree is not a git worktree, a `rev` does not resolve, or a path given as a
+  repo is missing, is in no checkout, or has a default remote that gives no name.
 - `-32004` a note, task, plan, doc, `categories.toml` or `repos.toml` file could not be read,
   parsed or written.
 - `-32005` a file kept changing on disk while loomd tried to write it, three times running.

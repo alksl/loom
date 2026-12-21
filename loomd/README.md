@@ -16,6 +16,8 @@ The subcommands are thin wrappers over loomd's methods, and `--json` prints a me
   document's name
 - `loom repo list`, one line per repo in `repos.toml`: its name, its main checkout, and its
   description or `(missing)` when the path is not there
+- `loom worktree [path]`, the tasks and plan steps that point at the worktree of a directory, the
+  cwd by default; `--archived` adds the archived ones
 - `loom reindex`
 
 `loom note add lib/cart.rb:39-40 -m <body>` anchors a note to those lines, and `--rev` pins it to a
@@ -24,6 +26,9 @@ commit. `loom task list --ready` lists the tasks a claim would take now, and `lo
 params object as JSON on stdin and prints the result as JSON, for source scripts. `loom plan goal
 <slug>` prints a `/goal` command built from the plan's goal, which `claude -p "$(loom plan goal
 <slug>)"` uses to start a worker, and fails when the plan has no goal.
+
+Every `--repo` takes a repo's name or the path of a checkout. A relative path has to be `.` or `..`,
+or start with `./` or `../`; anything else is read as a name.
 
 `loom web` shows the vault in a browser. It opens on a board of what is waiting, ready, doing and
 done, with a row for each proposed or started plan and one for tasks in no plan. A card opens its
@@ -61,9 +66,10 @@ These run without loomd:
 
 - `loom note inspect <path>...`, `loom task inspect` and `loom plan inspect` print how loom parses
   a file, as JSON.
-- `loom repo --json` prints the cwd's `{repo, worktree, main, branch}`: `repo` as `owner/name` and
-  null without a remote, `branch` null when detached, and `main` true only in the repository's main
-  worktree. Scripts can rely on that shape.
+- `loom repo [path] --json` prints `{repo, worktree, main, branch}` for a directory, the cwd by
+  default: `repo` as its name and null without a remote, `branch` null when detached, and `main`
+  true only in the repository's main worktree. Scripts can rely on that shape. A directory called
+  `list` is `./list`, since `loom repo list` is a command.
 - `loom init` prints shell code; see [Paths and shell setup](#paths-and-shell-setup).
 
 ## Paths and shell setup
@@ -96,6 +102,7 @@ A variable already set keeps its value. `loom init` writes no files and starts n
 | `daemon/` | loomd itself: `tasks.rs` and `plans.rs` serve `task.*` and `plan.*` |
 | `daemon/documents.rs` | the named documents of tasks and plans, and `document.*` |
 | `daemon/watch.rs` | announces files saved outside loomd |
+| `daemon/worktree.rs` | `worktree.get`, from a directory to its tasks and plan steps |
 | `daemon/repo.rs` | what loomd reads from git: a worktree's remote and branch, a repo's worktrees |
 | `client.rs` | the CLI's and `loom mcp`'s socket client; responses and events share a connection |
 | `mcp.rs` | `loom mcp` |

@@ -186,6 +186,35 @@ fn plan_repos_and_step_repos_must_be_in_repos_toml_once_it_names_any() {
 }
 
 #[test]
+fn plan_methods_take_a_checkouts_path_as_a_repo() {
+    let daemon = Daemon::start();
+    let shop = Repo::new("shop");
+    let blog = Repo::new("blog");
+    let mut client = daemon.client();
+
+    let added = client.ok(
+        "plan.add",
+        json!({"slug": "cart-fix", "title": "t", "repos": [shop.path, "acme/api"],
+               "steps": [{"title": "Code", "repo": shop.path.join("lib")}]}),
+    );
+    let expanded = client.ok(
+        "plan.expand",
+        json!({"slug": "cart-fix", "steps": [{"title": "Post", "repo": blog.path}]}),
+    );
+    let listed = client.ok("plan.list", json!({"repo": shop.path}));
+    let set = client.ok(
+        "plan.set",
+        json!({"slug": "cart-fix", "repos": [blog.path]}),
+    );
+
+    assert_eq!(added["repos"], json!(["acme/shop", "acme/api"]));
+    assert_eq!(added["tree"][0]["repo"], "acme/shop");
+    assert_eq!(expanded["tree"][1]["repo"], "acme/blog");
+    assert_eq!(listed[0]["slug"], "cart-fix");
+    assert_eq!(set["repos"], json!(["acme/blog"]));
+}
+
+#[test]
 fn plan_expand_deepens_the_tree_under_a_step() {
     let daemon = Daemon::start();
     let mut client = daemon.client();

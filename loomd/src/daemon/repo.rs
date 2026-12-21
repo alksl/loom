@@ -6,8 +6,17 @@ use std::path::{Path, PathBuf};
 pub enum Error {
     #[error("{}: {source}", path.display())]
     Open { path: PathBuf, source: gix::Error },
+    #[error("{}: {source}", path.display())]
+    Unreadable {
+        path: PathBuf,
+        source: std::io::Error,
+    },
     #[error("{}: not a worktree (bare repository)", .0.display())]
     Bare(PathBuf),
+    #[error("{0}: give a repo's name or the absolute path of a checkout")]
+    Relative(String),
+    #[error("{}: its default remote gives no repo name", .0.display())]
+    Unnamed(PathBuf),
     #[error("git: {0}")]
     Git(#[from] gix::Error),
 }
@@ -24,7 +33,7 @@ pub struct Info {
     pub branch: String,
     /// The vault directory under `notes/` for this repo.
     pub slug: String,
-    /// `<owner>/<name>` from the remote, or `None` when there is no remote.
+    /// The repo's name from the remote, or `None` when there is no remote.
     pub repo: Option<String>,
     /// Whether this is the repository's main worktree rather than a linked one.
     pub main: bool,
@@ -32,7 +41,12 @@ pub struct Info {
 
 /// Reads the repo containing `path`, which may be any directory inside a worktree.
 pub fn info(path: &Path) -> Result<Info> {
-    let repo = gix::discover(path).map_err(|e| Error::Open {
+    // Resolved first: discovery walks up the path as written, past `..` and missing directories.
+    let resolved = path.canonicalize().map_err(|source| Error::Unreadable {
+        path: path.to_owned(),
+        source,
+    })?;
+    let repo = gix::discover(resolved).map_err(|e| Error::Open {
         path: path.to_owned(),
         source: e.into(),
     })?;
@@ -67,6 +81,30 @@ pub fn info(path: &Path) -> Result<Info> {
         slug,
         main,
     })
+}
+
+/// Whether a repo is given as a path rather than by name. A relative path counts only
+/// when it starts with a dot, since `a/b` is also a name.
+pub fn is_path(given: &str) -> bool {
+    Path::new(given).is_absolute()
+        || matches!(given, "." | "..")
+        || given.starts_with("./")
+        || given.starts_with("../")
+}
+
+/// The name a repo is given as, read from the default remote when it is given as the
+/// absolute path of any directory in a checkout.
+pub fn name(given: &str) -> Result<String> {
+    if !is_path(given) {
+        return Ok(given.to_owned());
+    }
+    let path = Path::new(given);
+    if !path.is_absolute() {
+        return Err(Error::Relative(given.to_owned()));
+    }
+    info(path)?
+        .repo
+        .ok_or_else(|| Error::Unnamed(path.to_owned()))
 }
 
 /// Every worktree of the repo whose main checkout is `path`, canonicalized: the main one first,
@@ -109,8 +147,9 @@ pub fn subject(worktree: &Path, rev: &str) -> Result<String> {
     Ok(commit.message()?.summary().to_string())
 }
 
-/// A directory name for a repo: `<owner>-<name>` from its remote URL, or `local-<dir>` after the
-/// main worktree's directory when it has no remote. Every worktree of a repo shares it.
+/// A directory name for a repo: the last two path segments of its remote URL, joined by `-`, or
+/// `local-<dir>` after the main worktree's directory when it has no remote. Every worktree of a
+/// repo shares it.
 pub fn slug(remote: &str, common_dir: &Path) -> String {
     let name = match segments(remote)[..] {
         [] => {
@@ -129,12 +168,14 @@ pub fn slug(remote: &str, common_dir: &Path) -> String {
         .collect()
 }
 
-/// `<owner>/<name>` from a remote URL in ssh, scp or https form, with or without `.git`.
+/// A repo's name from a remote URL in ssh, scp or https form, with or without `.git`: its last two
+/// path segments. A remote such as `../shop` gives none, since that would read as a path.
 pub fn owner_name(remote: &str) -> Option<String> {
-    match segments(remote)[..] {
-        [.., owner, name] => Some(format!("{owner}/{name}")),
-        _ => None,
-    }
+    let name = match segments(remote)[..] {
+        [.., owner, name] => format!("{owner}/{name}"),
+        _ => return None,
+    };
+    (!is_path(&name)).then_some(name)
 }
 
 fn segments(remote: &str) -> Vec<&str> {
@@ -218,6 +259,13 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn owner_name_of_a_relative_remote_is_never_a_path() {
+        assert_eq!(owner_name("../shop"), None);
+        assert_eq!(owner_name("./shop.git"), None);
+        assert_eq!(owner_name("../acme/shop").as_deref(), Some("acme/shop"));
+    }
+
+    #[test]
     fn slug_keeps_only_safe_characters() {
         let none = Path::new("/src/x/.git");
         assert_eq!(slug("git@example.com:Ac me/sh@p.git", none), "Ac_me-sh_p");
@@ -281,6 +329,24 @@ pub(crate) mod tests {
     fn info_of_a_directory_outside_git_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         assert!(matches!(info(dir.path()), Err(Error::Open { .. })));
+    }
+
+    #[test]
+    fn info_resolves_dots_before_it_looks_for_the_repo() {
+        let (dir, path) = repo("shop");
+
+        let within = info(&path.join("lib/..")).unwrap();
+        let above = info(&path.join(".."));
+
+        assert_eq!(within.worktree, path);
+        assert!(above.is_err(), "{above:?} for {}", dir.path().display());
+    }
+
+    #[test]
+    fn info_of_a_missing_directory_is_an_error_even_inside_a_repo() {
+        let (_dir, path) = repo("shop");
+
+        assert!(info(&path.join("lib/gone")).is_err());
     }
 
     #[test]

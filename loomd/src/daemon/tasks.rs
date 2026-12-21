@@ -136,8 +136,8 @@ fn check_confidence(triage: Triage) -> Result<(), RpcError> {
     }
 }
 
-/// A worktree resolved to the top of its git worktree, and the `<owner>/<name>` of its default
-/// remote when it has one.
+/// A worktree resolved to the top of its git worktree, and the repo name its default
+/// remote gives, when it has one.
 pub(super) struct Worktree {
     path: String,
     repo: Option<String>,

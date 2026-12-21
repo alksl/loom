@@ -40,10 +40,20 @@ enum Command {
     /// Work with the named documents of tasks and plans
     #[command(subcommand)]
     Document(DocumentCommand),
-    /// Print the cwd's repo, worktree, whether it is the main worktree, and branch
+    /// Print a directory's repo, worktree, whether it is the main worktree, and branch
     Repo {
+        /// Any directory in a checkout, `./list` for one called list [default: the cwd]
+        path: Option<PathBuf>,
         #[command(subcommand)]
         command: Option<RepoCommand>,
+    },
+    /// Print the tasks and plan steps that point at a directory's worktree, whatever their status
+    Worktree {
+        /// Any directory in the worktree [default: the cwd]
+        path: Option<PathBuf>,
+        /// Add the archived tasks
+        #[arg(long)]
+        archived: bool,
     },
     /// Rebuild loomd's index from the note files
     Reindex,
@@ -132,7 +142,8 @@ enum TaskCommand {
         plan: Option<String>,
         #[arg(long)]
         source: Option<String>,
-        #[arg(long)]
+        /// A repo's name or a checkout's path, such as `.` or `../shop`
+        #[arg(long, value_parser = repo_arg)]
         repo: Option<String>,
         #[arg(long)]
         worktree: Option<PathBuf>,
@@ -230,8 +241,8 @@ enum TaskCommand {
 struct TaskFields {
     #[arg(long)]
     url: Option<String>,
-    /// `<owner>/<name>`
-    #[arg(long)]
+    /// A repo's name, or a checkout's path: absolute, `.`, `..`, or starting `./` or `../`
+    #[arg(long, value_parser = repo_arg)]
     repo: Option<String>,
     /// Any directory in the task's git worktree
     #[arg(long)]
@@ -266,8 +277,9 @@ enum PlanCommand {
         /// One sentence saying when the plan is met
         #[arg(long)]
         goal: Option<String>,
-        /// A repo the plan touches, `<owner>/<name>`; repeat for several
-        #[arg(long = "repo")]
+        /// A repo the plan touches, by name or by a checkout's path, such as `.` or
+        /// `../shop`; repeat for several
+        #[arg(long = "repo", value_parser = repo_arg)]
         repos: Vec<String>,
         /// The absolute path its doc goes to when archived [default: the vault's docs/<slug>.md]
         #[arg(long)]
@@ -281,8 +293,8 @@ enum PlanCommand {
         /// Only plans with this status; repeat for several
         #[arg(long)]
         status: Vec<PlanStatus>,
-        /// Only plans touching this repo
-        #[arg(long)]
+        /// Only plans touching this repo, by name or by a checkout's path, such as `.` or `../shop`
+        #[arg(long, value_parser = repo_arg)]
         repo: Option<String>,
     },
     /// Print a plan's overview and its tree of steps
@@ -298,8 +310,9 @@ enum PlanCommand {
         body: Option<String>,
         #[arg(long)]
         goal: Option<String>,
-        /// The repos the plan touches, replacing the list; repeat for several
-        #[arg(long = "repo")]
+        /// The repos the plan touches, replacing the list, each by name or by a checkout's
+        /// path, such as `.` or `../shop`; repeat for several
+        #[arg(long = "repo", value_parser = repo_arg)]
         repos: Vec<String>,
         #[arg(long)]
         doc: Option<PathBuf>,
@@ -440,10 +453,18 @@ fn main() -> ExitCode {
         Command::Task(command) => task(cli.socket, cli.json, command),
         Command::Plan(command) => plan(cli.socket, cli.json, command),
         Command::Document(command) => document(cli.socket, cli.json, command),
-        Command::Repo { command: None } => repo_info(cli.json),
         Command::Repo {
+            path,
+            command: None,
+        } => repo_info(path.as_deref().unwrap_or(Path::new(".")), cli.json),
+        Command::Repo {
+            path: None,
             command: Some(RepoCommand::List),
         } => repo_list(cli.socket, cli.json),
+        Command::Repo { path: Some(_), .. } => Err("loom repo list takes no path".into()),
+        Command::Worktree { path, archived } => {
+            worktree_info(cli.socket, cli.json, path.as_deref(), archived)
+        }
         Command::Reindex => reindex(cli.socket, cli.json),
         Command::Mcp => loomd::mcp::run(cli.socket).map(|()| ExitCode::SUCCESS),
         Command::Web { port } => loomd::web::run(cli.socket, port).map(|()| ExitCode::SUCCESS),
@@ -517,8 +538,19 @@ fn note(socket: Option<PathBuf>, json: bool, command: NoteCommand) -> Result<Exi
     })
 }
 
-fn repo_info(json: bool) -> Result<ExitCode> {
-    let info = repo::info(&std::env::current_dir()?)?;
+/// A `--repo` value as loomd takes it: a relative path made absolute, anything else as given.
+fn repo_arg(given: &str) -> std::result::Result<String, String> {
+    if !repo::is_path(given) {
+        return Ok(given.to_owned());
+    }
+    let path = std::path::absolute(given).map_err(|e| e.to_string())?;
+    path.into_os_string()
+        .into_string()
+        .map_err(|path| format!("{} is not UTF-8", path.display()))
+}
+
+fn repo_info(path: &Path, json: bool) -> Result<ExitCode> {
+    let info = repo::info(path)?;
     let branch = (info.branch != "HEAD").then_some(info.branch);
     if json {
         print_json(&json!({
@@ -535,6 +567,44 @@ fn repo_info(json: bool) -> Result<ExitCode> {
         println!("branch: {}", branch.unwrap_or_else(none));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn worktree_info(
+    socket: Option<PathBuf>,
+    json: bool,
+    path: Option<&Path>,
+    archived: bool,
+) -> Result<ExitCode> {
+    let path = std::path::absolute(path.unwrap_or(Path::new(".")))?;
+    let params = json!({"worktree": path, "archived": archived});
+    let result = connect(socket)?.call("worktree.get", params)?;
+    if json {
+        print_json(&result);
+        return Ok(ExitCode::SUCCESS);
+    }
+    let tasks = result["tasks"].as_array().map_or(&[][..], Vec::as_slice);
+    if tasks.is_empty() {
+        let worktree = text(&result["worktree"]);
+        let live = if archived { "" } else { "live " };
+        println!("no {live}task or plan step points at {worktree}");
+    }
+    for task in tasks {
+        print!("{}{}", task_line(task), step_line(&task["step_of"]));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The line under a task naming the `plan` it is a step of, or nothing when it is in none.
+fn step_line(plan: &Value) -> String {
+    if plan.is_null() {
+        return String::new();
+    }
+    format!(
+        "  step of {} ({}): {}\n",
+        text(&plan["slug"]),
+        text(&plan["status"]),
+        text(&plan["title"]),
+    )
 }
 
 fn repo_list(socket: Option<PathBuf>, json: bool) -> Result<ExitCode> {

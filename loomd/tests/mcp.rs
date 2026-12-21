@@ -328,6 +328,7 @@ fn mcp_lists_the_tools_and_each_forwards_to_loomd() {
         "tasks_list",
         "tasks_unfollow",
         "tasks_wait",
+        "worktree_get",
     ];
     assert_eq!(names, BTreeSet::from(expected));
 
@@ -553,6 +554,189 @@ fn mcp_pushes_a_followed_worktrees_notes_until_it_is_unfollowed() {
         json!([])
     );
     add_cart_note(dir.path(), &other);
+    bridge.no_notification();
+}
+
+/// An in-progress plan with `steps`. Returns the ids of its steps.
+fn started_plan(dir: &Path, slug: &str, steps: Value) -> Vec<Value> {
+    let plan = loomd_call(
+        dir,
+        "plan.add",
+        json!({"slug": slug, "title": format!("Plan {slug}"), "steps": steps}),
+    );
+    loomd_call(dir, "plan.start", json!({"slug": slug}));
+    let tree = plan["tree"].as_array().unwrap();
+    tree.iter().map(|step| step["id"].clone()).collect()
+}
+
+#[test]
+fn mcp_following_a_plan_pushes_the_notes_of_its_steps_worktrees_with_plan_and_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let other = repo(dir.path(), "other");
+    let steps = json!([{"title": "Code", "worktree": other}]);
+    let ids = started_plan(dir.path(), "cart-fix", steps);
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    bridge.ok("tasks_follow", json!({"plan": "cart-fix"}));
+
+    let note = add_cart_note(dir.path(), &other);
+
+    let params = bridge.notification()["params"].clone();
+    let meta = &params["meta"];
+    assert_eq!(meta["id"], note["id"], "{params}");
+    assert_eq!(meta["worktree"], json!(other), "{params}");
+    assert_eq!(meta["plan"], "cart-fix", "{params}");
+    assert_eq!(meta["step"], ids[0], "{params}");
+    let content = params["content"].as_str().unwrap();
+    for part in ["Code", "cart-fix", ids[0].as_str().unwrap()] {
+        assert!(content.contains(part), "{part} missing from {content}");
+    }
+    bridge.no_notification();
+}
+
+#[test]
+fn mcp_pushes_a_note_once_when_its_worktree_and_its_plan_are_both_followed() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let other = repo(dir.path(), "other");
+    let steps = json!([{"title": "Code", "worktree": other}]);
+    let ids = started_plan(dir.path(), "cart-fix", steps);
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    bridge.ok("tasks_follow", json!({"plan": "cart-fix"}));
+    bridge.ok("notes_follow", json!({"worktree": other}));
+
+    add_cart_note(dir.path(), &other);
+
+    let params = bridge.notification()["params"].clone();
+    assert_eq!(params["meta"]["step"], ids[0], "{params}");
+    bridge.no_notification();
+
+    bridge.ok("notes_unfollow", json!({"worktree": other}));
+    add_cart_note(dir.path(), &other);
+    let params = bridge.notification()["params"].clone();
+    assert_eq!(params["meta"]["step"], ids[0], "{params}");
+    bridge.no_notification();
+
+    bridge.ok("tasks_unfollow", json!({"plan": "cart-fix"}));
+    add_cart_note(dir.path(), &other);
+    bridge.no_notification();
+}
+
+#[test]
+fn mcp_pushes_a_note_once_naming_every_followed_plan_and_step_it_reaches() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let other = repo(dir.path(), "other");
+    let two = json!([{"title": "Code", "worktree": other}, {"title": "Docs", "worktree": other}]);
+    let one = json!([{"title": "Tax", "worktree": other}]);
+    let cart = started_plan(dir.path(), "cart-fix", two);
+    let tax = started_plan(dir.path(), "tax-fix", one.clone());
+    started_plan(dir.path(), "unfollowed", one);
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    bridge.ok("tasks_follow", json!({"plan": "cart-fix"}));
+    bridge.ok("tasks_follow", json!({"plan": "tax-fix"}));
+
+    add_cart_note(dir.path(), &other);
+
+    let params = bridge.notification()["params"].clone();
+    let steps: Vec<&str> = cart
+        .iter()
+        .chain(&tax)
+        .map(|id| id.as_str().unwrap())
+        .collect();
+    assert_eq!(params["meta"]["plan"], "cart-fix,tax-fix", "{params}");
+    assert_eq!(params["meta"]["step"], steps.join(","), "{params}");
+    let content = params["content"].as_str().unwrap();
+    for part in ["Code", "Docs", "Tax"] {
+        assert!(content.contains(part), "{part} missing from {content}");
+    }
+    assert!(!content.contains("unfollowed"), "{content}");
+    bridge.no_notification();
+}
+
+#[test]
+fn mcp_names_the_step_on_a_note_in_the_sessions_own_worktree_once_its_plan_is_followed() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let steps = json!([{"title": "Code", "worktree": shop}]);
+    let ids = started_plan(dir.path(), "cart-fix", steps);
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    bridge.ok("tasks_follow", json!({"repo": true}));
+
+    add_cart_note(dir.path(), &shop);
+    let before = bridge.notification()["params"].clone();
+    bridge.ok("tasks_follow", json!({"plan": "cart-fix"}));
+    add_cart_note(dir.path(), &shop);
+    let after = bridge.notification()["params"].clone();
+
+    assert!(before["meta"].get("step").is_none(), "{before}");
+    assert_eq!(after["meta"]["step"], ids[0], "{after}");
+    assert!(after["meta"].get("worktree").is_none(), "{after}");
+    bridge.no_notification();
+}
+
+#[test]
+fn mcp_notes_follow_a_plans_steps_as_they_are_added_worked_and_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let other = repo(dir.path(), "other");
+    started_plan(dir.path(), "cart-fix", json!([{"title": "Elsewhere"}]));
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    bridge.ok("tasks_follow", json!({"plan": "cart-fix"}));
+
+    add_cart_note(dir.path(), &other);
+    bridge.no_notification();
+
+    let expanded = loomd_call(
+        dir.path(),
+        "plan.expand",
+        json!({"slug": "cart-fix", "steps": [{"title": "Code", "worktree": other}]}),
+    );
+    let step = expanded["tree"][1]["id"].clone();
+    assert_eq!(bridge.notification()["params"]["meta"]["event"], "revised");
+    for status in ["open", "doing"] {
+        if status == "doing" {
+            loomd_call(
+                dir.path(),
+                "task.claim",
+                json!({"id": step, "by": "someone"}),
+            );
+            assert_eq!(bridge.notification()["params"]["meta"]["event"], "changed");
+        }
+        add_cart_note(dir.path(), &other);
+        let params = bridge.notification()["params"].clone();
+        assert_eq!(params["meta"]["step"], step, "{status}: {params}");
+    }
+
+    loomd_call(
+        dir.path(),
+        "task.set",
+        json!({"id": step, "status": "done"}),
+    );
+    assert_eq!(bridge.notification()["params"]["meta"]["event"], "changed");
+    add_cart_note(dir.path(), &other);
+    bridge.no_notification();
+}
+
+#[test]
+fn mcp_claiming_a_step_does_not_push_the_notes_of_its_siblings_worktrees() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let other = repo(dir.path(), "other");
+    let steps =
+        json!([{"title": "Mine", "worktree": shop}, {"title": "Theirs", "worktree": other}]);
+    let ids = started_plan(dir.path(), "cart-fix", steps);
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    bridge.ok("task_claim", json!({"id": ids[0]}));
+
+    add_cart_note(dir.path(), &other);
+
     bridge.no_notification();
 }
 
@@ -1434,6 +1618,66 @@ fn mcp_tasks_list_claimed_false_lists_only_unclaimed_tasks() {
 
     assert_eq!(unclaimed.as_array().unwrap().len(), 1, "{unclaimed}");
     assert_eq!(unclaimed[0]["id"], free["id"]);
+}
+
+#[test]
+fn mcp_session_in_a_checkout_with_a_relative_remote_has_no_repo() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    git(&shop, &["remote", "set-url", "origin", "../shop"]);
+    let mut bridge = Bridge::spawn(dir.path(), &shop);
+    let init = bridge.initialize("2025-06-18");
+
+    let waited = bridge.tool("tasks_wait", json!({"timeout_s": 0}));
+    let checked = bridge.ok("plan_goal_check", json!({}));
+
+    let instructions = init["instructions"].as_str().unwrap();
+    assert!(instructions.contains("Repository: none."), "{instructions}");
+    let error = waited.unwrap_err();
+    assert!(error.contains("no repo"), "{error}");
+    assert_eq!(checked, json!({}));
+}
+
+#[test]
+fn mcp_worktree_get_answers_for_a_directory_or_the_sessions_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let other = repo(dir.path(), "other");
+    let mut bridge = Bridge::start(dir.path(), &shop.join("lib"));
+    let task = bridge.ok("task_add", json!({"title": "Cart", "worktree": other}));
+
+    let own = bridge.ok("worktree_get", json!({}));
+    let named = bridge.ok("worktree_get", json!({"worktree": other.join("lib")}));
+    let relative = bridge.ok("worktree_get", json!({"worktree": "../../other"}));
+
+    assert_eq!(own["worktree"], json!(shop));
+    assert_eq!(own["tasks"], json!([]));
+    assert_eq!(named["tasks"][0]["id"], task["id"], "{named}");
+    assert_eq!(relative, named);
+}
+
+#[test]
+fn mcp_task_tools_and_follows_take_a_checkouts_path_as_a_repo() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let other = repo(dir.path(), "other");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    let task = bridge.ok("task_add", json!({"title": "Cart is slow"}));
+
+    let set = bridge.ok("task_set", json!({"id": task["id"], "repo": other}));
+    let listed = bridge.ok("tasks_list", json!({"repo": other.join("lib")}));
+    let followed = bridge.ok("tasks_follow", json!({"repo": other.join("lib")}));
+    let unfollowed = bridge.ok("tasks_unfollow", json!({"repo": other}));
+    let relative = bridge.tool("tasks_follow", json!({"repo": "./lib"}));
+
+    assert_eq!(set["repo"], "acme/other");
+    assert_eq!(listed[0]["id"], task["id"], "{listed}");
+    assert_eq!(followed, json!([{"repo": "acme/other"}]));
+    assert_eq!(unfollowed, json!([]));
+    assert!(relative.unwrap_err().contains("absolute"));
 }
 
 #[test]

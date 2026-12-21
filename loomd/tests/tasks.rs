@@ -1899,6 +1899,267 @@ fn task_repo_must_be_in_repos_toml_once_it_names_any() {
 }
 
 #[test]
+fn task_methods_take_a_checkouts_path_as_a_repo() {
+    let daemon = Daemon::start();
+    let shop = Repo::new("shop");
+    let lib = shop.path.join("lib");
+    let mut client = daemon.client();
+
+    let added = add(&mut client, json!({"title": "added", "repo": lib}));
+    let bare = add(&mut client, json!({"title": "bare"}));
+    let set = client.ok("task.set", json!({"id": bare["id"], "repo": shop.path}));
+    let upserted = upsert(&mut client, github("1", json!({"repo": shop.path})));
+    add(&mut client, json!({"title": "other", "repo": "acme/other"}));
+    let listed = client.ok("task.list", json!({"repo": lib}));
+
+    assert_eq!(added["repo"], "acme/shop");
+    assert_eq!(set["repo"], "acme/shop");
+    assert_eq!(upserted["task"]["repo"], "acme/shop");
+    assert_eq!(
+        ids(&listed),
+        [&added["id"], &bare["id"], &upserted["task"]["id"]]
+    );
+}
+
+#[test]
+fn task_repo_given_as_a_path_is_spelled_and_checked_as_repos_toml_has_it() {
+    let shop = Repo::new("shop");
+    let blog = Repo::new("blog");
+    let toml = repos_toml("/src/shop").replace("acme/shop", "Acme/Shop");
+    let daemon = Daemon::start_with(|vault| {
+        std::fs::write(vault.join("repos.toml"), toml).unwrap();
+    });
+    let mut client = daemon.client();
+
+    let task = add(&mut client, json!({"title": "t", "repo": shop.path}));
+    let unknown = client.error_code("task.add", json!({"title": "t", "repo": blog.path}));
+
+    assert_eq!(task["repo"], "Acme/Shop");
+    assert_eq!(unknown, -32602);
+}
+
+#[test]
+fn task_repo_path_that_names_no_repo_is_an_error() {
+    let daemon = Daemon::start();
+    let bare = Repo::new("bare");
+    common::git(&bare.path, &["remote", "remove", "origin"]);
+    let relative = Repo::new("relative");
+    common::git(&relative.path, &["remote", "set-url", "origin", "../shop"]);
+    let outside = tempfile::tempdir().unwrap();
+    let mut client = daemon.client();
+    let task = add(&mut client, json!({"title": "t", "repo": "acme/shop"}));
+
+    for (repo, code) in [
+        (json!(bare.path), -32003),
+        (json!(relative.path), -32003),
+        (json!(outside.path()), -32003),
+        (json!(bare.path.join("gone")), -32003),
+        (json!("."), -32602),
+        (json!(".."), -32602),
+        (json!("./shop"), -32602),
+        (json!("../shop"), -32602),
+    ] {
+        let set = client.error_code("task.set", json!({"id": task["id"], "repo": repo}));
+        let listed = client.error_code("task.list", json!({"repo": repo}));
+
+        assert_eq!(set, code, "{repo}");
+        assert_eq!(listed, code, "{repo}");
+    }
+    let kept = client.ok("task.get", json!({"id": task["id"]}));
+    assert_eq!(kept["repo"], "acme/shop");
+}
+
+/// A linked worktree of `repo` at `path`, on a new branch named after its directory.
+fn linked(repo: &Repo, path: PathBuf) -> PathBuf {
+    let branch = path.file_name().unwrap().to_str().unwrap();
+    common::git(
+        &repo.path,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            branch,
+            path.to_str().unwrap(),
+        ],
+    );
+    path
+}
+
+#[test]
+fn worktree_get_finds_the_tasks_and_steps_that_point_at_a_directorys_worktree() {
+    let daemon = Daemon::start();
+    let shop = Repo::new("shop");
+    let mut client = daemon.client();
+    let loose = add(
+        &mut client,
+        json!({"title": "loose", "worktree": shop.path}),
+    );
+    let plan = client.ok(
+        "plan.add",
+        json!({"slug": "cart-fix", "title": "Fix the cart",
+               "steps": [{"title": "Code", "worktree": shop.path}, {"title": "Elsewhere"}]}),
+    );
+    let step = plan["tree"][0]["id"].clone();
+    client.ok("task.set", json!({"id": step, "status": "done"}));
+    add(
+        &mut client,
+        json!({"title": "same repo", "repo": "acme/shop"}),
+    );
+
+    let found = client.ok("worktree.get", json!({"worktree": shop.path.join("lib")}));
+
+    assert_eq!(found["worktree"], shop.worktree());
+    assert_eq!(found["repo"], "acme/shop");
+    assert_eq!(ids(&found["tasks"]), [&loose["id"], &step]);
+    assert_eq!(found["tasks"][0]["status"], "open");
+    assert_eq!(found["tasks"][0]["step_of"], Value::Null);
+    assert_eq!(found["tasks"][1]["status"], "done");
+    assert_eq!(
+        found["tasks"][1]["step_of"],
+        json!({"slug": "cart-fix", "title": "Fix the cart", "status": "proposed"})
+    );
+}
+
+#[test]
+fn worktree_get_adds_archived_tasks_only_when_asked() {
+    let daemon = Daemon::start();
+    let shop = Repo::new("shop");
+    let mut client = daemon.client();
+    let plan = client.ok(
+        "plan.add",
+        json!({"slug": "old", "title": "Old",
+               "steps": [{"title": "Code", "worktree": shop.path}]}),
+    );
+    let step = plan["tree"][0]["id"].clone();
+    client.ok("plan.start", json!({"slug": "old"}));
+    client.ok("task.set", json!({"id": step, "status": "done"}));
+    client.ok("plan.complete", json!({"slug": "old"}));
+    client.ok("plan.archive", json!({"slug": "old", "body": "Done.\n"}));
+    let live = add(&mut client, json!({"title": "live", "worktree": shop.path}));
+
+    let found = client.ok("worktree.get", json!({"worktree": shop.path}));
+    let all = client.ok(
+        "worktree.get",
+        json!({"worktree": shop.path, "archived": true}),
+    );
+
+    assert_eq!(ids(&found["tasks"]), [&live["id"]]);
+    assert_eq!(ids(&all["tasks"]), [&step, &live["id"]]);
+    assert_eq!(all["tasks"][0]["step_of"]["status"], "archived");
+}
+
+#[test]
+fn worktree_get_finds_a_deleted_worktrees_archived_tasks_only_when_asked() {
+    let daemon = Daemon::start();
+    let shop = Repo::new("shop");
+    let gone = linked(&shop, shop.path.join("trees/fix"));
+    let mut client = daemon.client();
+    let plan = client.ok(
+        "plan.add",
+        json!({"slug": "old", "title": "Old",
+               "steps": [{"title": "Code", "worktree": gone}]}),
+    );
+    let step = plan["tree"][0]["id"].clone();
+    client.ok("plan.start", json!({"slug": "old"}));
+    client.ok("task.set", json!({"id": step, "status": "done"}));
+    client.ok("plan.complete", json!({"slug": "old"}));
+    client.ok("plan.archive", json!({"slug": "old", "body": "Done.\n"}));
+    std::fs::remove_dir_all(&gone).unwrap();
+
+    let unasked = client.error_code("worktree.get", json!({"worktree": gone}));
+    let asked = client.ok("worktree.get", json!({"worktree": gone, "archived": true}));
+
+    assert_eq!(unasked, -32003);
+    assert_eq!(ids(&asked["tasks"]), [&step]);
+}
+
+#[test]
+fn worktree_get_tells_a_nested_worktree_from_the_checkout_around_it() {
+    let daemon = Daemon::start();
+    let shop = Repo::new("shop");
+    let nested = linked(&shop, shop.path.join("trees/fix"));
+    let mut client = daemon.client();
+    let outer = add(
+        &mut client,
+        json!({"title": "outer", "worktree": shop.path}),
+    );
+    let inner = add(&mut client, json!({"title": "inner", "worktree": nested}));
+
+    let around = client.ok("worktree.get", json!({"worktree": shop.path.join("trees")}));
+    let within = client.ok("worktree.get", json!({"worktree": nested.join("lib")}));
+
+    assert_eq!(ids(&around["tasks"]), [&outer["id"]]);
+    assert_eq!(ids(&within["tasks"]), [&inner["id"]]);
+}
+
+#[test]
+fn worktree_get_is_empty_for_a_worktree_nothing_points_at_and_fails_outside_git() {
+    let daemon = Daemon::start();
+    let shop = Repo::new("shop");
+    let outside = tempfile::tempdir().unwrap();
+    let mut client = daemon.client();
+
+    let found = client.ok("worktree.get", json!({"worktree": shop.path}));
+    let loose = client.error_code("worktree.get", json!({"worktree": outside.path()}));
+    let gone = client.error_code(
+        "worktree.get",
+        json!({"worktree": outside.path().join("x")}),
+    );
+    let relative = client.error_code("worktree.get", json!({"worktree": "shop"}));
+
+    assert_eq!(
+        found,
+        json!({"worktree": shop.worktree(), "repo": "acme/shop", "tasks": []})
+    );
+    assert_eq!(loose, -32003);
+    assert_eq!(gone, -32003);
+    assert_eq!(relative, -32602);
+}
+
+#[test]
+fn worktree_get_still_finds_the_tasks_of_a_deleted_worktree() {
+    let daemon = Daemon::start();
+    let shop = Repo::new("shop");
+    let gone = linked(&shop, shop.path.join("trees/fix"));
+    let mut client = daemon.client();
+    let task = add(&mut client, json!({"title": "t", "worktree": gone}));
+    std::fs::remove_dir_all(&gone).unwrap();
+
+    let found = client.ok("worktree.get", json!({"worktree": gone}));
+    let dotted = client.ok(
+        "worktree.get",
+        json!({"worktree": shop.path.join("lib/../trees/fix")}),
+    );
+
+    assert_eq!(found["worktree"], json!(gone));
+    assert_eq!(found["repo"], Value::Null);
+    assert_eq!(ids(&found["tasks"]), [&task["id"]]);
+    assert_eq!(dotted, found);
+}
+
+#[test]
+fn worktree_get_resolves_a_worktree_written_by_hand() {
+    let shop = Repo::new("shop");
+    let link = shop.path.parent().unwrap().join("link");
+    std::os::unix::fs::symlink(&shop.path, &link).unwrap();
+    let id = "01JD2F8K6T3W9Q4N7B5X0C1M2P";
+    let text = task_text(id, "open").replace(
+        "status: open",
+        &format!("status: open\nworktree: {}", link.display()),
+    );
+    let daemon = Daemon::start_with(|vault| {
+        std::fs::create_dir_all(vault.join("tasks")).unwrap();
+        std::fs::write(vault.join(format!("tasks/{id}.md")), text).unwrap();
+    });
+    let mut client = daemon.client();
+
+    let found = client.ok("worktree.get", json!({"worktree": shop.path}));
+
+    assert_eq!(ids(&found["tasks"]), [id]);
+}
+
+#[test]
 fn task_events_announce_adds_and_changes_with_the_fields_that_changed() {
     let daemon = Daemon::start();
     let shop = Repo::new("shop");

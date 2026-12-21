@@ -833,6 +833,118 @@ fn cli_repo_json_prints_repo_worktree_main_and_branch_without_loomd() {
 }
 
 #[test]
+fn cli_repo_takes_a_path_relative_to_the_cwd() {
+    let repo = Repo::new();
+    let above = repo.path.parent().unwrap();
+    std::fs::create_dir(repo.path.join("list")).unwrap();
+
+    for (cwd, path) in [
+        (above, "shop/lib"),
+        (above, repo.path.to_str().unwrap()),
+        (&repo.lib(), ".."),
+        (&repo.path, "."),
+        (&repo.path, "./list"),
+    ] {
+        let out = loom(cwd, &["repo", path, "--json"]).output().unwrap();
+
+        assert!(out.status.success(), "{path}: {}", stderr(&out));
+        assert_eq!(
+            stdout_json(&out)["worktree"],
+            json!(repo.path),
+            "{path} in {}",
+            cwd.display()
+        );
+    }
+}
+
+#[test]
+fn cli_worktree_prints_the_tasks_and_plan_steps_that_point_at_a_directory() {
+    let daemon = Daemon::start();
+    let repo = Repo::new();
+    let lib = repo.lib();
+    let task = daemon.json(&lib, &["task", "add", "Cart", "--worktree", "."]);
+    daemon.ok(&lib, &["plan", "add", "cart-fix", "Fix the cart"]);
+    let step = daemon.json(
+        &lib,
+        &[
+            "task",
+            "add",
+            "Code",
+            "--worktree",
+            ".",
+            "--plan",
+            "cart-fix",
+        ],
+    );
+
+    let own = daemon.ok(&lib, &["worktree"]);
+    let named = daemon.ok(repo.path.parent().unwrap(), &["worktree", "shop/lib"]);
+    let json = daemon.json(&lib, &["worktree", ".."]);
+
+    let lines: Vec<&str> = own.lines().collect();
+    assert_eq!(lines.len(), 3, "{own}");
+    assert!(lines[0].starts_with(task["id"].as_str().unwrap()), "{own}");
+    assert!(lines[1].starts_with(step["id"].as_str().unwrap()), "{own}");
+    assert_eq!(lines[2], "  step of cart-fix (proposed): Fix the cart");
+    assert_eq!(named, own);
+    assert_eq!(json["worktree"], json!(repo.path));
+    assert_eq!(json["tasks"][1]["step_of"]["slug"], "cart-fix");
+}
+
+#[test]
+fn cli_worktree_says_when_nothing_points_at_it_and_fails_outside_git() {
+    let daemon = Daemon::start();
+    let repo = Repo::new();
+
+    let none = daemon.ok(&repo.lib(), &["worktree"]);
+    let none_archived = daemon.ok(&repo.lib(), &["worktree", "--archived"]);
+    let outside = daemon.loom(repo.path.parent().unwrap(), &["worktree"]);
+
+    assert_eq!(
+        none,
+        format!(
+            "no live task or plan step points at {}\n",
+            repo.path.display()
+        )
+    );
+    assert_eq!(none_archived, none.replace("live ", ""));
+    assert!(!outside.status.success());
+    assert_eq!(stderr(&outside).lines().count(), 1, "{}", stderr(&outside));
+}
+
+#[test]
+fn cli_repo_options_take_a_path_when_it_starts_as_one() {
+    let daemon = Daemon::start();
+    let repo = Repo::new();
+    let lib = repo.lib();
+    // A directory that would match, were a bare `a/b` read as a path.
+    std::fs::create_dir_all(repo.path.join("acme/blog")).unwrap();
+
+    let added = daemon.json(&lib, &["task", "add", "Cart", "--repo", "."]);
+    let id = added["id"].as_str().unwrap();
+    let named = daemon.json(&repo.path, &["task", "set", id, "--repo", "acme/blog"]);
+    let set = daemon.json(&lib, &["task", "set", id, "--repo", "../lib"]);
+    let tasks = daemon.json(&lib, &["task", "list", "--repo", ".."]);
+    let plan = daemon.json(&repo.path, &["plan", "add", "p", "P", "--repo", "./lib"]);
+    let plan_set = daemon.json(
+        &lib,
+        &["plan", "set", "p", "--repo", "acme/api", "--repo", ".."],
+    );
+    let plans = daemon.json(
+        &lib,
+        &["plan", "list", "--repo", repo.path.to_str().unwrap()],
+    );
+
+    assert_eq!(added["repo"], "acme/shop");
+    assert_eq!(named["repo"], "acme/blog");
+    assert_eq!(set["repo"], "acme/shop");
+    assert_eq!(tasks[0]["id"], added["id"]);
+    assert_eq!(plan["repos"], json!(["acme/shop"]));
+    assert_eq!(plan_set["repos"], json!(["acme/api", "acme/shop"]));
+    assert_eq!(plans[0]["slug"], "p");
+}
+
+#[test]
 fn cli_repo_list_prints_each_configured_repo_and_json_prints_the_result() {
     let repo = Repo::new();
     let path = repo.path.to_str().unwrap().to_owned();

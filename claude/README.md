@@ -48,12 +48,14 @@ forward to loomd:
   wait for another session's step.
 - Repos: `repos_list`, the repos in the vault's `repos.toml` with their main checkouts and
   worktrees, so a session drafting a plan across repos can find and read their code.
+- Worktrees: `worktree_get {worktree?, archived?}`, the tasks and plan steps that point at the
+  worktree of a directory, each step with its plan's slug, title and status.
 
 ## Identity
 
 A session claims as `claude-<ULID>@<its worktree>` and releases its claims when stdin
 closes or it gets SIGINT or SIGTERM. The server's instructions tell the session that id, its repo
-as `owner/name` or that it has none, its worktree, and whether that is the main worktree, read once
+by name or that it has none, its worktree, and whether that is the main worktree, read once
 at start. They also list the proposed and in-progress plans that name the session's repo, at most
 10, each with its slug, status, steps finished out of total and its title quoted as text to read,
 and they name the repos in `repos.toml`. Either part is left out when its list is empty, and both
@@ -72,8 +74,14 @@ tool tells Claude to pass it only when the user asks.
 
 Each note added in the session's worktree arrives as a
 `notifications/claude/channel` notification. So does each note added in a worktree the session
-follows with `notes_follow`, until `notes_unfollow`. `notes_list {all: true}` lists every
-worktree's notes.
+follows with `notes_follow`, until `notes_unfollow`. Following a plan with `tasks_follow {plan}`
+does the same for the worktrees its open and doing steps point at, until `tasks_unfollow {plan}`. A
+claim's `revisions` stream brings no notes. `notes_list {all: true}` lists every worktree's notes.
+
+A note arrives once however many of these reach it, and names every matching step in `step` and
+its plan in `plan`, comma-separated, a note in the session's own worktree included. The bridge asks
+loomd for the steps when the note arrives, so steps added, moved or finished after the follow are
+taken into account.
 
 ## Pushed tasks
 
@@ -82,10 +90,12 @@ worktree's notes.
 - `category`: tasks added or triaged into that category.
 - `needs_triage`: tasks that need triage.
 - `plan`: each change to the plan's steps or documents, comments on those documents, a step becoming
-  unblocked, each new revision of the plan, and the plan becoming completable.
+  unblocked, each new revision of the plan, the plan becoming completable, and the
+  [notes](#pushed-notes) of its steps' worktrees.
 - `repo`: the repo's new tasks, requests on its tasks and comments on their documents, changes to
   their status, claim, worktree, category or documents, and a task becoming unblocked. `repo: true`
-  is the session's own, and the name is matched ignoring case.
+  is the session's own, a checkout's absolute path is that checkout's, and a name is matched
+  ignoring case.
 
 A successful `task_claim` on a step of a plan makes the session follow that plan's revisions and
 the unblocks of its unclaimed steps for the rest of the session; `tasks_follow` lists it as

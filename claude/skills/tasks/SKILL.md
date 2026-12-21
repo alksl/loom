@@ -13,6 +13,13 @@ This skill is the contract a session keeps while it works a task. It does not sa
 picks up which task, or when: loom takes no view on that, and a machine's own config decides it.
 Whether you commit or only stage your work is decided by how you were started, not here.
 
+Wherever a tool takes a repo, the absolute path of any directory in a checkout works as well as its
+name.
+
+When all you know is a folder, `worktree_get {worktree}` says what it is for: the tasks and plan
+steps that point at its git worktree, whatever their status, each step with its plan under
+`step_of`.
+
 ## The contract
 
 - **Claim before you work, and hold the claim until done.** Call `task_claim` before touching the
@@ -26,7 +33,7 @@ Whether you commit or only stage your work is decided by how you were started, n
 ## Claim, work, reply, done
 
 1. Pick a task. `tasks_list` lists open and doing tasks, filtered by `status`, `category`, `plan`,
-   `source`, `repo` (`<owner>/<name>`, any case), `worktree`, `claimed_by`, `needs_triage`,
+   `source`, `repo` (its name, any case), `worktree`, `claimed_by`, `needs_triage`,
    `requested`, `commented` and `archived`, and `claimed: false` lists only unclaimed tasks.
    `ready: true` lists only the tasks a claim would take now: open, unclaimed, unblocked, and in no
    plan or a started one. `task_get` gives the body, the replies so far and the research; read the
@@ -53,14 +60,15 @@ Whether you commit or only stage your work is decided by how you were started, n
 Nothing is pushed until you follow a stream. `tasks_follow` takes one or more of these, and
 `tasks_unfollow` stops them.
 
-- `{repo: "<owner>/<name>"}`, any case, or `{repo: true}` for this session's repo (an error when it
+- `{repo: "<name>"}`, any case, or `{repo: true}` for this session's repo (an error when it
   has none): tasks added for the repo, requests on them and comments on their documents, changes to
   their status, claim, worktree, category or documents, deletion or archiving, and a task becoming
   unblocked.
 - `{category: "<name>"}`: tasks added with that category, or triaged into it later.
 - `{needs_triage: true}`: each task that comes to need triage.
 - `{plan: "<slug>"}`: each change to the plan's steps or documents, comments on those documents, a
-  step becoming unblocked, each new revision of the plan, and the plan becoming completable.
+  step becoming unblocked, each new revision of the plan, the plan becoming completable, and the
+  review notes added in the worktrees its open and doing steps point at (see `loom:review-notes`).
 
 Claiming a step of a plan also follows that plan's revisions and the unblocks of its unclaimed
 steps for the rest of the session, listed as `{revisions: "<slug>"}`. An `event="revised"` push

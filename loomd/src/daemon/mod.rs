@@ -8,6 +8,7 @@ mod plans;
 pub mod repo;
 mod tasks;
 mod watch;
+mod worktree;
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -281,8 +282,9 @@ fn call(
     conn: usize,
     tx: &Sender<String>,
     method: &str,
-    params: Value,
+    mut params: Value,
 ) -> Result<Value, RpcError> {
+    name_repos(shared, &mut params)?;
     match method {
         "note.add" => add(&mut shared.lock(), parse(params)?),
         "note.list" => list(&shared.lock(), parse(params)?),
@@ -313,6 +315,7 @@ fn call(
         "document.comment_done" => documents::comment_done(&mut shared.lock(), parse(params)?),
         "category.list" => tasks::category_list(&shared.lock()),
         "repo.list" => tasks::repo_list(&shared.lock()),
+        "worktree.get" => worktree::get(shared, parse(params)?),
         "plan.add" => plans::add(&mut shared.lock(), parse(params)?),
         "plan.get" => plans::get(&shared.lock(), parse(params)?),
         "plan.list" => plans::list(&shared.lock(), parse(params)?),
@@ -327,6 +330,45 @@ fn call(
             format!("no method {method}"),
         )),
     }
+}
+
+/// Replaces each repo in `params` that is given as a checkout's path with its name,
+/// spelled as in `repos.toml` when that has it. Git is read without holding the state lock.
+fn name_repos(shared: &Shared, params: &mut Value) -> Result<(), RpcError> {
+    let mut paths: Vec<&mut Value> = given_repos(params)
+        .into_iter()
+        .filter(|given| given.as_str().is_some_and(repo::is_path))
+        .collect();
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let known = tasks::repos(&shared.lock())?;
+    for path in &mut paths {
+        let name = repo::name(path.as_str().unwrap_or_default())?;
+        let name = known.find(&name).map_or(name, |repo| repo.name.clone());
+        **path = json!(name);
+    }
+    Ok(())
+}
+
+/// Every place a method takes a repo: `repo`, each of `repos`, and the `repo` of each of `steps`.
+fn given_repos(params: &mut Value) -> Vec<&mut Value> {
+    let mut given = Vec::new();
+    for (key, value) in params.as_object_mut().into_iter().flatten() {
+        match key.as_str() {
+            "repo" => given.push(value),
+            "repos" => given.extend(value.as_array_mut().into_iter().flatten()),
+            "steps" => given.extend(
+                value
+                    .as_array_mut()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|step| step.get_mut("repo")),
+            ),
+            _ => {}
+        }
+    }
+    given
 }
 
 fn parse<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
@@ -635,7 +677,11 @@ impl From<std::io::Error> for RpcError {
 
 impl From<repo::Error> for RpcError {
     fn from(e: repo::Error) -> RpcError {
-        RpcError::new(GIT_ERROR, e)
+        let code = match e {
+            repo::Error::Relative(_) => INVALID_PARAMS,
+            _ => GIT_ERROR,
+        };
+        RpcError::new(code, e)
     }
 }
 
