@@ -9,6 +9,7 @@ pub mod mcp;
 pub mod note;
 pub mod paths;
 pub mod plan;
+pub mod push;
 pub mod repos;
 pub mod task;
 pub mod web;

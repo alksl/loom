@@ -614,7 +614,8 @@ Writing to an archived plan fails with `-32013`.
 Events are JSON-RPC notifications. A note or task event goes to every subscriber whose `cwd` is
 inside its worktree, and to every subscriber without a `cwd`. A task without a worktree, and every
 plan event, reaches only the subscribers without a `cwd`. Filtering by category, plan or triage is
-the client's: `loom mcp` subscribes to everything and decides what to push.
+the client's: `loom mcp` subscribes to everything and decides what to push. Beside `method`, each
+has `at`, when loomd sent it, as UTC RFC 3339 to the second.
 
 - **`note.added`**, params Note. Sent for `note.add`, and for a note file that appears in the vault
   from outside loomd. A client following a plan calls `worktree.get` with the note's worktree when
@@ -632,7 +633,7 @@ the client's: `loom mcp` subscribes to everything and decides what to push.
   without looking up a task that is gone. Sent once for each write loomd makes and for each save or
   delete made outside loomd. `changed` is `["research"]` when the task's research file changed and
   the task file did not, and `["document:<name>"]` when another of its documents did: for each write
-  loomd makes to it, and for a save or delete of the file made outside loomd. A dispatcher following
+  loomd makes to it, and for a save or delete of the file made outside loomd. A session following
   a plan watches these for its plan's claims and status. A change that only flips a computed field,
   such as another task's `blocked`, sends no `task.changed`; `task.unblocked` covers a `blocked`
   that clears.

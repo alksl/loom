@@ -58,7 +58,8 @@ steps that point at its git worktree, whatever their status, each step with its 
 ## Streams
 
 Nothing is pushed until you follow a stream. `tasks_follow` takes one or more of these, and
-`tasks_unfollow` stops them.
+`tasks_unfollow` stops them. A follow brings only what happens after it, so list what is already
+there with `tasks_list` or `plan_get`.
 
 - `{repo: "<name>"}`, any case, or `{repo: true}` for this session's repo (an error when it
   has none): tasks added for the repo, requests on them and comments on their documents, changes to
@@ -76,10 +77,17 @@ means the plan changed: re-read it with `plan_get` before your next step. An `ev
 push means that step's last blocker closed and it can be claimed now.
 
 Each push arrives as a `<channel source="plugin:loom:loom" kind="task" …>` tag whose `event` and
-`id` attributes say what happened to which task, or a `kind="plan"` tag naming the plan by
-`slug`. An event matching several followed streams arrives once: a task pushed as added is not
-pushed again as needing triage, and the added push says so instead. Read the task with `task_get`
-before acting; a push is not a request to claim.
+`id` attributes say what happened to which task, or a `kind="plan"` tag naming the plan by `slug`.
+The last line of its text is the id of the push itself, which no tool takes. An event matching
+several followed streams arrives once: a task pushed as added is not pushed again as needing triage,
+and the added push says so instead. Read the task with `task_get` before acting; a push is not a
+request to claim.
+
+Pushes that come close together arrive as one tag with `kind="batch"` and a `count`. Its text holds
+each push whole, oldest first, under a line `--- <push id> <number>/<count> {…}` whose JSON is the
+attributes that push would have had. Read every part: they can be about different tasks, plans and
+review notes, and a later one can supersede an earlier one. A push can also still arrive just after
+`tasks_unfollow`, when it was already waiting.
 
 ## Requests and research
 
@@ -107,9 +115,9 @@ unclear there. Comments sit on the task as `comments`, each `{id, by, at, body, 
 snippet}`, until a session clears them; a task can hold several. The same config that decides who
 answers requests decides who answers comments.
 
-- **Hearing one.** A session following the task's repo gets an `event="commented"` push naming
-  who commented, the lines with their text quoted, and the comment; its `comment` attribute is the
-  comment's id. `tasks_list {commented: true}` lists the tasks with comments nobody has cleared.
+- **Hearing one.** A session following the task's repo gets an `event="commented"` push naming the
+  comment's id, who commented, the lines with their text quoted, and the comment. `tasks_list
+  {commented: true}` lists the tasks with comments nobody has cleared.
 - **Answering.** Read the task with `task_get`, whose comments carry where their snippet is now and
   a `state` of `ok` or `drifted`. Change the research where the comment points with
   `task_research_edit {id, old, new}`: `old` must occur exactly once in the file, so quote enough
@@ -176,4 +184,5 @@ Drafting, revising and resuming a plan is `loom:plan`. Running one:
    path, or `docs/<slug>.md` in the vault. A doc written into a repo is only written, not staged;
    treat it as any other change you make there.
 
-If a tool fails naming a socket, loomd isn't running. Say so and stop; the next call reconnects.
+If a tool fails naming a socket, loomd isn't running. Say so and stop; loom reconnects by
+itself once it is back.

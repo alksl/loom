@@ -106,6 +106,7 @@ A variable already set keeps its value. `loom init` writes no files and starts n
 | `daemon/repo.rs` | what loomd reads from git: a worktree's remote and branch, a repo's worktrees |
 | `client.rs` | the CLI's and `loom mcp`'s socket client; responses and events share a connection |
 | `mcp.rs` | `loom mcp` |
+| `push.rs` | how `loom mcp` sends its session a push, the one place that knows the mechanism |
 | `web.rs`, `web/` | `loom web`; its templates are in `loomd/templates/`, htmx in `loomd/assets/` |
 | `note.rs` | the note files |
 | `anchor.rs` | anchor refresh, which relocates a note's anchor against its worktree's git history |

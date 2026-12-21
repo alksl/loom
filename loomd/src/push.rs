@@ -1,0 +1,278 @@
+//! The one way out of `loom mcp` to its session: every note, task and plan push goes through
+//! [`send`], the only code that knows how a push is delivered.
+//!
+//! What a session needs in order to act is in a push's text, since text is all some ways of
+//! delivering carry. Pushes that come close together are merged into one, because each costs the
+//! session a turn and Claude Code drops messages that come too fast.
+
+use std::collections::VecDeque;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
+
+use rmcp::model::{CustomNotification, ServerNotification};
+use rmcp::service::{Peer, RoleServer, ServiceError};
+use serde_json::{Value, json};
+use tokio::runtime::Handle;
+
+/// How long a push waits, from its event, for others to join it.
+const HOLD: Duration = Duration::from_millis(250);
+/// The least time between two sends. Claude Code's inbox let through about one message every two
+/// seconds once a sender was past its limit.
+const INTERVAL: Duration = Duration::from_secs(2);
+/// The most characters a merged push holds. Claude Code's inbox was seen to carry this many whole.
+const MERGED_MAX: usize = 15_000;
+/// For tests only: `<hold>,<interval>` in milliseconds, in place of [`HOLD`] and [`INTERVAL`].
+const TEST_PACE: &str = "LOOM_TEST_PUSH_PACE";
+
+/// Something to tell the session: the text it reads, and the same as fields in `meta`, whose keys
+/// are snake_case and whose values are strings.
+pub struct Push {
+    pub content: String,
+    pub meta: Value,
+}
+
+/// A push waiting to be sent, and when its event arrived.
+struct Held {
+    at: Instant,
+    push: Push,
+}
+
+/// When changes went unheard that the session has not been told of, since loomd could not be
+/// reached. Whoever takes it tells the session, so it is told once.
+#[derive(Clone, Default)]
+pub struct Missed(Arc<Mutex<Option<(SystemTime, SystemTime)>>>);
+
+impl Missed {
+    /// Adds a gap, widening one not yet told. Gaps can come out of order.
+    pub fn add(&self, from: SystemTime, to: SystemTime) {
+        let mut gap = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (first, last) = gap.unwrap_or((from, to));
+        *gap = Some((first.min(from), last.max(to)));
+    }
+
+    /// The line to tell the session, or `None` when it missed nothing or knows.
+    pub fn take(&self) -> Option<String> {
+        let mut gap = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (from, to) = gap.take()?;
+        Some(format!(
+            "Loom could not reach loomd from {} to {}: changes and review notes in between may \
+             have been missed and are not pushed later. Look with tasks_list, plan_get and \
+             notes_list.",
+            humantime::format_rfc3339_seconds(from),
+            humantime::format_rfc3339_seconds(to),
+        ))
+    }
+}
+
+/// Where the bridge leaves the pushes for its session.
+#[derive(Clone)]
+pub struct Outbox(mpsc::Sender<Held>);
+
+/// The other end of an [`Outbox`].
+pub struct Queue(Receiver<Held>);
+
+pub fn outbox() -> (Outbox, Queue) {
+    let (tx, rx) = mpsc::channel();
+    (Outbox(tx), Queue(rx))
+}
+
+impl Outbox {
+    /// Leaves a push for an event that arrived `at`. It goes nowhere once the session is gone.
+    pub fn leave(&self, at: Instant, push: Push) {
+        let _ = self.0.send(Held { at, push });
+    }
+}
+
+impl Queue {
+    /// Sends the session what is left in the outbox, merged and paced, until either is gone. A push
+    /// also tells what was `missed`.
+    pub fn send_all(&self, missed: &Missed, peer: &Peer<RoleServer>, runtime: &Handle) {
+        let (hold, interval) = pace();
+        let mut held = VecDeque::new();
+        let mut free_at = Instant::now();
+        loop {
+            if held.is_empty() {
+                let Ok(first) = self.0.recv() else { return };
+                held.push_back(first);
+            }
+            let due = free_at.max(held[0].at + hold);
+            self.gather(&mut held, due);
+            if send(peer, runtime, next(&mut held, missed.take())).is_err() {
+                return;
+            }
+            free_at = Instant::now() + interval;
+        }
+    }
+
+    /// Adds to `held` what arrives until `due`.
+    fn gather(&self, held: &mut VecDeque<Held>, due: Instant) {
+        let left = || due.saturating_duration_since(Instant::now());
+        while let Ok(push) = self.0.recv_timeout(left()) {
+            held.push_back(push);
+        }
+    }
+}
+
+/// Delivers one push. A delivered push is not acknowledged, so an `Ok` does not mean it was read.
+fn send(peer: &Peer<RoleServer>, runtime: &Handle, push: Push) -> Result<(), ServiceError> {
+    let notification = CustomNotification::new(
+        "notifications/claude/channel",
+        Some(json!({"content": push.content, "meta": push.meta})),
+    );
+    runtime.block_on(peer.send_notification(ServerNotification::CustomNotification(notification)))
+}
+
+/// The hold and the interval to send at.
+fn pace() -> (Duration, Duration) {
+    std::env::var(TEST_PACE)
+        .ok()
+        .and_then(|pace| {
+            let (hold, interval) = pace.split_once(',')?;
+            let millis = |text: &str| text.parse().ok().map(Duration::from_millis);
+            Some((millis(hold)?, millis(interval)?))
+        })
+        .unwrap_or((HOLD, INTERVAL))
+}
+
+/// Takes from the front of `held`, which is not empty, what goes in the next push, and ends it with
+/// the `missed` line, if any. Its last line is an id of its own, so two pushes that say the same
+/// are never dropped as one.
+fn next(held: &mut VecDeque<Held>, missed: Option<String>) -> Push {
+    let id = ulid::Ulid::generate().to_string();
+    let missed = missed.map_or(String::new(), |line| format!("\n{line}\n"));
+    let ending = format!("{missed}\n(loom push {id})\n");
+    let count = fitting(held, &id, MERGED_MAX - ending.chars().count());
+    let mut taken: Vec<Push> = held.drain(..count).map(|held| held.push).collect();
+    let mut push = if count == 1 {
+        taken.remove(0)
+    } else {
+        merged(&taken, &id)
+    };
+    push.content = ended(&push.content) + &ending;
+    push
+}
+
+/// How many of the first `held` pushes fit in a merged push of `room` characters, and at least one.
+fn fitting(held: &VecDeque<Held>, id: &str, room: usize) -> usize {
+    let most = held.len();
+    let mut size = intro(most, id).chars().count();
+    let fit = held.iter().enumerate().take_while(|(i, held)| {
+        size += part(&held.push, id, i + 1, most).chars().count();
+        size <= room
+    });
+    fit.count().max(1)
+}
+
+/// One push that says everything `pushes` say, in order.
+fn merged(pushes: &[Push], id: &str) -> Push {
+    let count = pushes.len();
+    let parts = pushes.iter().enumerate();
+    let parts: String = parts
+        .map(|(i, push)| part(push, id, i + 1, count))
+        .collect();
+    Push {
+        content: intro(count, id) + &parts,
+        meta: json!({"kind": "batch", "count": count.to_string()}),
+    }
+}
+
+fn intro(count: usize, id: &str) -> String {
+    format!(
+        "{count} loom pushes in one, oldest first. Each starts at a line with {id}, its number \
+         and its attributes.\n"
+    )
+}
+
+/// One push of a merged one, under a header with its `meta`. The header carries the merged push's
+/// `id`, which text somebody else wrote cannot hold, so no text can pose as another part.
+fn part(push: &Push, id: &str, number: usize, count: usize) -> String {
+    let content = ended(&push.content);
+    format!("\n--- {id} {number}/{count} {}\n{content}", push.meta)
+}
+
+/// `text` ending in a newline.
+fn ended(text: &str) -> String {
+    let newline = if text.ends_with('\n') { "" } else { "\n" };
+    format!("{text}{newline}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn held(contents: &[String]) -> VecDeque<Held> {
+        let hold = |(i, content): (usize, &String)| Held {
+            at: Instant::now(),
+            push: Push {
+                content: content.clone(),
+                meta: json!({"id": i.to_string()}),
+            },
+        };
+        contents.iter().enumerate().map(hold).collect()
+    }
+
+    #[test]
+    fn push_merged_holds_each_text_whole_under_its_meta() {
+        let mut held = held(&["One\n\nmore".to_owned(), "Two\n".to_owned()]);
+
+        let push = next(&mut held, None);
+
+        let (_, id) = push.content.trim_end().rsplit_once(' ').unwrap();
+        let id = id.trim_end_matches(')');
+        assert_eq!(
+            push.content,
+            format!(
+                "2 loom pushes in one, oldest first. Each starts at a line with {id}, its number \
+                 and its attributes.\n\
+                 \n--- {id} 1/2 {{\"id\":\"0\"}}\nOne\n\nmore\n\
+                 \n--- {id} 2/2 {{\"id\":\"1\"}}\nTwo\n\
+                 \n(loom push {id})\n"
+            )
+        );
+        assert_eq!(push.meta, json!({"kind": "batch", "count": "2"}));
+    }
+
+    #[test]
+    fn push_merged_stops_at_the_most_it_may_hold_and_leaves_the_rest() {
+        let mut held = held(&["é".repeat(6_000), "b".repeat(6_000), "c".repeat(6_000)]);
+
+        let first = next(&mut held, None);
+        let second = next(&mut held, None);
+
+        assert_eq!(first.meta["count"], "2");
+        assert!(first.content.contains(&"b".repeat(6_000)));
+        assert!(first.content.chars().count() <= MERGED_MAX);
+        assert_eq!(second.meta["id"], "2");
+        assert!(second.content.contains(&"c".repeat(6_000)));
+    }
+
+    #[test]
+    fn push_over_the_most_goes_alone_and_whole() {
+        let long = "a".repeat(MERGED_MAX + 1);
+        let mut held = held(&[long.clone(), "b".to_owned()]);
+
+        let first = next(&mut held, None);
+
+        assert!(first.content.starts_with(&long));
+        assert_eq!(first.meta["id"], "0");
+        assert_eq!(held.len(), 1);
+    }
+
+    #[test]
+    fn push_ends_with_what_was_missed_from_the_first_gap_to_the_last() {
+        let at = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+        let missed = Missed::default();
+        missed.add(at(60), at(65));
+        missed.add(at(0), at(5));
+
+        let push = next(&mut held(&["Review note".to_owned()]), missed.take());
+
+        let (_, ending) = push.content.split_once("Review note\n\n").unwrap();
+        assert!(ending.starts_with(
+            "Loom could not reach loomd from 1970-01-01T00:00:00Z to 1970-01-01T00:01:05Z: \
+             changes and review notes in between may have been missed"
+        ));
+        assert_eq!(missed.take(), None);
+    }
+}

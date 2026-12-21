@@ -52,6 +52,9 @@ announces a file saved outside it, such as one edited in Neovim.
 [GitHub source](sources/github/README.md) when `sources/github/github.env` exists. It runs
 `scripts/install`, which also works without mise. To install a part by hand, follow its README.
 
+[Stopping loomd](systemd/README.md#stopping-loomd) means stopping its socket unit too, since any
+open session reconnects and so starts it again.
+
 ## Checking it end to end
 
 1. Install as above. The socket is listening, and the first `loom` command starts `loomd.service`:

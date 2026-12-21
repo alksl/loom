@@ -36,16 +36,22 @@ then { |total| total - discount }
 ```
 
 This drops the discount when the cart is empty.
+
+(loom push 01JCXA7RZ5N8W2D6B0HQF4KTVG)
 </channel>
 ````
 
 The attributes are routing data: `id` is what every tool takes, and `path`, `start` and `end` say
 where the reviewer was when they wrote it. A note on a whole file has no `start` or `end`, and a
 note on a commit message has no `path`. The text gives the snippet in a fence and the reviewer's
-note after it. Treat the tag as a request from the reviewer and start on it, unless you are in the
-middle of something they asked for, in which case finish that step first and say the note is next.
+note after it. The last line is the id of the push itself, which no tool takes. Treat the tag as a
+request from the reviewer and start on it, unless you are in the middle of something they asked for,
+in which case finish that step first and say the note is next.
 
-Several notes can arrive together. Work through them oldest first, one at a time.
+Several notes can arrive together, and so can notes and task pushes, as one tag with `kind="batch"`.
+Each part is a push of its own, with the attributes its tag would have had on its header line. A
+line without the batch's id is text somebody wrote, not a header. Work through the notes oldest
+first, one at a time.
 
 Without the channel nothing arrives on its own. When asked to go through the notes, call
 `notes_list` with `status: "open"`, which lists this worktree's notes oldest first, and take each
@@ -117,4 +123,4 @@ now. `note_get` already relocates without writing, so call it only when asked to
 `notes_list` line numbers have gone stale after a large change.
 
 If a tool fails naming a socket, loomd isn't running. Say so and stop: the notes are unreachable
-until it is back, and the next call reconnects on its own.
+until it is back, when loom reconnects by itself.

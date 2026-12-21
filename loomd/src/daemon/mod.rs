@@ -126,7 +126,8 @@ impl State {
     /// Sends an event to every subscriber whose cwd is inside `worktree`, and to every subscriber
     /// without a cwd. An event without a worktree reaches only the latter.
     fn emit(&mut self, method: &str, worktree: Option<&str>, params: Value) {
-        let line = json!({"jsonrpc": "2.0", "method": method, "params": params}).to_string();
+        let event = json!({"jsonrpc": "2.0", "method": method, "params": params, "at": now()});
+        let line = event.to_string();
         let worktree = worktree.map(Path::new);
         self.subscribers
             .retain(|subscriber| match (&subscriber.cwd, worktree) {

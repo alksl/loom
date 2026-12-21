@@ -1106,9 +1106,10 @@ fn plan_unblocked_event_names_the_task_its_plan_repo_and_worktree() {
     let unblocked = events.event();
 
     assert_eq!(changed["method"], "task.changed");
+    assert!(humantime::parse_rfc3339(unblocked["at"].as_str().unwrap()).is_ok());
     assert_eq!(
         unblocked,
-        json!({"jsonrpc": "2.0", "method": "task.unblocked",
+        json!({"jsonrpc": "2.0", "method": "task.unblocked", "at": unblocked["at"],
                "params": {"id": two, "plan": "deps", "repo": "acme/shop", "worktree": null}})
     );
 }

@@ -104,7 +104,29 @@ the unblocks of its unclaimed steps for the rest of the session; `tasks_follow` 
 when the plan has moved on since.
 
 An event matching several followed streams is pushed once. The followed set, notes and tasks alike,
-lives in the `loom mcp` process and ends with the session.
+lives in the `loom mcp` process and ends with the session. `tasks_follow` and `notes_follow` cover
+what happens after them, and fail, following nothing, when loomd cannot be reached.
+
+## Merged pushes
+
+Notes and tasks alike wait 250 ms for others to join them, and after a push the next goes no sooner
+than two seconds later, so a burst costs the session one turn and a long run of changes is slowed
+down, never dropped. A push alone reads as it always does. Several arrive as one, whose attributes
+are `kind="batch"` and `count`, and whose text holds each one's whole text under a header line with
+its number and its attributes as JSON. A merged push stops at 15,000 characters and the rest follows
+in the next; a single longer push goes alone, whole.
+
+Every push ends with a line holding an id of its own, so two that say the same are never taken for
+one. An unfollow does not take back a push already waiting.
+
+## When loomd goes away
+
+`loom mcp` reconnects to loomd by itself, trying again after 100 ms and then at growing intervals
+of up to 5 seconds, for as long as the session lasts. Its follows outlive the connection. What
+changes in between is not pushed later. The session is told once, on its next push or its next tool
+result, from when to when it may have missed changes: as a line before the push's id, or as a second
+text block after the tool's own JSON. A call in flight when the connection drops fails and is not
+repeated, since loomd may have done it.
 
 ## Goals
 

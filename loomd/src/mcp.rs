@@ -2,40 +2,44 @@
 //!
 //! It keeps no state beyond its loomd connection, the name it claims tasks as, where its cwd is,
 //! and what the session follows. Tools forward to protocol methods. The bridge subscribes to every
-//! event, and pushes as a `notifications/claude/channel` notification each new note in the
-//! session's worktree, one it follows or one a followed plan is worked in, and each task event in a
-//! task stream it follows. When loomd is down, tools fail naming the socket and the next call
-//! reconnects.
+//! event, and pushes each new note in the session's worktree, one it follows or one a followed plan
+//! is worked in, and each task event in a task stream it follows, all through [`crate::push`]. When
+//! loomd is down, tools fail naming the socket, and the
+//! bridge goes on trying to reconnect.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, mpsc};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
+use std::time::{Duration, Instant, SystemTime};
 
 use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, ContentBlock, CustomNotification, Implementation, ProtocolVersion,
-    ServerCapabilities, ServerConfig, ServerNotification,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    ProtocolVersion, ServerCapabilities, ServerConfig,
 };
-use rmcp::service::{Peer, RoleServer};
+use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ErrorData, ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::anchor;
-use crate::client::Client;
+use crate::client::{self, Client};
 use crate::daemon::repo;
 use crate::note::Anchor;
 use crate::paths;
+use crate::push::{self, Missed, Outbox, Push};
 
 /// Serves MCP on stdin and stdout until the client goes away.
 pub fn run(socket: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Runtime::new()?;
     let cwd = std::env::current_dir()?;
     let place = Place::of(&cwd);
+    let (pushes, queue) = push::outbox();
     let bridge = Bridge {
         inner: Arc::new(Inner {
             socket: paths::socket(socket).map_err(|e| e.to_string()),
@@ -43,29 +47,30 @@ pub fn run(socket: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
             place,
             cwd,
             followed: Arc::new(Mutex::new(Follows::default())),
-            conn: Mutex::new(None),
+            conn: Arc::default(),
             goal_blocked: Mutex::new(None),
             wakes: Arc::default(),
             engaged: Mutex::default(),
-            peer: OnceLock::new(),
-            runtime: runtime.handle().clone(),
+            pushes,
+            missed: Missed::default(),
         }),
         tool_router: Bridge::tool_router(),
     };
     // Subscribe before the handshake, so a note added just after it is not missed. A failure is
     // reported by the first tool call instead.
-    let _ = bridge.inner.client();
+    let _ = bridge.inner.link();
     let served = runtime.block_on(async {
         // Installed before the handshake, so a client that stops the server with SIGINT or
         // SIGTERM instead of closing stdin still gets its claims released.
         let mut interrupt = signal(SignalKind::interrupt())?;
         let mut terminate = signal(SignalKind::terminate())?;
         let service = bridge.clone().serve(rmcp::transport::stdio()).await?;
-        let _ = bridge.inner.peer.set(service.peer().clone());
-        let current = lock(&bridge.inner.conn).clone();
-        if let Some(client) = current {
-            bridge.inner.forward(&client);
-        }
+        let peer = service.peer().clone();
+        let handle = runtime.handle().clone();
+        let missed = bridge.inner.missed.clone();
+        std::thread::spawn(move || queue.send_all(&missed, &peer, &handle));
+        let inner = Arc::clone(&bridge.inner);
+        std::thread::spawn(move || stay_connected(&inner));
         tokio::select! {
             waited = service.waiting() => { waited?; }
             _ = interrupt.recv() => {}
@@ -78,6 +83,25 @@ pub fn run(socket: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
     // it.
     runtime.shutdown_background();
     served
+}
+
+/// How long the bridge waits before it first reconnects to loomd, doubling after each failure up to
+/// [`RETRY_MOST`].
+const RETRY_FIRST: Duration = Duration::from_millis(100);
+const RETRY_MOST: Duration = Duration::from_secs(5);
+
+/// Reconnects each time the connection to loomd is lost, or was never made, for as long as the
+/// session lasts, so an idle session goes on hearing what it follows.
+fn stay_connected(inner: &Inner) {
+    let mut wait = RETRY_FIRST;
+    loop {
+        inner.wait_disconnected();
+        std::thread::sleep(wait);
+        wait = match inner.link() {
+            Ok(_) => RETRY_FIRST,
+            Err(_) => (wait * 2).min(RETRY_MOST),
+        };
+    }
 }
 
 /// `claude-<a fresh ULID>@<the cwd's worktree top>`, the `by` of this session's claims.
@@ -157,7 +181,7 @@ struct Inner {
     session: String,
     place: Place,
     followed: Arc<Mutex<Follows>>,
-    conn: Mutex<Option<Arc<Client>>>,
+    conn: Arc<Mutex<Conn>>,
     /// The claimed and ready steps `plan_goal_check` last blocked the session on.
     goal_blocked: Mutex<Option<Vec<String>>>,
     /// Counts loomd's events, so `tasks_wait` re-checks only when something happened.
@@ -165,9 +189,9 @@ struct Inner {
     /// The plans this session read or waited on, which the goal check may hold it for until it
     /// unfollows them.
     engaged: Mutex<Engaged>,
-    /// Set once the MCP handshake is done; events are forwarded only after that.
-    peer: OnceLock<Peer<RoleServer>>,
-    runtime: tokio::runtime::Handle,
+    /// Outlives any connection to loomd, and takes pushes from before the MCP handshake is done.
+    pushes: Outbox,
+    missed: Missed,
 }
 
 /// The plans a session has engaged with without claiming in them.
@@ -177,6 +201,86 @@ struct Engaged {
     /// A `tasks_wait` without a plan engages every in-progress plan naming the session's repo.
     repo: bool,
 }
+
+/// The bridge's connection to loomd, or since when it has none.
+#[derive(Default)]
+struct Conn {
+    link: Option<Link>,
+    /// When the connection was lost, or first could not be made, until there is one again.
+    lost: Option<SystemTime>,
+}
+
+impl Conn {
+    fn open(&self) -> Option<&Link> {
+        self.link.as_ref().filter(|link| !link.client.is_closed())
+    }
+
+    /// Has the session told of changes since `from`: at once when connected again, else as part of
+    /// the gap that is still open.
+    fn miss_since(&mut self, from: SystemTime, missed: &Missed) {
+        if self.open().is_some() {
+            missed.add(from, SystemTime::now());
+        } else {
+            self.lost = Some(self.lost.map_or(from, |lost| lost.min(from)));
+        }
+    }
+}
+
+/// What the bridge asks loomd while it handles an event.
+struct Lookups {
+    /// Weak, so a connection loomd has dropped is not kept open by its own reader.
+    client: Weak<Client>,
+    /// Whether one failed because the connection was gone.
+    failed: Cell<bool>,
+}
+
+impl Lookups {
+    /// loomd's answer, or `None` when it has none to give, as for a task that is gone, or cannot be
+    /// reached, which sets `failed`.
+    fn call(&self, method: &str, params: Value) -> Option<Value> {
+        let client = self.client.upgrade();
+        match client.map(|client| client.call(method, params)) {
+            Some(Ok(answer)) => Some(answer),
+            Some(Err(client::Error::Rpc { .. })) => None,
+            Some(Err(_)) | None => {
+                self.failed.set(true);
+                None
+            }
+        }
+    }
+}
+
+/// One connection to loomd, with how far the bridge has come in its events.
+#[derive(Clone)]
+struct Link {
+    client: Arc<Client>,
+    handled: Arc<Handled>,
+}
+
+/// How many of a connection's events the bridge has handled.
+#[derive(Default)]
+struct Handled {
+    count: Mutex<u64>,
+    moved: Condvar,
+}
+
+impl Handled {
+    fn one_more(&self) {
+        *lock(&self.count) += 1;
+        self.moved.notify_all();
+    }
+
+    /// Waits until `count` events are handled, and says whether they were within `wait`.
+    fn reached(&self, count: u64, wait: Duration) -> bool {
+        let waited = self
+            .moved
+            .wait_timeout_while(lock(&self.count), wait, |handled| *handled < count);
+        *waited.unwrap_or_else(|poisoned| poisoned.into_inner()).0 >= count
+    }
+}
+
+/// How long a follow waits for the events from before it to be handled.
+const FOLLOW_WAIT: Duration = Duration::from_secs(5);
 
 /// What the session is pushed besides its own worktree's new notes.
 #[derive(Default)]
@@ -234,74 +338,124 @@ impl Follows {
 
 impl Inner {
     /// The open connection to loomd, subscribed to every note, connecting if there is none.
-    fn client(&self) -> Result<Arc<Client>, String> {
+    fn link(&self) -> Result<Link, String> {
         let mut conn = lock(&self.conn);
-        if let Some(client) = conn.as_ref().filter(|c| !c.is_closed()) {
-            return Ok(Arc::clone(client));
+        if let Some(link) = conn.open() {
+            return Ok(link.clone());
         }
+        if let Some(closed) = conn.link.take().and_then(|link| link.client.closed_at()) {
+            conn.lost.get_or_insert(closed);
+        }
+        let link = self.connect().inspect_err(|_| {
+            conn.lost.get_or_insert_with(SystemTime::now);
+        })?;
+        if let Some(lost) = conn.lost.take() {
+            self.missed.add(lost, SystemTime::now());
+        }
+        self.forward(&link);
+        conn.link = Some(link.clone());
+        // What tasks_wait waits for may have happened while nobody listened.
+        self.wake();
+        Ok(link)
+    }
+
+    /// A new connection to loomd, subscribed to every event.
+    fn connect(&self) -> Result<Link, String> {
         let socket = self.socket.as_ref().map_err(Clone::clone)?;
         let client = Arc::new(Client::connect(socket).map_err(|e| e.to_string())?);
         client
             .call("subscribe", json!({}))
             .map_err(|e| e.to_string())?;
-        self.forward(&client);
-        *conn = Some(Arc::clone(&client));
-        Ok(client)
+        Ok(Link {
+            client,
+            handled: Arc::default(),
+        })
+    }
+
+    /// Waits until there is no open connection to loomd. Holds no lock while it waits.
+    fn wait_disconnected(&self) {
+        let link = lock(&self.conn).link.clone();
+        if let Some(link) = link {
+            link.client.wait_closed();
+        }
+    }
+
+    /// Has a `tasks_wait` look again.
+    fn wake(&self) {
+        *lock(&self.wakes.0) += 1;
+        self.wakes.1.notify_all();
     }
 
     fn call(&self, method: &str, params: Value) -> Result<Value, String> {
-        self.client()?
+        self.link()?
+            .client
             .call(method, params)
             .map_err(|e| e.to_string())
     }
 
-    /// Turns `client`'s events into channel notifications, once there is a peer: new notes in the
-    /// cwd's worktree, a followed one or a followed plan's, and events in a followed task stream.
-    fn forward(&self, client: &Arc<Client>) {
-        let Some(peer) = self.peer.get().cloned() else {
+    /// Records a follow once loomd has answered and every event from before that is handled, so
+    /// the follow covers only what happens after it. Fails, recording nothing, when loomd cannot
+    /// be reached.
+    fn follow(&self, record: impl FnOnce(&mut Follows) -> Value) -> Result<Value, String> {
+        let link = self.link()?;
+        link.client
+            .call("subscribe", json!({}))
+            .map_err(|e| e.to_string())?;
+        if !link.handled.reached(link.client.queued(), FOLLOW_WAIT) {
+            return Err("Not followed: loomd is slow to answer. Try again.".to_owned());
+        }
+        Ok(record(&mut lock(&self.followed)))
+    }
+
+    /// Turns `link`'s events into pushes: new notes in the cwd's worktree, a followed one or a
+    /// followed plan's, and events in a followed task stream.
+    fn forward(&self, link: &Link) {
+        let Some(events) = link.client.events() else {
             return;
         };
-        let Some(events) = client.events() else {
-            return;
-        };
-        let runtime = self.runtime.clone();
+        let pushes = self.pushes.clone();
         let cwd = self.cwd.clone();
         let followed = Arc::clone(&self.followed);
         let session = self.session.clone();
         let wakes = Arc::clone(&self.wakes);
-        // Weak, so a connection loomd has dropped is not kept open by its own reader.
-        let client = Arc::downgrade(client);
+        let conn = Arc::clone(&self.conn);
+        let missed = self.missed.clone();
+        let loomd = Lookups {
+            client: Arc::downgrade(&link.client),
+            failed: Cell::new(false),
+        };
+        let handled = Arc::clone(&link.handled);
         std::thread::spawn(move || {
             // The task the previous event pushed as added, whose own needs_triage follows it.
             let mut announced: Option<Value> = None;
             for event in events {
+                let at = Instant::now();
                 *lock(&wakes.0) += 1;
                 wakes.1.notify_all();
                 let previous = announced.take();
                 let pushed = match event["method"].as_str() {
-                    Some("note.added") => note_push(&event["params"], &cwd, &followed, &client)
+                    Some("note.added") => note_push(&event["params"], &cwd, &followed, &loomd)
                         .into_iter()
                         .collect(),
                     Some("plan.changed") => plan_pushes(&event["params"], &followed, &session),
                     Some("plan.commented") => plan_commented_push(&event["params"], &followed)
                         .into_iter()
                         .collect(),
-                    _ => task_push(&event, &followed, &client, previous.as_ref())
+                    _ => task_push(&event, &followed, &loomd, previous.as_ref())
                         .into_iter()
                         .collect::<Vec<_>>(),
                 };
                 if !pushed.is_empty() && event["method"] == "task.added" {
                     announced = Some(event["params"]["id"].clone());
                 }
-                for pushed in pushed {
-                    let notification = ServerNotification::CustomNotification(pushed);
-                    if runtime
-                        .block_on(peer.send_notification(notification))
-                        .is_err()
-                    {
-                        return;
-                    }
+                // Before the push goes, so one sent incomplete says so itself where it can.
+                if loomd.failed.take() {
+                    lock(&conn).miss_since(sent_at(&event), &missed);
                 }
+                for pushed in pushed {
+                    pushes.leave(at, pushed);
+                }
+                handled.one_more();
             }
         });
     }
@@ -327,24 +481,25 @@ impl Inner {
     }
 }
 
-/// The one channel notification for a new note, when it is in the cwd's worktree, a followed one,
-/// or one that an open or doing step of a followed plan points at. It names every such step.
-fn note_push(
-    note: &Value,
-    cwd: &Path,
-    followed: &Mutex<Follows>,
-    client: &Weak<Client>,
-) -> Option<CustomNotification> {
+/// When loomd sent `event`, or now for one that does not say.
+fn sent_at(event: &Value) -> SystemTime {
+    let at = event["at"].as_str().unwrap_or_default();
+    humantime::parse_rfc3339(at).unwrap_or_else(|_| SystemTime::now())
+}
+
+/// The one push for a new note, when it is in the cwd's worktree, a followed one, or one that an
+/// open or doing step of a followed plan points at. It names every such step.
+fn note_push(note: &Value, cwd: &Path, followed: &Mutex<Follows>, loomd: &Lookups) -> Option<Push> {
     let worktree = Path::new(note["repo"]["worktree"].as_str().unwrap_or_default());
     let (follows_worktree, plans) = {
         let followed = lock(followed);
         (followed.worktrees.contains(worktree), followed.plans())
     };
-    let steps = steps_at(worktree, &plans, client);
+    let steps = steps_at(worktree, &plans, loomd);
     if cwd.starts_with(worktree) {
-        Some(channel(note, None, &steps))
+        Some(noted_push(note, None, &steps))
     } else if follows_worktree || !steps.is_empty() {
-        Some(channel(note, Some(worktree), &steps))
+        Some(noted_push(note, Some(worktree), &steps))
     } else {
         None
     }
@@ -352,17 +507,12 @@ fn note_push(
 
 /// The open and doing steps of `plans` that point at `worktree`, as loomd has them now. None when
 /// loomd cannot say.
-fn steps_at(worktree: &Path, plans: &BTreeSet<String>, client: &Weak<Client>) -> Vec<Value> {
+fn steps_at(worktree: &Path, plans: &BTreeSet<String>, loomd: &Lookups) -> Vec<Value> {
     if plans.is_empty() {
         return vec![];
     }
-    let found = client
-        .upgrade()
-        .and_then(|client| {
-            client
-                .call("worktree.get", json!({"worktree": worktree}))
-                .ok()
-        })
+    let found = loomd
+        .call("worktree.get", json!({"worktree": worktree}))
         .unwrap_or_default();
     found["tasks"]
         .as_array()
@@ -378,20 +528,20 @@ fn steps_at(worktree: &Path, plans: &BTreeSet<String>, client: &Weak<Client>) ->
         .collect()
 }
 
-/// The channel notification for a task or plan event in a stream the session follows: a task
-/// that needs triage, a task added or triaged into a followed category, a task added to a followed
-/// repo, a change to its claim or documents or a request on it, a change to a step of a followed
-/// plan, or a task becoming unblocked. An event matching several streams is pushed once, and a
-/// task's needs_triage is not pushed right after its `announced` add.
+/// The push for a task or plan event in a stream the session follows: a task that needs triage, a
+/// task added or triaged into a followed category, a task added to a followed repo, a change to its
+/// claim or documents or a request on it, a change to a step of a followed plan, or a task becoming
+/// unblocked. An event matching several streams is pushed once, and a task's needs_triage is not
+/// pushed right after its `announced` add.
 fn task_push(
     event: &Value,
     followed: &Mutex<Follows>,
-    client: &Weak<Client>,
+    loomd: &Lookups,
     announced: Option<&Value>,
-) -> Option<CustomNotification> {
+) -> Option<Push> {
     let params = &event["params"];
     let follows = |stream: Stream| lock(followed).tasks.contains(&stream);
-    let get = |id: &Value| client.upgrade()?.call("task.get", json!({"id": id})).ok();
+    let get = |id: &Value| loomd.call("task.get", json!({"id": id}));
     let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
     match event["method"].as_str()? {
         "task.needs_triage" if follows(Stream::NeedsTriage) && announced != Some(&params["id"]) => {
@@ -401,7 +551,7 @@ fn task_push(
                 describe(params)
             );
             let meta = json!({"kind": "task", "event": "needs_triage", "id": params["id"]});
-            Some(push(content, meta))
+            Some(Push { content, meta })
         }
         "task.added" => {
             if let Some(repo) = params["repo"].as_str()
@@ -417,7 +567,10 @@ fn task_push(
                     meta["needs_triage"] = json!("true");
                     heading += ", which needs triage";
                 }
-                return Some(push(format!("{heading}: {}", describe(params)), meta));
+                return Some(Push {
+                    content: format!("{heading}: {}", describe(params)),
+                    meta,
+                });
             }
             let category = params["category"].as_str()?;
             if !follows(Stream::Category(category.to_owned())) {
@@ -430,7 +583,7 @@ fn task_push(
             );
             let meta = json!({"kind": "task", "event": "added", "id": params["id"],
                               "category": category});
-            Some(push(content, meta))
+            Some(Push { content, meta })
         }
         "task.requested" => {
             let repo = params["repo"].as_str()?;
@@ -506,7 +659,7 @@ fn task_push(
             );
             let meta = json!({"kind": "task", "event": "changed", "id": task["id"],
                               "category": category});
-            Some(push(content, meta))
+            Some(Push { content, meta })
         }
         "task.unblocked" => {
             let id = text(&params["id"]);
@@ -531,14 +684,10 @@ fn task_push(
     }
 }
 
-/// The channel notifications for a `plan.changed` of a plan whose stream or revisions are
-/// followed: its new revision, unless this `session` made it, and, on the plan stream only, a
-/// change to one of its documents and its becoming completable.
-fn plan_pushes(
-    params: &Value,
-    followed: &Mutex<Follows>,
-    session: &str,
-) -> Vec<CustomNotification> {
+/// The pushes for a `plan.changed` of a plan whose stream or revisions are followed: its new
+/// revision, unless this `session` made it, and, on the plan stream only, a change to one of its
+/// documents and its becoming completable.
+fn plan_pushes(params: &Value, followed: &Mutex<Follows>, session: &str) -> Vec<Push> {
     let Some(slug) = params["slug"].as_str() else {
         return vec![];
     };
@@ -575,13 +724,13 @@ fn plan_pushes(
              plan_complete, then archive it into a doc with plan_archive.\n"
         );
         let meta = json!({"kind": "plan", "event": "completable", "slug": slug});
-        pushes.push(push(content, meta));
+        pushes.push(Push { content, meta });
     }
     pushes
 }
 
-/// The channel notification for a comment on a document of a plan whose stream is followed.
-fn plan_commented_push(params: &Value, followed: &Mutex<Follows>) -> Option<CustomNotification> {
+/// The push for a comment on a document of a plan whose stream is followed.
+fn plan_commented_push(params: &Value, followed: &Mutex<Follows>) -> Option<Push> {
     let slug = params["slug"].as_str()?;
     let stream = Stream::Plan(slug.to_owned());
     lock(followed).tasks.contains(&stream).then(|| {
@@ -602,14 +751,14 @@ fn document(changed: &str) -> Option<&str> {
 }
 
 /// A change to the document `name` of the plan `slug`, which its event names as `changed`.
-fn plan_document_push(slug: &str, changed: &str, name: &str) -> CustomNotification {
+fn plan_document_push(slug: &str, changed: &str, name: &str) -> Push {
     let content = format!("Plan {slug}: its document {name} changed. Read it with document_get.\n");
     let meta = json!({"kind": "plan", "event": "changed", "slug": slug, "changed": changed});
-    push(content, meta)
+    Push { content, meta }
 }
 
 /// A new revision of the plan `slug`, naming what the `changed` fields amount to.
-fn revised_push(slug: &str, revision: &Value, changed: &[&str]) -> CustomNotification {
+fn revised_push(slug: &str, revision: &Value, changed: &[&str]) -> Push {
     let mut what = Vec::new();
     if ["title", "body", "repos", "doc"]
         .iter()
@@ -630,7 +779,7 @@ fn revised_push(slug: &str, revision: &Value, changed: &[&str]) -> CustomNotific
     );
     let meta = json!({"kind": "plan", "event": "revised", "slug": slug,
                       "revision": revision.to_string()});
-    push(content, meta)
+    Push { content, meta }
 }
 
 /// A change to a task in a followed stream, introduced by `what`: where it stands now, and what
@@ -642,7 +791,7 @@ fn change_push(
     changed: &[&str],
     task: Option<&Value>,
     mut meta: Value,
-) -> CustomNotification {
+) -> Push {
     let id = params["id"].as_str().unwrap_or_default();
     let status = params["status"].as_str().unwrap_or_default();
     let mut content = what;
@@ -677,16 +826,11 @@ fn change_push(
     meta["id"] = json!(id);
     meta["status"] = json!(status);
     meta["changed"] = json!(changed.join(","));
-    push(content, meta)
+    Push { content, meta }
 }
 
 /// A task whose last open blocker just closed, introduced by `what`, so the session can claim it.
-fn unblocked_push(
-    id: &str,
-    what: String,
-    task: Option<&Value>,
-    mut meta: Value,
-) -> CustomNotification {
+fn unblocked_push(id: &str, what: String, task: Option<&Value>, mut meta: Value) -> Push {
     let mut content = what;
     if let Some(title) = task.and_then(|task| task["title"].as_str()) {
         content += &format!(", \"{title}\",");
@@ -699,11 +843,11 @@ fn unblocked_push(
     meta["kind"] = json!("task");
     meta["event"] = json!("unblocked");
     meta["id"] = json!(id);
-    push(content, meta)
+    Push { content, meta }
 }
 
 /// A request on `task`, a task of the followed `repo`: who asks and what, then the task.
-fn requested_push(task: &Value, repo: &str) -> CustomNotification {
+fn requested_push(task: &Value, repo: &str) -> Push {
     let id = task["id"].as_str().unwrap_or_default();
     let request = &task["request"];
     let by = request["by"].as_str().unwrap_or("unknown");
@@ -714,14 +858,15 @@ fn requested_push(task: &Value, repo: &str) -> CustomNotification {
     }
     content += &format!("\n{}", describe(task));
     let meta = json!({"kind": "task", "event": "requested", "id": id, "repo": repo});
-    push(content, meta)
+    Push { content, meta }
 }
 
 /// A comment on a document of `owner`, a Task or Plan introduced by `what`: who wrote it, the lines
 /// and their text, then the comment. `meta` names the owner and the stream it came by.
-fn commented_push(owner: &Value, what: String, mut meta: Value) -> CustomNotification {
+fn commented_push(owner: &Value, what: String, mut meta: Value) -> Push {
     let title = owner["title"].as_str().unwrap_or_default();
     let comment = &owner["comment"];
+    let id = comment["id"].as_str().unwrap_or_default();
     let by = comment["by"].as_str().unwrap_or("unknown");
     let (start, end) = (&comment["start"], &comment["end"]);
     let on = match comment["document"].as_str() {
@@ -729,7 +874,8 @@ fn commented_push(owner: &Value, what: String, mut meta: Value) -> CustomNotific
         None => "research".to_owned(),
     };
     let mut content = format!(
-        "{what}, \"{title}\", has a comment from {by} on lines {start}-{end} of its {on}:\n\n"
+        "{what}, \"{title}\", has a comment, {id}, from {by} on lines {start}-{end} of its \
+         {on}:\n\n"
     );
     for line in comment["snippet"].as_str().unwrap_or_default().lines() {
         content += &format!("> {line}\n");
@@ -740,7 +886,7 @@ fn commented_push(owner: &Value, what: String, mut meta: Value) -> CustomNotific
     if let Some(name) = comment["document"].as_str() {
         meta["document"] = json!(name);
     }
-    push(content, meta)
+    Push { content, meta }
 }
 
 /// A task's title, then where it came from and how it is triaged, then its body when known.
@@ -772,13 +918,6 @@ fn describe(task: &Value) -> String {
         out += &format!("\n{body}");
     }
     out
-}
-
-fn push(content: String, meta: Value) -> CustomNotification {
-    CustomNotification::new(
-        "notifications/claude/channel",
-        Some(json!({"content": content, "meta": meta})),
-    )
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -1298,9 +1437,10 @@ impl Bridge {
                     format!("{dir} is not in a git worktree: {e}")
                 })?
                 .worktree;
-            let mut followed = lock(&inner.followed);
-            followed.worktrees.insert(worktree);
-            Ok(json!(followed.worktrees))
+            inner.follow(|followed| {
+                followed.worktrees.insert(worktree);
+                json!(followed.worktrees)
+            })
         })
         .await
     }
@@ -1388,9 +1528,10 @@ impl Bridge {
     async fn tasks_follow(&self, Parameters(args): Parameters<TasksFollowArgs>) -> ToolResult {
         self.blocking(move |inner| {
             let streams = args.streams(inner.place.repo.as_deref())?;
-            let mut followed = lock(&inner.followed);
-            followed.tasks.extend(streams);
-            Ok(followed.tasks_json())
+            inner.follow(|followed| {
+                followed.tasks.extend(streams);
+                followed.tasks_json()
+            })
         })
         .await
     }
@@ -1952,13 +2093,13 @@ const PLANS_SHOWN: usize = 10;
 
 /// The open plans and known repos, or nothing when loomd is not connected or slow to answer.
 fn known_context(inner: &Arc<Inner>) -> String {
-    let Some(client) = lock(&inner.conn).clone().filter(|c| !c.is_closed()) else {
+    let Some(link) = lock(&inner.conn).open().cloned() else {
         return String::new();
     };
     let repo = inner.place.repo.clone();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(context(&client, repo.as_deref()));
+        let _ = tx.send(context(&link.client, repo.as_deref()));
     });
     rx.recv_timeout(CONTEXT_WAIT).unwrap_or_default()
 }
@@ -2040,6 +2181,28 @@ fn quote(text: &str) -> String {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Bridge {
+    /// Runs a tool, and tells the session what it missed, when it has not been told, in a second
+    /// text block, which leaves the first one JSON. A result the session does not read tells
+    /// nothing: one of a cancelled call, or the goal check's, which the Stop hook reads.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let cancelled = context.ct.clone();
+        let for_session = request.name != "plan_goal_check";
+        let call = ToolCallContext::new(self, request, context);
+        let mut response = self.tool_router.call(call).await?;
+        if for_session
+            && !cancelled.is_cancelled()
+            && let CallToolResponse::Complete(result) = &mut response
+        {
+            let missed = self.inner.missed.take().map(ContentBlock::text);
+            result.content.extend(missed);
+        }
+        Ok(response)
+    }
+
     fn get_info(&self) -> ServerConfig {
         let mut experimental = rmcp::model::ExperimentalCapabilities::new();
         experimental.insert("claude/channel".to_owned(), Default::default());
@@ -2103,11 +2266,11 @@ fn repo_slug(entry: &Value) -> Option<&str> {
         .to_str()
 }
 
-/// The channel notification for a newly added note: the note as a reader wants it, with the
-/// fields a client needs to find it again in `meta`. Meta keys are snake_case, and values strings.
+/// The push for a newly added note: the note as a reader wants it, with the fields a client needs
+/// to find it again in `meta`.
 /// `from` is the worktree the note is in, or `None` for the session's own, and `steps` are the
 /// steps of followed plans that point there.
-fn channel(note: &Value, from: Option<&Path>, steps: &[Value]) -> CustomNotification {
+fn noted_push(note: &Value, from: Option<&Path>, steps: &[Value]) -> Push {
     let anchor = &note["anchor"];
     let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
     let mut meta = json!({"id": note["id"]});
@@ -2169,7 +2332,7 @@ fn channel(note: &Value, from: Option<&Path>, steps: &[Value]) -> CustomNotifica
         content += "```\n";
     }
     content += &format!("\n{}", text(&note["body"]));
-    push(content, meta)
+    Push { content, meta }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

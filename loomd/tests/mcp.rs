@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 const WAIT: Duration = Duration::from_secs(5);
-/// Long enough for a stray notification to arrive if the bridge were going to send one.
+/// How long a bridge holds a push, and then waits between two, in milliseconds.
+const PACE: &str = "50,100";
+/// Long enough for a stray notification to arrive if the bridge were going to send one, so it has
+/// to stay well above both numbers in [`PACE`].
 const QUIET: Duration = Duration::from_millis(400);
 const CART: &str = "class Cart\n  def total\n    items.sum(&:price)\n  end\nend\n";
 
@@ -78,12 +81,24 @@ impl Bridge {
         bridge
     }
 
+    /// Started with its pushes at `pace`, or at the pace sessions get when that is `None`.
+    fn start_at_pace(dir: &Path, cwd: &Path, pace: Option<&str>) -> Bridge {
+        let mut bridge = Bridge::spawn_at_pace(dir, cwd, pace);
+        bridge.initialize("2025-06-18");
+        bridge
+    }
+
     /// Spawned, with no handshake yet.
     fn spawn(dir: &Path, cwd: &Path) -> Bridge {
+        Bridge::spawn_at_pace(dir, cwd, Some(PACE))
+    }
+
+    fn spawn_at_pace(dir: &Path, cwd: &Path, pace: Option<&str>) -> Bridge {
         let mut child = Command::new(env!("CARGO_BIN_EXE_loom"))
             .arg("mcp")
             .current_dir(cwd)
             .env("LOOM_SOCKET", dir.join("loomd.sock"))
+            .envs(pace.map(|pace| ("LOOM_TEST_PUSH_PACE", pace)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -140,9 +155,19 @@ impl Bridge {
 
     /// The response to a request, failing on any notification that arrives first.
     fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send_request(method, params);
+        self.response(id)
+    }
+
+    /// Sends a request without waiting for its response, and returns its id.
+    fn send_request(&mut self, method: &str, params: Value) -> Value {
         self.next_id += 1;
         let id = json!(self.next_id);
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        id
+    }
+
+    fn response(&mut self, id: Value) -> Value {
         let message = self.lines.recv_timeout(WAIT).expect("no response");
         assert_eq!(message["id"], id, "{message}");
         message
@@ -171,6 +196,16 @@ impl Bridge {
         message
     }
 
+    /// The next `n` pushes, each as its `content` and `meta`, whether they come alone or merged.
+    fn pushes(&mut self, n: usize) -> Vec<Value> {
+        let mut pushes = Vec::new();
+        while pushes.len() < n {
+            pushes.extend(parts(&self.notification()["params"]));
+        }
+        assert_eq!(pushes.len(), n, "{pushes:?}");
+        pushes
+    }
+
     /// Closes stdin, as Claude Code does when the session ends, and waits for a clean exit.
     fn close(&mut self) {
         self.stdin = None;
@@ -179,13 +214,17 @@ impl Bridge {
 
     /// Sends `signal` by name, as Claude Code may stop a server, and waits for a clean exit.
     fn kill(&mut self, signal: &str) {
+        self.signal(signal);
+        self.wait_for_exit();
+    }
+
+    fn signal(&self, signal: &str) {
         let pid = self.child.id().to_string();
         let status = Command::new("kill")
             .args(["-s", signal, &pid])
             .status()
             .unwrap();
         assert!(status.success(), "kill -s {signal} {pid}");
-        self.wait_for_exit();
     }
 
     fn wait_for_exit(&mut self) {
@@ -422,6 +461,113 @@ fn mcp_sends_one_channel_notification_for_a_note_added_in_its_worktree() {
 }
 
 #[test]
+fn mcp_gives_each_push_an_id_of_its_own_in_its_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let ids = started_plan(dir.path(), "cart-fix", json!([{"title": "Code"}]));
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    bridge.ok("tasks_follow", json!({"plan": "cart-fix"}));
+
+    let [first, second] = ["high", "low"].map(|priority| {
+        let change = json!({"id": ids[0], "priority": priority});
+        loomd_call(dir.path(), "task.set", change);
+        bridge.notification()["params"].clone()
+    });
+
+    let [(said, id), (said_again, other_id)] = [&first, &second].map(said_and_id);
+    assert_eq!(said, said_again);
+    assert_eq!(first["meta"], second["meta"]);
+    assert_ne!(id, other_id);
+}
+
+#[test]
+fn mcp_merges_three_changes_made_at_once_into_one_push() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let steps = json!([{"title": "Contract"}, {"title": "Code"}, {"title": "Docs"}]);
+    let ids = started_plan(dir.path(), "cart-fix", steps);
+    let mut bridge = Bridge::start_at_pace(dir.path(), &shop, None);
+    bridge.ok("tasks_follow", json!({"plan": "cart-fix"}));
+
+    let started = Instant::now();
+    for id in &ids {
+        let change = json!({"id": id, "priority": "high"});
+        loomd_call(dir.path(), "task.set", change);
+    }
+    assert!(started.elapsed() < Duration::from_millis(100));
+    let params = bridge.notification()["params"].clone();
+
+    assert_eq!(params["meta"], json!({"kind": "batch", "count": "3"}));
+    let parts = parts(&params);
+    assert_eq!(parts.len(), 3, "{params}");
+    for ((part, id), title) in parts.iter().zip(&ids).zip(["Contract", "Code", "Docs"]) {
+        assert_eq!(
+            part["meta"],
+            json!({"kind": "task", "event": "changed", "id": id, "plan": "cart-fix",
+                   "status": "open", "changed": "priority"})
+        );
+        assert!(part["content"].as_str().unwrap().contains(title), "{part}");
+    }
+}
+
+#[test]
+fn mcp_sends_at_a_bounded_rate_while_changes_keep_coming_and_loses_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let interval = Duration::from_millis(300);
+    let mut bridge = Bridge::start_at_pace(dir.path(), &shop, Some("50,300"));
+
+    let started = Instant::now();
+    let mut added = Vec::new();
+    while started.elapsed() < 3 * interval {
+        added.push(add_cart_note(dir.path(), &shop)["id"].clone());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut heard = Vec::new();
+    let mut sent = 0;
+    while heard.len() < added.len() {
+        let pushed = parts(&bridge.notification()["params"]);
+        heard.extend(pushed.iter().map(|push| push["meta"]["id"].clone()));
+        sent += 1;
+    }
+
+    assert_eq!(heard, added);
+    let most = started.elapsed().as_millis() / interval.as_millis() + 1;
+    assert!(sent <= most, "{sent} pushes in {:?}", started.elapsed());
+    assert!(sent > 1, "held until the changes stopped");
+}
+
+/// The pushes a notification holds, each as its `content` and `meta`.
+fn parts(params: &Value) -> Vec<Value> {
+    if params["meta"]["kind"] != "batch" {
+        return vec![params.clone()];
+    }
+    let (said, id) = said_and_id(params);
+    said.split(&format!("--- {id} "))
+        .skip(1)
+        .map(|part| {
+            let (header, content) = part.split_once('\n').unwrap();
+            let (_, meta) = header.split_once(' ').unwrap();
+            let meta: Value = serde_json::from_str(meta).unwrap();
+            json!({"content": content, "meta": meta})
+        })
+        .collect()
+}
+
+/// What a push says, and the id its last line carries.
+fn said_and_id(params: &Value) -> (String, String) {
+    let content = params["content"].as_str().unwrap();
+    let (said, id) = content
+        .strip_suffix(")\n")
+        .and_then(|rest| rest.rsplit_once("\n(loom push "))
+        .unwrap_or_else(|| panic!("no id at the end of {content}"));
+    (said.to_owned(), id.to_owned())
+}
+
+#[test]
 fn mcp_starts_without_loomd_and_reconnects_once_it_is_up() {
     let dir = tempfile::tempdir().unwrap();
     let shop = repo(dir.path(), "shop");
@@ -436,6 +582,239 @@ fn mcp_starts_without_loomd_and_reconnects_once_it_is_up() {
     let note = add_cart_note(dir.path(), &shop);
     let notification = bridge.notification();
     assert_eq!(notification["params"]["meta"]["id"], note["id"]);
+}
+
+/// Starts loomd again under an idle `bridge` in `shop`, and returns once the bridge hears it, with
+/// the first push it sent. Notes in `shop` are the probe, so no tool is called.
+fn restart(dir: &Path, bridge: &mut Bridge, shop: &Path) -> (Daemon, Value) {
+    let daemon = Daemon::start(dir);
+    let deadline = Instant::now() + WAIT;
+    let first = loop {
+        assert!(Instant::now() < deadline, "the bridge never reconnected");
+        add_cart_note(dir, shop);
+        if let Ok(push) = bridge.lines.recv_timeout(Duration::from_millis(50)) {
+            break push["params"].clone();
+        }
+    };
+    while bridge.lines.recv_timeout(QUIET).is_ok() {}
+    (daemon, first)
+}
+
+/// The text blocks of a tool's result.
+fn blocks(bridge: &mut Bridge, name: &str) -> Vec<String> {
+    let response = bridge.request("tools/call", json!({"name": name, "arguments": {}}));
+    let content = response["result"]["content"].as_array().unwrap();
+    let text = |block: &Value| block["text"].as_str().unwrap().to_owned();
+    content.iter().map(text).collect()
+}
+
+const MISSED: &str = "may have been missed";
+
+#[test]
+fn mcp_idle_bridge_reconnects_by_itself_and_pushes_what_it_follows() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let ids = started_plan(dir.path(), "cart-fix", json!([{"title": "Code"}]));
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    bridge.ok("tasks_follow", json!({"plan": "cart-fix"}));
+
+    drop(daemon);
+    let (_daemon, _) = restart(dir.path(), &mut bridge, &shop);
+    let change = json!({"id": ids[0], "priority": "high"});
+    loomd_call(dir.path(), "task.set", change);
+
+    let params = bridge.notification()["params"].clone();
+    assert_eq!(params["meta"]["id"], ids[0], "{params}");
+    assert_eq!(params["meta"]["changed"], "priority", "{params}");
+}
+
+#[test]
+fn mcp_started_without_loomd_connects_by_itself_once_it_is_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+
+    let (_daemon, first) = restart(dir.path(), &mut bridge, &shop);
+
+    let content = first["content"].as_str().unwrap();
+    assert!(content.contains("Review note"), "{content}");
+    assert!(content.contains(MISSED), "{content}");
+}
+
+#[test]
+fn mcp_tells_of_a_lost_connection_on_the_next_push_and_then_on_no_tool_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+
+    drop(daemon);
+    let (_daemon, first) = restart(dir.path(), &mut bridge, &shop);
+    let result = blocks(&mut bridge, "tasks_list");
+    add_cart_note(dir.path(), &shop);
+    let second = bridge.notification()["params"].clone();
+
+    let content = first["content"].as_str().unwrap();
+    assert_eq!(content.matches(MISSED).count(), 1, "{content}");
+    assert_eq!(result, ["[]"]);
+    let content = second["content"].as_str().unwrap();
+    assert!(!content.contains(MISSED), "{content}");
+}
+
+#[test]
+fn mcp_tells_of_a_lost_connection_on_the_next_tool_result_and_then_on_no_push() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+
+    drop(daemon);
+    let _daemon = Daemon::start(dir.path());
+    // The Stop hook reads this one, not the session.
+    let hook = blocks(&mut bridge, "plan_goal_check");
+    let told = blocks(&mut bridge, "tasks_list");
+    let after = blocks(&mut bridge, "tasks_list");
+    add_cart_note(dir.path(), &shop);
+    let push = bridge.notification()["params"].clone();
+
+    assert_eq!(hook, ["{}"]);
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert_eq!(told[0], "[]");
+    assert!(told[1].contains(MISSED), "{told:?}");
+    assert_eq!(after, ["[]"]);
+    let content = push["content"].as_str().unwrap();
+    assert!(!content.contains(MISSED), "{content}");
+}
+
+#[test]
+fn mcp_tells_of_a_lost_connection_after_a_tool_call_the_client_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    let wait = bridge.send_request(
+        "tools/call",
+        json!({"name": "tasks_wait", "arguments": {"timeout_s": 2}}),
+    );
+    bridge.no_notification();
+    bridge.send(
+        json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                       "params": {"requestId": wait}}),
+    );
+
+    drop(daemon);
+    let _daemon = Daemon::start(dir.path());
+    // The cancelled wait goes on to its own end.
+    std::thread::sleep(Duration::from_millis(2500));
+    let told = blocks(&mut bridge, "tasks_list");
+
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told[1].contains(MISSED), "{told:?}");
+}
+
+/// Suspends `bridge` while `change` happens, and wakes it after a loomd that was killed right after
+/// the change is back. Long enough goes by that whole seconds cannot hide a late start.
+fn change_unhandled(dir: &Path, bridge: &mut Bridge, daemon: Daemon, change: Value) -> Daemon {
+    bridge.signal("STOP");
+    loomd_call(dir, "task.set", change);
+    drop(daemon);
+    std::thread::sleep(Duration::from_secs(2));
+    let daemon = Daemon::start(dir);
+    bridge.signal("CONT");
+    daemon
+}
+
+/// All the session is told until the bridge is quiet and then in one tool result: the pushes, and
+/// the start of each window in which changes may have been missed.
+fn told(bridge: &mut Bridge) -> (Vec<Value>, Vec<String>) {
+    let mut pushes = Vec::new();
+    while let Ok(message) = bridge.lines.recv_timeout(QUIET) {
+        pushes.push(message["params"].clone());
+    }
+    let mut texts = blocks(bridge, "tasks_list").split_off(1);
+    texts.extend(
+        pushes
+            .iter()
+            .map(|push| push["content"].as_str().unwrap().to_owned()),
+    );
+    let start = |text: &String| {
+        let (_, window) = text.split_once("could not reach loomd from ")?;
+        Some(window.split_once(' ')?.0.to_owned())
+    };
+    (pushes, texts.iter().filter_map(start).collect())
+}
+
+fn now() -> String {
+    humantime::format_rfc3339_seconds(std::time::SystemTime::now()).to_string()
+}
+
+#[test]
+fn mcp_tells_of_an_event_it_could_not_look_up_once_loomd_was_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let task = task_add(dir.path(), json!({"title": "Slow", "category": "ci"}));
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    bridge.ok("tasks_follow", json!({"category": "bug"}));
+
+    let before = now();
+    let triage = json!({"id": task["id"], "category": "bug"});
+    let _daemon = change_unhandled(dir.path(), &mut bridge, daemon, triage);
+    let (pushes, starts) = told(&mut bridge);
+
+    assert_eq!(pushes, Vec::<Value>::new());
+    assert!(
+        starts.iter().any(|start| *start <= after(&before)),
+        "{starts:?} for {before}"
+    );
+}
+
+#[test]
+fn mcp_tells_of_a_push_it_sent_without_the_title_once_loomd_was_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let ids = started_plan(dir.path(), "cart-fix", json!([{"title": "Code"}]));
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    bridge.ok("tasks_follow", json!({"plan": "cart-fix"}));
+
+    let before = now();
+    let change = json!({"id": ids[0], "priority": "high"});
+    let _daemon = change_unhandled(dir.path(), &mut bridge, daemon, change);
+    let (pushes, starts) = told(&mut bridge);
+
+    assert_eq!(pushes.len(), 1, "{pushes:?}");
+    assert_eq!(pushes[0]["meta"]["id"], ids[0]);
+    assert!(
+        starts.iter().any(|start| *start <= after(&before)),
+        "{starts:?} for {before}"
+    );
+}
+
+#[test]
+fn mcp_counts_a_task_gone_before_its_lookup_as_nothing_missed() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let task = task_add(dir.path(), json!({"title": "Slow", "category": "ci"}));
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    bridge.ok("tasks_follow", json!({"category": "bug"}));
+
+    bridge.signal("STOP");
+    let triage = json!({"id": task["id"], "category": "bug"});
+    let triaged = loomd_call(dir.path(), "task.set", triage);
+    std::fs::remove_file(triaged["file"].as_str().unwrap()).unwrap();
+    std::thread::sleep(QUIET);
+    bridge.signal("CONT");
+
+    assert_eq!(told(&mut bridge), (vec![], vec![]));
+}
+
+/// The second after `time`, since a write can come just before the second its event is sent in.
+fn after(time: &str) -> String {
+    let time = humantime::parse_rfc3339(time).unwrap() + Duration::from_secs(1);
+    humantime::format_rfc3339_seconds(time).to_string()
 }
 
 #[test]
@@ -741,6 +1120,51 @@ fn mcp_claiming_a_step_does_not_push_the_notes_of_its_siblings_worktrees() {
 }
 
 #[test]
+fn mcp_a_follow_covers_only_what_happens_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    let task = shop_task(dir.path());
+
+    // Suspended, the bridge still has every event to handle when it reads the follow. It looks each
+    // retriaged task up, so it lags well behind.
+    bridge.signal("STOP");
+    for category in ["ci", "bug"].iter().cycle().take(20) {
+        let triage = json!({"id": task["id"], "category": category});
+        loomd_call(dir.path(), "task.set", triage);
+    }
+    shop_task(dir.path());
+    let follow = bridge.send_request(
+        "tools/call",
+        json!({"name": "tasks_follow", "arguments": {"repo": true}}),
+    );
+    bridge.signal("CONT");
+
+    bridge.response(follow);
+    bridge.no_notification();
+}
+
+#[test]
+fn mcp_a_follow_fails_while_loomd_is_down_and_records_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    drop(daemon);
+
+    let tasks = bridge.tool("tasks_follow", json!({"repo": true}));
+    let notes = bridge.tool("notes_follow", json!({"worktree": shop}));
+    let tasks_left = bridge.ok("tasks_unfollow", json!({"needs_triage": true}));
+    let notes_left = bridge.ok("notes_unfollow", json!({"worktree": dir.path()}));
+
+    assert!(tasks.is_err());
+    assert!(notes.is_err());
+    assert_eq!(tasks_left, json!([]));
+    assert_eq!(notes_left, json!([]));
+}
+
+#[test]
 fn mcp_refuses_to_follow_a_directory_outside_any_worktree() {
     let dir = tempfile::tempdir().unwrap();
     let _daemon = Daemon::start(dir.path());
@@ -936,8 +1360,8 @@ fn mcp_tasks_follow_plan_pushes_a_step_that_became_claimable() {
         "task.set",
         json!({"id": contract, "status": "done"}),
     );
-    let changed = dispatcher.notification()["params"].clone();
-    let unblocked = dispatcher.notification()["params"].clone();
+    let pushed = dispatcher.pushes(2);
+    let [changed, unblocked] = [&pushed[0], &pushed[1]];
 
     assert_eq!(changed["meta"]["event"], "changed", "{changed}");
     assert_eq!(unblocked["meta"]["kind"], "task", "{unblocked}");
@@ -974,8 +1398,8 @@ fn mcp_tasks_follow_repo_pushes_a_task_of_the_repo_that_became_claimable() {
         "task.set",
         json!({"id": blocker["id"], "status": "done"}),
     );
-    let changed = session.notification()["params"].clone();
-    let unblocked = session.notification()["params"].clone();
+    let pushed = session.pushes(2);
+    let [changed, unblocked] = [&pushed[0], &pushed[1]];
 
     assert_eq!(changed["meta"]["id"], blocker["id"], "{changed}");
     assert_eq!(unblocked["meta"]["event"], "unblocked", "{unblocked}");
@@ -1105,8 +1529,8 @@ fn mcp_plan_revision_from_another_bridge_is_pushed_to_a_follower() {
         "plan_set",
         json!({"slug": "cart-fix", "title": "x", "revision": 0}),
     );
-    let overview = follower.notification()["params"].clone();
-    let steps = follower.notification()["params"].clone();
+    let pushed = follower.pushes(2);
+    let [overview, steps] = [&pushed[0], &pushed[1]];
 
     assert_eq!(set["revision"], 1);
     assert_eq!(expanded["revision"], 2);
@@ -1398,8 +1822,9 @@ fn mcp_tasks_follow_plan_pushes_each_step_change_and_when_the_plan_is_completabl
     assert!(content.as_str().unwrap().contains("blocked"), "{content}");
 
     worker.ok("task_done", json!({"id": contract}));
-    assert_eq!(dispatcher.notification()["params"]["meta"]["id"], contract);
-    let unblocked = dispatcher.notification()["params"].clone();
+    let pushed = dispatcher.pushes(2);
+    assert_eq!(pushed[0]["meta"]["id"], contract);
+    let unblocked = &pushed[1];
     assert_eq!(unblocked["meta"]["event"], "unblocked", "{unblocked}");
     let content = unblocked["content"].as_str().unwrap();
     assert!(
@@ -1408,8 +1833,9 @@ fn mcp_tasks_follow_plan_pushes_each_step_change_and_when_the_plan_is_completabl
     );
     dispatcher.no_notification();
     worker.ok("task_done", json!({"id": code}));
-    assert_eq!(dispatcher.notification()["params"]["meta"]["id"], code);
-    let params = dispatcher.notification()["params"].clone();
+    let pushed = dispatcher.pushes(2);
+    assert_eq!(pushed[0]["meta"]["id"], code);
+    let params = &pushed[1];
     assert_eq!(
         params["meta"],
         json!({"kind": "plan", "event": "completable", "slug": "cart-fix"})
@@ -2187,6 +2613,7 @@ fn mcp_document_comment_reaches_a_session_following_the_plan() {
     );
     let content = params["content"].as_str().unwrap();
     for part in [
+        comment["id"].as_str().unwrap(),
         "Fix the cart",
         "document design",
         "> Keep the cart.",
@@ -2309,6 +2736,7 @@ fn mcp_task_comment_reaches_a_session_following_the_repo() {
     );
     let content = params["content"].as_str().unwrap();
     for part in [
+        comment["id"].as_str().unwrap(),
         "person",
         "lines 5-5",
         "> An N+1 in Cart#total.",
@@ -2567,6 +2995,33 @@ fn mcp_tasks_wait_wakes_when_another_session_finishes_the_blocker() {
         "{:?}",
         started.elapsed()
     );
+}
+
+#[test]
+fn mcp_tasks_wait_finds_a_step_that_became_ready_while_loomd_was_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let (first, second) = waiting_plan(dir.path());
+    let blocker = loomd_call(dir.path(), "task.get", json!({"id": first}));
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    let wait = bridge.send_request(
+        "tools/call",
+        json!({"name": "tasks_wait", "arguments": {"timeout_s": 60}}),
+    );
+    bridge.no_notification();
+
+    drop(daemon);
+    let file = blocker["file"].as_str().unwrap();
+    let done = std::fs::read_to_string(file)
+        .unwrap()
+        .replace("status: open", "status: done");
+    std::fs::write(file, done).unwrap();
+    let _daemon = Daemon::start(dir.path());
+
+    let response = bridge.response(wait);
+    let ready = response["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(ready.contains(&second), "{response}");
 }
 
 #[test]
