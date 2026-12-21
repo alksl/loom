@@ -70,7 +70,7 @@ pub struct Frontmatter {
     /// What someone asked a session to do with the task, until `task.set` clears it.
     #[serde(default)]
     pub request: Option<Request>,
-    /// Comments on lines of the task's research, until `task.comment_done` clears each.
+    /// Comments on lines of the task's documents, until a session clears each.
     #[serde(default)]
     pub comments: Vec<Comment>,
     #[serde(default)]
@@ -85,11 +85,14 @@ pub struct Request {
     pub body: String,
 }
 
-/// A comment on lines `start..=end` (1-based) of the research file. As on a note's anchor, the
-/// snippet is authoritative and the range is a hint.
+/// A comment on lines `start..=end` (1-based) of a document of a task or plan. As on a note's
+/// anchor, the snippet is authoritative and the range is a hint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Comment {
     pub id: String,
+    /// The document's name, left out for one on the research.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document: Option<String>,
     pub by: String,
     pub at: String,
     pub body: String,
@@ -743,6 +746,7 @@ Someone asked for a review of the discount change.
             body: String::new(),
         });
         existing.meta.comments = vec![Comment {
+            document: None,
             id: "01JD2L".into(),
             by: "person".into(),
             at: "2026-11-15T10:30:00Z".into(),

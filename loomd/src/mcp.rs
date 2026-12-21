@@ -270,6 +270,9 @@ impl Inner {
                         .into_iter()
                         .collect(),
                     Some("plan.changed") => plan_pushes(&event["params"], &followed, &session),
+                    Some("plan.commented") => plan_commented_push(&event["params"], &followed)
+                        .into_iter()
+                        .collect(),
                     _ => task_push(&event, &followed, &client, previous.as_ref())
                         .into_iter()
                         .collect::<Vec<_>>(),
@@ -325,7 +328,7 @@ fn note_push(note: &Value, cwd: &Path, followed: &Mutex<Follows>) -> Option<Cust
 
 /// The channel notification for a task or plan event in a stream the session follows: a task
 /// that needs triage, a task added or triaged into a followed category, a task added to a followed
-/// repo, a change to its claim or research or a request on it, a change to a step of a followed
+/// repo, a change to its claim or documents or a request on it, a change to a step of a followed
 /// plan, or a task becoming unblocked. An event matching several streams is pushed once, and a
 /// task's needs_triage is not pushed right after its `announced` add.
 fn task_push(
@@ -383,7 +386,14 @@ fn task_push(
         }
         "task.commented" => {
             let repo = params["repo"].as_str()?;
-            follows(Stream::repo(repo)).then(|| commented_push(params, repo))
+            let id = text(&params["id"]);
+            follows(Stream::repo(repo)).then(|| {
+                commented_push(
+                    params,
+                    format!("Task {id} in {repo}"),
+                    json!({"kind": "task", "id": id, "repo": repo}),
+                )
+            })
         }
         "task.changed" => {
             let changed: Vec<&str> = params["changed"]
@@ -406,9 +416,10 @@ fn task_push(
                     json!({"plan": plan}),
                 ));
             }
-            let heard = ["status", "claimed_by", "worktree", "category", "research"]
+            let heard = ["status", "claimed_by", "worktree", "category"]
                 .iter()
-                .any(|field| changed.contains(field));
+                .any(|field| changed.contains(field))
+                || changed.iter().any(|field| document(field).is_some());
             if let Some(repo) = params["repo"].as_str()
                 && follows(Stream::repo(repo))
                 && (gone || heard)
@@ -469,8 +480,8 @@ fn task_push(
 }
 
 /// The channel notifications for a `plan.changed` of a plan whose stream or revisions are
-/// followed: its new revision, unless this `session` made it, and, on the plan stream only, its
-/// becoming completable.
+/// followed: its new revision, unless this `session` made it, and, on the plan stream only, a
+/// change to one of its documents and its becoming completable.
 fn plan_pushes(
     params: &Value,
     followed: &Mutex<Follows>,
@@ -499,6 +510,13 @@ fn plan_pushes(
     if changed.contains(&"revision") && params["by"].as_str() != Some(session) {
         pushes.push(revised_push(slug, &params["revision"], &changed));
     }
+    if plan {
+        pushes.extend(
+            changed
+                .iter()
+                .filter_map(|field| Some(plan_document_push(slug, field, document(field)?))),
+        );
+    }
     if plan && params["completable"] == true && changed.contains(&"progress") {
         let content = format!(
             "Plan {slug} is completable: every step is done or dropped. Confirm it with \
@@ -508,6 +526,34 @@ fn plan_pushes(
         pushes.push(push(content, meta));
     }
     pushes
+}
+
+/// The channel notification for a comment on a document of a plan whose stream is followed.
+fn plan_commented_push(params: &Value, followed: &Mutex<Follows>) -> Option<CustomNotification> {
+    let slug = params["slug"].as_str()?;
+    let stream = Stream::Plan(slug.to_owned());
+    lock(followed).tasks.contains(&stream).then(|| {
+        commented_push(
+            params,
+            format!("Plan {slug}"),
+            json!({"kind": "plan", "slug": slug}),
+        )
+    })
+}
+
+/// The document a `changed` entry names, or `None` for a field.
+fn document(changed: &str) -> Option<&str> {
+    match changed {
+        "research" => Some(changed),
+        _ => changed.strip_prefix("document:"),
+    }
+}
+
+/// A change to the document `name` of the plan `slug`, which its event names as `changed`.
+fn plan_document_push(slug: &str, changed: &str, name: &str) -> CustomNotification {
+    let content = format!("Plan {slug}: its document {name} changed. Read it with document_get.\n");
+    let meta = json!({"kind": "plan", "event": "changed", "slug": slug, "changed": changed});
+    push(content, meta)
 }
 
 /// A new revision of the plan `slug`, naming what the `changed` fields amount to.
@@ -619,24 +665,29 @@ fn requested_push(task: &Value, repo: &str) -> CustomNotification {
     push(content, meta)
 }
 
-/// A comment on the research of `task`, a task of the followed `repo`: who wrote it, the lines and
-/// their text, then the comment.
-fn commented_push(task: &Value, repo: &str) -> CustomNotification {
-    let id = task["id"].as_str().unwrap_or_default();
-    let title = task["title"].as_str().unwrap_or_default();
-    let comment = &task["comment"];
+/// A comment on a document of `owner`, a Task or Plan introduced by `what`: who wrote it, the lines
+/// and their text, then the comment. `meta` names the owner and the stream it came by.
+fn commented_push(owner: &Value, what: String, mut meta: Value) -> CustomNotification {
+    let title = owner["title"].as_str().unwrap_or_default();
+    let comment = &owner["comment"];
     let by = comment["by"].as_str().unwrap_or("unknown");
     let (start, end) = (&comment["start"], &comment["end"]);
+    let on = match comment["document"].as_str() {
+        Some(name) => format!("document {name}"),
+        None => "research".to_owned(),
+    };
     let mut content = format!(
-        "Task {id} in {repo}, \"{title}\", has a comment from {by} on lines {start}-{end} of \
-         its research:\n\n"
+        "{what}, \"{title}\", has a comment from {by} on lines {start}-{end} of its {on}:\n\n"
     );
     for line in comment["snippet"].as_str().unwrap_or_default().lines() {
         content += &format!("> {line}\n");
     }
     content += &format!("\n{}\n", comment["body"].as_str().unwrap_or_default());
-    let meta = json!({"kind": "task", "event": "commented", "id": id, "repo": repo,
-                      "comment": comment["id"]});
+    meta["event"] = json!("commented");
+    meta["comment"] = comment["id"].clone();
+    if let Some(name) = comment["document"].as_str() {
+        meta["document"] = json!(name);
+    }
     push(content, meta)
 }
 
@@ -742,6 +793,71 @@ struct CommentDoneArgs {
     comment: String,
 }
 
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+struct DocumentArgs {
+    /// A task's id or a plan's slug
+    owner: String,
+    /// The document's name
+    name: String,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+struct DocumentAppendArgs {
+    /// A task's id or a plan's slug
+    owner: String,
+    /// The document's name: lowercase words joined by hyphens, at most 64 bytes
+    name: String,
+    /// The section's text, as markdown
+    body: String,
+    /// The section's heading, one line [default: the time it is written]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    heading: Option<String>,
+    /// Who wrote the section, so a subagent can name itself [default: claude]
+    #[serde(default = "claude")]
+    author: String,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+struct DocumentEditArgs {
+    /// A task's id or a plan's slug
+    owner: String,
+    /// The document's name
+    name: String,
+    /// The text to replace, which must occur exactly once in the document
+    old: String,
+    /// What replaces it
+    new: String,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+struct DocumentCommentArgs {
+    /// A task's id or a plan's slug
+    owner: String,
+    /// The document's name
+    name: String,
+    /// The comment, as markdown
+    body: String,
+    /// The first line it is on, counted from 1
+    start: u32,
+    /// The last line it is on
+    end: u32,
+    /// The whole text of those lines, which is what finds them again once the document changes
+    snippet: String,
+    /// Who comments, so a subagent can name itself [default: claude]
+    #[serde(default = "claude")]
+    by: String,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+struct DocumentCommentDoneArgs {
+    /// A task's id or a plan's slug
+    owner: String,
+    /// The document's name
+    name: String,
+    /// The comment's id
+    comment: String,
+}
+
 fn claude() -> String {
     "claude".to_owned()
 }
@@ -800,7 +916,7 @@ struct TasksListArgs {
     /// Only tasks with a pending request, or with false only those without one
     #[serde(skip_serializing_if = "Option::is_none")]
     requested: Option<bool>,
-    /// Only tasks with comments on their research, or with false only those without
+    /// Only tasks with comments on their documents, or with false only those without
     #[serde(skip_serializing_if = "Option::is_none")]
     commented: Option<bool>,
     /// List archived tasks instead
@@ -930,11 +1046,12 @@ struct TasksFollowArgs {
     /// Every task that comes to need triage
     #[serde(default)]
     needs_triage: bool,
-    /// A plan's slug: each change to one of its steps, and when it becomes completable
+    /// A plan's slug: each change to one of its steps or its documents, comments on those
+    /// documents, and when it becomes completable
     plan: Option<String>,
     /// `true` for this session's repo, or an `<owner>/<name>`, matched ignoring case: tasks added
-    /// to it, requests on them, and changes to their status, claim, worktree, category or research,
-    /// deletion or archiving
+    /// to it, requests on them, and changes to their status, claim, worktree, category or
+    /// documents, deletion or archiving
     repo: Option<RepoArg>,
 }
 
@@ -1194,9 +1311,10 @@ impl Bridge {
 
     #[tool(
         description = "Push this session a task stream: tasks that come to need triage, tasks \
-                       added or triaged into a category, the changes to a plan's steps and its \
-                       becoming completable, or a repo's new tasks, the requests on them and \
-                       changes to their claim or research. Returns the followed streams."
+                       added or triaged into a category, the changes to a plan's steps and \
+                       documents and its becoming completable, or a repo's new tasks, the \
+                       requests on them and changes to their claim or documents. Returns the \
+                       followed streams."
     )]
     async fn tasks_follow(&self, Parameters(args): Parameters<TasksFollowArgs>) -> ToolResult {
         self.blocking(move |inner| {
@@ -1225,8 +1343,9 @@ impl Bridge {
     }
 
     #[tool(
-        description = "Get a task, with its body, its replies, any pending `request`, and under \
-                       `research` the text of its research file."
+        description = "Get a task, with its body, its replies, any pending `request`, under \
+                       `research` the text of its research file, and under `documents` the names \
+                       of its documents, which document_get reads, and how many comments each has."
     )]
     async fn task_get(&self, Parameters(args): Parameters<IdArgs>) -> ToolResult {
         self.blocking(move |inner| inner.call("task.get", json!({"id": args.id})))
@@ -1340,6 +1459,61 @@ impl Bridge {
             .await
     }
 
+    #[tool(
+        description = "Append a section under `heading` to a named document of a task or plan, \
+                       creating the document on first use. The one named `research` is what \
+                       task_get and plan_get return in full."
+    )]
+    async fn document_append(
+        &self,
+        Parameters(args): Parameters<DocumentAppendArgs>,
+    ) -> ToolResult {
+        self.blocking(move |inner| inner.call("document.append", json!(args)))
+            .await
+    }
+
+    #[tool(
+        description = "Change text in a document of a task or plan in place: replace `old`, which \
+                       must occur exactly once, with `new`."
+    )]
+    async fn document_edit(&self, Parameters(args): Parameters<DocumentEditArgs>) -> ToolResult {
+        self.blocking(move |inner| inner.call("document.edit", json!(args)))
+            .await
+    }
+
+    #[tool(
+        description = "Comment on lines of a document of a task or plan, for whoever revises it. \
+                       The comment stays on the document until document_comment_done clears it."
+    )]
+    async fn document_comment(
+        &self,
+        Parameters(args): Parameters<DocumentCommentArgs>,
+    ) -> ToolResult {
+        self.blocking(move |inner| inner.call("document.comment", json!(args)))
+            .await
+    }
+
+    #[tool(
+        description = "Clear a comment on a document of a task or plan, once the document \
+                       answers it."
+    )]
+    async fn document_comment_done(
+        &self,
+        Parameters(args): Parameters<DocumentCommentDoneArgs>,
+    ) -> ToolResult {
+        self.blocking(move |inner| inner.call("document.comment_done", json!(args)))
+            .await
+    }
+
+    #[tool(
+        description = "Get a document of a task or plan by name, with its whole text and its \
+                       comments."
+    )]
+    async fn document_get(&self, Parameters(args): Parameters<DocumentArgs>) -> ToolResult {
+        self.blocking(move |inner| inner.call("document.get", json!(args)))
+            .await
+    }
+
     #[tool(description = "Clear a task's pending request, once it has been answered.")]
     async fn task_request_done(&self, Parameters(args): Parameters<IdArgs>) -> ToolResult {
         self.blocking(move |inner| inner.call("task.set", json!({"id": args.id, "request": null})))
@@ -1365,8 +1539,10 @@ impl Bridge {
     }
 
     #[tool(
-        description = "Get a plan: its overview, replies, progress, and the tree of steps with \
-                       their status, claims and blockers."
+        description = "Get a plan: its overview, replies, progress, the tree of steps with their \
+                       status, claims and blockers, under `research` the text of its research, \
+                       and under `documents` the names of its documents, which document_get \
+                       reads, and how many comments each has."
     )]
     async fn plan_get(&self, Parameters(args): Parameters<SlugArgs>) -> ToolResult {
         self.blocking(move |inner| {

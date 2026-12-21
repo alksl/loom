@@ -279,6 +279,7 @@ fn plan_inspect_prints_every_field_of_a_plan_as_json() {
             "doc": "/src/shop/docs/tasks.md",
             "revision": 0,
             "goal": null,
+            "comments": [],
             "replies": [],
             "body": "The overview.\n",
         })]

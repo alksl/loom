@@ -18,11 +18,14 @@ or `repos.toml`) are loom v2, and the `loom` CLI and `loom mcp` reach them as we
 ├── notes/<repo-slug>/<id>.md    review notes
 ├── tasks/<id>.md                every task that is not archived, whatever its status
 ├── research/<id>.md             what was found out about the task <id>, when anything was
+├── documents/tasks/<id>/<name>.md    the task <id>'s other documents
+├── documents/plans/<slug>/<name>.md  the plan <slug>'s documents
 ├── plans/<slug>.md              plans that are proposed, in progress or completed
 ├── docs/<slug>.md               docs written by plan.archive
 ├── archive/plans/<slug>.md      archived plans
 ├── archive/tasks/<id>.md        the tasks of archived plans
 ├── archive/research/<id>.md     their research files
+├── archive/documents/           the documents of archived plans and tasks, laid out as above
 ├── categories.toml              the task categories and the triage threshold
 ├── repos.toml                   the repos loom knows and their main checkouts
 └── index.db                     the index, unless --db puts it elsewhere
@@ -101,7 +104,7 @@ claimed_by: null
 claimed_at: null
 locked: []               # fields an upsert leaves alone: status, category
 request: null            # {by, at, body} while someone is waiting on a session
-comments: []             # {id, by, at, body, start, end, snippet} on lines of the research
+comments: []             # {id, document?, by, at, body, start, end, snippet} on documents
 replies: []
 ---
 Someone asked for a review of the discount change.
@@ -168,21 +171,23 @@ field is `null` when unset, and a list is `[]`.
   when nothing is asked. `by` is who asked, `at` is UTC RFC 3339, and `body` is their text, `""`
   when they gave none. loomd, through `task.request`, which replaces a pending one, and
   `task.set`, which only clears it. loomd takes no view on who answers.
-- `comments`, list of `{id, by, at, body, start, end, snippet}`: comments on lines of the task's
-  research file that wait on a session. `id` is a ULID, `by` who wrote it, `at` UTC RFC 3339, and
-  `body` their text. As on a note's anchor, `snippet`, the commented lines' text, is authoritative
-  and `start` and `end`, 1-based lines of the research file, are a hint. loomd, through
-  `task.comment`, which appends one, and `task.comment_done`, which removes one.
+- `comments`, list of `{id, document?, by, at, body, start, end, snippet}`: comments on lines of the
+  task's documents that wait on a session. `document` names the document, and is left out on a
+  comment on the research. `id` is a ULID, `by` who wrote it, `at` UTC RFC 3339, and `body` their
+  text. As on a note's anchor, `snippet`, the commented lines' text, is authoritative and `start`
+  and `end`, 1-based lines of the document, are a hint. loomd, through `document.comment` and
+  `task.comment`, which append one, and `document.comment_done` and `task.comment_done`, which
+  remove one.
 - `replies`, list of `{author, at, body}`, as on a note. loomd, through `task.reply`.
 - The body, markdown. The creator, `task.set` or a hand edit. An upsert writes it only when it
   creates the task.
 
-### The research file
+### Documents
 
-`research/<id>.md` is plain markdown with no front matter: what agents and people found out about
-the task `<id>`, kept out of the task's body and replies. It exists once something is written to
-it. `task.research` appends a section, `task.research_edit` changes text in place, and a person
-may edit the file freely:
+A task or a plan, the document's **owner**, keeps any number of named documents: plain markdown
+with no front matter, kept out of the owner's body and replies. A document exists once something is
+written to it. `document.append` appends a section, `document.edit` changes text in place, and a
+person may edit the file freely:
 
 ```markdown
 ## Where it fails
@@ -191,6 +196,16 @@ _scout, 2026-11-20T12:54:00Z_
 
 The discount is dropped in `Cart#total` when the cart is empty.
 ```
+
+A name follows the pattern of a plan's `slug`, so it cannot hold a separator or a dot, and a file
+whose name does not is no document. The document named `research` holds what was found out about its
+owner, and is the one `task.get` and `plan.get` return in full. A task's is `research/<id>.md`,
+which `task.research` and `task.research_edit` write as well; a `research.md` under
+`documents/tasks/<id>/` is ignored.
+
+Deleting a plan's file by hand leaves its documents, and putting the file back finds them again. No
+new plan inherits them: `plan.add` refuses the slug while a file is left in
+`documents/plans/<slug>/` or `archive/documents/plans/<slug>/`.
 
 ### The plan file
 
@@ -204,6 +219,7 @@ revision: 0
 goal: Checkout totals include tax in every region
 repos: [acme/shop]
 doc: null
+comments: []
 replies: []
 ---
 The overview: why the plan exists and how its steps fit together.
@@ -230,6 +246,8 @@ The overview: why the plan exists and how its steps fit together.
   repo, set by `plan.add`, `plan.set` or by hand; null means `docs/<slug>.md` in the vault.
   `plan.archive` sets it to the absolute path it wrote, and that is the archived plan's pointer to
   its doc.
+- `comments`, comments on lines of the plan's documents, as on a task. loomd, through
+  `document.comment` and `document.comment_done`.
 - `replies`, list of `{author, at, body}`, as on a task. loomd, through `plan.reply`.
 - The body is the overview. `plan.add`, `plan.set` or a hand edit.
 
@@ -318,9 +336,10 @@ Timestamps are UTC RFC 3339 to the second.
  "start": 39, "end": 40, "state": "ok", "status": "open"}
 ```
 
-**Task** is a task file as `loom task inspect` prints it (every front-matter field, and the body
-as `body`), plus `file` and three fields loomd computes: `needs_triage`; `blocked`, true when a
-task in `blocked_by` is open or doing; and `archived`, true when the file is in `archive/tasks/`.
+**Task** is a task file as `loom task inspect` prints it (every front-matter field, and the body as
+`body`), except that `comments` holds only the ones on the research, plus `file` and three fields
+loomd computes: `needs_triage`; `blocked`, true when a task in `blocked_by` is open or doing; and
+`archived`, true when the file is in `archive/tasks/`.
 
 ```json
 {"id": "01JD2F…", "file": "/…/tasks/01JD2F….md", "created": "2026-11-15T09:12:00Z",
@@ -335,16 +354,19 @@ task in `blocked_by` is open or doing; and `archived`, true when the file is in 
  "needs_triage": false, "blocked": false, "archived": false}
 ```
 
-`task.get`, `task.research` and `task.research_edit` add `research` to the Task: `{file, text}`,
-the research file's path and whole text, or `null` when the task has none. No other method or
-event carries it. They also move each comment's `start` and `end` to where its snippet is in the
-research now and add its `state`: `ok`, or `drifted` when the snippet is gone or occurs more than
-once, which leaves `start` and `end` as stored. Nothing of this is written back.
+`task.get`, `task.research` and `task.research_edit` add `research` to the Task: `{file, text}`, the
+research file's path and whole text, or `null` when the task has none. They add `documents` as well:
+`[{name, comments}]`, sorted by name, for every document the task has, research included, where
+`comments` counts the ones on it. No other method or event carries either. They also move each
+comment's `start` and `end` to where its snippet is in the research now and add its `state`: `ok`,
+or `drifted` when the snippet is gone or occurs more than once, which leaves `start` and `end` as
+stored. Nothing of this is written back.
 
 **TaskEntry** is a Task without `body` and `replies`, plus `research`: true when the task has a
-research file.
+research file. Its `comments` holds the ones on every document.
 
-**Plan** is a plan file as `loom plan inspect` prints it, plus `file`, `progress` and
+**Plan** is a plan file as `loom plan inspect` prints it, except that `comments` holds only the ones
+on the research, plus `file`, `progress` and
 `completable`, and with `tree` when a method says so. `progress` counts the tasks in the tree by
 status. `completable` is true when the plan is `in_progress` and no task in the tree is open or
 doing; it is loomd's suggestion to call `plan.complete`, never a move it makes itself. `tree` is
@@ -362,7 +384,19 @@ the top-level steps as TaskEntries, each with `children`, done and dropped tasks
                          "children": []}]}]}
 ```
 
-**PlanEntry** is a Plan without `body`, `replies` and `tree`.
+A Plan with `tree` also has `research` and `documents`, as `task.get` adds them to a Task.
+
+**PlanEntry** is a Plan without `body`, `replies`, `comments` and `tree`.
+
+**Document** is a document with its whole text. `owner` is the task's id or the plan's slug,
+`archived` is true when the owner is, and `comments` are the ones on this document, moved and with a
+`state` as `task.get` returns them. A document deleted by hand has `text: null` and is still listed
+until its comments are cleared:
+
+```json
+{"owner": "01JD2F…", "name": "design", "file": "/…/documents/tasks/01JD2F…/design.md",
+ "text": "## Shape\n…", "comments": [], "archived": false}
+```
 
 **Step** is what `plan.add` and `plan.expand` take for each new task: `{title, body?, category?,
 triage?, tags?, priority?, repo?, worktree?, blocked_by?}`, the `task.add` params without `plan`,
@@ -432,11 +466,11 @@ the same plan and not make a cycle (`-32602`). In `task.set`, a key left out kee
 - **`task.list {status?, category?, plan?, source?, repo?, worktree?, claimed_by?, claimed?,
   needs_triage?, requested?, commented?, archived?, ready?}`** → [TaskEntry], oldest first. `status`
   is one status or a list of them, and defaults to `["open", "doing"]`. `archived` defaults to
-  `false`, which lists `tasks/`; `true` lists `archive/tasks/` instead, and then `status` defaults to
-  every status. `claimed: false` lists only tasks without `claimed_by`, and `true` only those with
-  one; `requested` does the same for `request`, and `commented` for a non-empty `comments`. Every
-  other filter left out matches everything; `repo` matches ignoring ASCII case, since GitHub keeps
-  the owner's capitals, and `worktree` matches the task's worktree exactly, after resolving.
+  `false`, which lists `tasks/`; `true` lists `archive/tasks/` instead, and then `status` defaults
+  to every status. `claimed: false` lists only tasks without `claimed_by`, and `true` only those
+  with one; `requested` does the same for `request`, and `commented` for a non-empty `comments`.
+  Every other filter left out matches everything; `repo` matches ignoring ASCII case, since GitHub
+  keeps the owner's capitals, and `worktree` matches the task's worktree exactly, after resolving.
   `ready: true` lists only the tasks a claim would take now: open, unclaimed, not `blocked`, and in
   no plan or one that is `in_progress`.
 - **`task.set {id, title?, body?, status?, url?, repo?, worktree?, category?, triage?, tags?,
@@ -474,7 +508,9 @@ the same plan and not make a cycle (`-32602`). In `task.set`, a key left out kee
   file is not written.
 - **`task.research_edit {id, old, new}`** → Task with `research`. Replaces the one occurrence of
   `old` in the task's research file with `new`. An empty `old`, or one that occurs zero or several
-  times, fails with `-32602` and leaves the file alone. The task file is not written.
+  times, fails with `-32602` and leaves the file alone. The task file is not written. Both research
+  methods, `task.comment` and `task.comment_done` are the `document.*` ones for the task's document
+  `research`.
 - **`category.list {}`** → [`{name, description}`], the categories of `categories.toml` in the
   file's order, so a client can offer them; `[]` when the file is missing or defines none.
 
@@ -485,13 +521,43 @@ the same plan and not make a cycle (`-32602`). In `task.set`, a key left out kee
   `worktrees: []`; one that exists but is not a git repo gives `worktrees: []` and an `error`
   string with the git error, a key no other entry has.
 
+### Documents
+
+`owner` is a task's id or a plan's slug. One that is neither fails with `-32001`, and one that is
+both with `-32002`. A task file or plan file written by hand can hold any id or slug, but one that
+is not a plain file name (`..`, empty, or with a `/`) can have no documents, research included:
+every method here, `task.get`, `task.research`, `task.research_edit`, `task.comment`,
+`task.comment_done`, `plan.get`, `plan.expand` and `plan.archive` refuse it with `-32602` before
+they read or write a document, and so does archiving a plan with such a step. A `name` that is not a
+document name fails with `-32602`. Documents of an archived owner can be read, and writing or
+commenting on one fails with `-32013`. Appending and editing leave the task or plan file alone, and
+nothing here changes a plan's `revision`.
+
+- **`document.get {owner, name}`** → Document. Fails with `-32001` when the owner has no such
+  document.
+- **`document.append {owner, name, author, body, heading?}`** → Document. Appends a section,
+  creating the document on first use: a `## <heading>` line, an `_<author>, <now>_` line, then
+  `body`. `heading` is one line (`-32602`) and defaults to the current time.
+- **`document.edit {owner, name, old, new}`** → Document. Replaces the one occurrence of `old` with
+  `new`. An empty `old`, or one that occurs zero or several times, fails with `-32602` and leaves
+  the document alone.
+- **`document.comment {owner, name, by, body, start, end, snippet}`** → Document. Appends
+  `{id: new ULID, document: name, by, at: now, body, start, end, snippet}` to the owner's
+  `comments`, without `document` when that is `research`, and sends `task.commented` or
+  `plan.commented`. An empty `body` or `snippet`, or a document that does not exist, fails with
+  `-32602`.
+- **`document.comment_done {owner, name, comment}`** → Document. Removes the comment with id
+  `comment`, and is how a session says it has answered it. One that is not on this document fails
+  with `-32001`.
+
 ### Plans
 
 Writing to an archived plan fails with `-32013`.
 
 - **`plan.add {slug, title, body?, goal?, repos?, doc?, steps?}`** → Plan with `tree`. Writes
   `plans/<slug>.md` with `status: proposed`, then one top-level task per Step, in order. A slug
-  that is taken, live or archived, fails with `-32010`, and one that doesn't match the slug
+  that is taken, live or archived, or that an earlier plan's [documents](#documents) are still filed
+  under, fails with `-32010`, and one that doesn't match the slug
   pattern with `-32602`. `doc` must be absolute.
 - **`plan.get {slug}`** → Plan with `tree`, archived or not.
 - **`plan.set {slug, title?, body?, goal?, repos?, doc?, revision?, by?}`** → Plan. Writes the
@@ -517,10 +583,12 @@ Writing to an archived plan fails with `-32013`.
   agent from the overview and the replies. Fails with `-32008` unless the plan is `completed`.
   loomd writes `body` to the plan's `doc` path, or to `docs/<slug>.md` when that is null,
   replacing any file there; a repo path is only written, never staged. Then it moves every task of
-  the plan to `archive/tasks/`, each with its research file to `archive/research/`, sets the
-  plan's `status: archived` and `doc` to the path written, and moves it to `archive/plans/`. A
+  the plan to `archive/tasks/`, each with its research file to `archive/research/`, moves the
+  other documents of the tasks and the plan to `archive/documents/`, sets the plan's
+  `status: archived` and `doc` to the path written, and moves it to `archive/plans/`. A
   failure part-way leaves the plan `completed` in `plans/`, and calling `plan.archive` again
-  writes the doc again and moves what is left.
+  writes the doc again and moves what is left. A document whose place in the archive is taken stops
+  the move with `-32010` rather than replace what is there.
 
 ### Search
 
@@ -543,13 +611,14 @@ the client's: `loom mcp` subscribes to everything and decides what to push.
 - **`task.changed`**, params `{id, file, worktree, repo, plan, status, claimed_by, changed}`, where
   `changed` names the fields that changed, plus `"deleted": true` when the file is gone or
   `"archived": true` when `plan.archive` moved it (`file` is then the new path); `changed` is `[]`
-  for those two. Every field is still there then, so a client can match a change by `repo` or
-  `plan` without looking up a task that is gone. Sent once for each write loomd makes and for each
-  save or delete made outside loomd. `changed` is `["research"]` when the task's research file
-  changed and the task file did not: for each `task.research` and `task.research_edit`, and for a
-  save or delete of the file made outside loomd. A dispatcher following a plan watches these for
-  its plan's claims and status. A change that only flips a computed field, such as another task's
-  `blocked`, sends no `task.changed`; `task.unblocked` covers a `blocked` that clears.
+  for those two. Every field is still there then, so a client can match a change by `repo` or `plan`
+  without looking up a task that is gone. Sent once for each write loomd makes and for each save or
+  delete made outside loomd. `changed` is `["research"]` when the task's research file changed and
+  the task file did not, and `["document:<name>"]` when another of its documents did: for each write
+  loomd makes to it, and for a save or delete of the file made outside loomd. A dispatcher following
+  a plan watches these for its plan's claims and status. A change that only flips a computed field,
+  such as another task's `blocked`, sends no `task.changed`; `task.unblocked` covers a `blocked`
+  that clears.
 - **`task.needs_triage`**, params Task. Sent when a task comes to be open or doing and in need of
   triage: a new one that needs it, a write that clears its category or lowers its confidence below
   the threshold, or a reopen of a task that was never triaged. It follows the `task.added` or
@@ -561,18 +630,21 @@ the client's: `loom mcp` subscribes to everything and decides what to push.
 - **`task.requested`**, params Task. Sent for each `task.request`, after the `task.changed` of the
   same write. A session that answers requests follows this event, and clears the request with
   `task.set {request: null}` when it is done.
-- **`task.commented`**, params Task plus `comment`, the comment just added. Sent for each
-  `task.comment`, after the `task.changed` of the same write. A session that answers comments
-  follows this event, revises the research, and clears the comment with `task.comment_done`.
-- **`plan.changed`**, params `{slug, file, status, progress, completable, changed, revision}`,
-  plus `"added": true` for a new plan, `"deleted": true` when the file is gone, or
-  `"archived": true` when it moved to `archive/plans/`, and `by` when the request named one.
-  `changed` names the plan-file fields written, with `"steps"` when a step was added, dropped,
-  deleted or moved, `"progress"` when the tree's counts moved, and `"revision"` when the request
-  made a new revision; it is `[]` for an added or deleted plan. `revision` is the plan's revision
-  after the request. Sent once for
-  each request that writes the plan file or changes its `progress`, after that request's task
-  events, and for each save or delete made outside loomd.
+- **`task.commented`**, params Task plus `comment`, the comment just added, whose `document` names
+  the document unless it is the research. Sent for each comment made on a document of a task, after
+  the `task.changed` of the same write. A session that answers comments follows this event, revises
+  the document, and clears the comment with `document.comment_done`.
+- **`plan.commented`**, params Plan plus `comment`, as in `task.commented`. Sent for each comment
+  made on a document of a plan, after the `plan.changed` of the same write.
+- **`plan.changed`**, params `{slug, file, status, progress, completable, changed, revision}`, plus
+  `"added": true` for a new plan, `"deleted": true` when the file is gone, or `"archived": true`
+  when it moved to `archive/plans/`, and `by` when the request named one. `changed` names the
+  plan-file fields written, with `"steps"` when a step was added, dropped, deleted or moved,
+  `"research"` or `"document:<name>"` when that document of the plan changed and the plan file did
+  not, `"progress"` when the tree's counts moved, and `"revision"` when the request made a new
+  revision; it is `[]` for an added or deleted plan. `revision` is the plan's revision after the
+  request. Sent once for each request that writes the plan file or one of its documents, or changes
+  its `progress`, after that request's task events, and for each save or delete made outside loomd.
 
 ## Errors
 
@@ -584,9 +656,10 @@ The error object is `{code, message}`. The message is for people; clients branch
 - `-32602` invalid params: a missing or mistyped field, such as an unknown `status`, a category not
   in `categories.toml`, a repo not in `repos.toml`, a bad slug, or a `parent` outside the plan.
 - `-32603` internal error: the index failed.
-- `-32001` no note or task has that id, or no plan has that slug.
-- `-32002` more than one file has that id or slug, or more than one task file has that
-  `(source, external_id)` or `key`; the message names every file.
+- `-32001` no note or task has that id, no plan has that slug, or the owner has no such document or
+  comment.
+- `-32002` more than one file has that id or slug, an `owner` is both a task and a plan, or more
+  than one task file has that `(source, external_id)` or `key`; the message names every file.
 - `-32003` git: the worktree is not a git worktree, or a `rev` does not resolve.
 - `-32004` a note, task, plan, doc, `categories.toml` or `repos.toml` file could not be read,
   parsed or written.
@@ -598,10 +671,11 @@ The error object is `{code, message}`. The message is for people; clients branch
 - `-32008` plan not complete: `plan.archive` on a plan that isn't `completed`.
 - `-32009` plan has unfinished tasks: `plan.complete` while a task in the tree is open or doing.
 - `-32010` already exists: `plan.add` with a taken slug, or `task.add` with a taken
-  `(source, external_id)`, a link included.
+  `(source, external_id)`, a link included, or a document in the way of `plan.add` or
+  `plan.archive`.
 - `-32011` plan not proposed: `plan.start` on a plan that isn't `proposed`.
 - `-32012` task closed: `task.claim` on a done or dropped task.
-- `-32013` archived: a write to an archived task or plan.
+- `-32013` archived: a write to an archived task or plan, or to a document of one.
 - `-32015` plan revised: `plan.set` or `plan.expand` with a `revision` that is not the plan's
   current one. The message names the current revision, and `data` is `{revision}`; re-read the
   plan with `plan.get` and decide again.

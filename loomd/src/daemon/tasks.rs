@@ -1,18 +1,17 @@
 //! The `task.*` methods, and what the plan methods and the watcher share with them: a task's JSON,
 //! the checks every task write makes, and the write that indexes and announces a task.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::documents::{RESEARCH, Remark, Replacement, Section, on_research, without_comment};
 use super::plans::Batch;
 use super::{
     ALREADY_CLAIMED, ALREADY_EXISTS, ARCHIVED, BLOCKED, DUPLICATE_ID, INVALID_PARAMS, NOT_FOUND,
     PLAN_NOT_IN_PROGRESS, RpcError, State, TASK_CLOSED, canonical, now, repo,
 };
-use crate::anchor;
 use crate::categories::Categories;
 use crate::index::{Kind, TaskRow};
 use crate::note::Reply;
@@ -152,44 +151,6 @@ pub(super) fn resolve_worktree(path: &Path) -> Result<Worktree, RpcError> {
     })
 }
 
-/// A task's research file: `research/<id>.md`, or under `archive/` once the task is archived.
-pub(super) fn research_file(vault: &Path, id: &str, archived: bool) -> PathBuf {
-    let dir = if archived {
-        "archive/research"
-    } else {
-        "research"
-    };
-    vault.join(dir).join(format!("{id}.md"))
-}
-
-/// The id of the task whose research file `file` is, when it is `<vault>/research/<id>.md`.
-pub(super) fn research_task<'a>(vault: &Path, file: &'a Path) -> Option<&'a str> {
-    if file.parent()? != vault.join("research") || file.extension()? != "md" {
-        return None;
-    }
-    file.file_stem()?.to_str()
-}
-
-/// The text of a research file, or `None` when there is none.
-fn read_research(file: &Path) -> Result<Option<String>, RpcError> {
-    match std::fs::read_to_string(file) {
-        Ok(text) => Ok(Some(text)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
-    }
-}
-
-/// `comment` with `start` and `end` where its snippet is in `research` now, and its `state`.
-fn relocated_comment(comment: &Comment, research: Option<&str>) -> Value {
-    let (mut start, mut end) = (comment.start, comment.end);
-    let state = anchor::relocate(research, &comment.snippet, &mut start, &mut end);
-    let mut value = serde_json::to_value(comment).expect("a comment serializes to JSON");
-    value["start"] = json!(start);
-    value["end"] = json!(end);
-    value["state"] = json!(state);
-    value
-}
-
 fn set_worktree(meta: &mut Frontmatter, worktree: Option<&Worktree>) {
     match worktree {
         Some(worktree) => {
@@ -278,7 +239,7 @@ impl State {
         Ok(())
     }
 
-    /// A task as the protocol's Task shape.
+    /// A task as the protocol's Task shape, with only the comments on its research.
     pub(super) fn task_json(
         &self,
         task: &Task,
@@ -286,6 +247,7 @@ impl State {
         categories: &Categories,
     ) -> Result<Value, RpcError> {
         let mut value = serde_json::to_value(task).expect("a task serializes to JSON");
+        value["comments"] = json!(on_research(&task.meta.comments));
         let archived = self.is_archived_task(file);
         self.add_task_computed(&mut value, &task.meta, file, archived, categories)?;
         Ok(value)
@@ -300,28 +262,16 @@ impl State {
         let mut value = serde_json::to_value(&row.meta).expect("a task serializes to JSON");
         value.as_object_mut().unwrap().remove("replies");
         self.add_task_computed(&mut value, &row.meta, &row.file, row.archived, categories)?;
-        let research = research_file(&self.vault, &row.meta.id, row.archived);
-        value["research"] = json!(research.is_file());
+        value["research"] = json!(self.has_research(row));
         Ok(value)
     }
 
-    /// The task at `row` as `task.get` returns it: a Task with its research file's text, and each
-    /// comment moved to where its snippet is now, with a `state`.
+    /// The task at `row` as `task.get` returns it: a Task with its research file's text, the
+    /// names of its documents, and each comment moved to where its snippet is now, with a `state`.
     fn task_with_research_json(&self, row: &TaskRow) -> Result<Value, RpcError> {
         let task = Task::read(&row.file)?;
         let mut value = self.task_json(&task, &row.file, &categories(self)?)?;
-        let file = research_file(&self.vault, &row.meta.id, row.archived);
-        let text = read_research(&file)?;
-        value["comments"] = task
-            .meta
-            .comments
-            .iter()
-            .map(|comment| relocated_comment(comment, text.as_deref()))
-            .collect();
-        value["research"] = match text {
-            Some(text) => json!({"file": file, "text": text}),
-            None => Value::Null,
-        };
+        self.add_documents(&mut value, &row.clone().try_into()?)?;
         Ok(value)
     }
 
@@ -1114,47 +1064,14 @@ pub(super) fn request(state: &mut State, params: RequestParams) -> Result<Value,
 #[derive(Deserialize)]
 pub(super) struct CommentParams {
     id: String,
-    by: String,
-    body: String,
-    start: u32,
-    end: u32,
-    snippet: String,
+    #[serde(flatten)]
+    remark: Remark,
 }
 
 pub(super) fn comment(state: &mut State, params: CommentParams) -> Result<Value, RpcError> {
     let row = state.writable_task(&params.id)?;
-    if params.body.trim().is_empty() || params.snippet.trim().is_empty() {
-        return Err(invalid("a comment needs a body and a snippet"));
-    }
-    if !research_file(&state.vault, &row.meta.id, false).is_file() {
-        return Err(invalid(format!(
-            "task {} has no research to comment on",
-            row.meta.id
-        )));
-    }
-    let categories = categories(state)?;
-    let comment = Comment {
-        id: state.next_id(),
-        by: params.by,
-        at: now(),
-        body: params.body,
-        start: params.start,
-        end: params.end,
-        snippet: params.snippet,
-    };
-    let mut batch = Batch::default();
-    let updated = state.write_task(&mut batch, &row.file, &categories, |task| {
-        let mut task = task.clone();
-        task.meta.comments.push(comment.clone());
-        task
-    })?;
-    let value = state.task_json(&updated.task, &row.file, &categories)?;
-    let mut event = value.clone();
-    event["comment"] = json!(comment);
-    let worktree = updated.task.meta.worktree.as_deref();
-    state.emit("task.commented", worktree, event);
-    state.finish(batch);
-    Ok(value)
+    let comment = state.new_comment(&row.clone().try_into()?, RESEARCH, params.remark)?;
+    state.comment_on_task(&row, comment)
 }
 
 #[derive(Deserialize)]
@@ -1168,78 +1085,70 @@ pub(super) fn comment_done(
     params: CommentDoneParams,
 ) -> Result<Value, RpcError> {
     let row = state.writable_task(&params.id)?;
-    let categories = categories(state)?;
-    let mut batch = Batch::default();
-    let updated = state.write_task_checked(&mut batch, &row.file, &categories, |_, task| {
-        let mut task = task.clone();
-        let Some(at) = task
-            .meta
-            .comments
-            .iter()
-            .position(|c| c.id == params.comment)
-        else {
-            return Err(RpcError::new(
-                NOT_FOUND,
-                format!("task {} has no comment {}", task.meta.id, params.comment),
-            ));
-        };
-        task.meta.comments.remove(at);
-        Ok(task)
-    })?;
-    state.finish(batch);
-    state.task_json(&updated.task, &row.file, &categories)
+    state.clear_task_comment(&row, RESEARCH, &params.comment)
+}
+
+impl State {
+    /// Stores `comment` on the task at `row` and announces it. Returns the Task.
+    pub(super) fn comment_on_task(
+        &mut self,
+        row: &TaskRow,
+        comment: Comment,
+    ) -> Result<Value, RpcError> {
+        let categories = categories(self)?;
+        let mut batch = Batch::default();
+        let updated = self.write_task(&mut batch, &row.file, &categories, |task| {
+            let mut task = task.clone();
+            task.meta.comments.push(comment.clone());
+            task
+        })?;
+        let value = self.task_json(&updated.task, &row.file, &categories)?;
+        let mut event = value.clone();
+        event["comment"] = json!(comment);
+        let worktree = updated.task.meta.worktree.as_deref();
+        self.emit("task.commented", worktree, event);
+        self.finish(batch);
+        Ok(value)
+    }
+
+    /// Removes the comment `id` on the document `name` of the task at `row`. Returns the Task.
+    pub(super) fn clear_task_comment(
+        &mut self,
+        row: &TaskRow,
+        name: &str,
+        id: &str,
+    ) -> Result<Value, RpcError> {
+        let categories = categories(self)?;
+        let owner = row.clone().try_into()?;
+        let mut batch = Batch::default();
+        let updated = self.write_task_checked(&mut batch, &row.file, &categories, |_, task| {
+            let mut task = task.clone();
+            task.meta.comments = without_comment(&task.meta.comments, &owner, name, id)?;
+            Ok(task)
+        })?;
+        self.finish(batch);
+        self.task_json(&updated.task, &row.file, &categories)
+    }
 }
 
 #[derive(Deserialize)]
 pub(super) struct ResearchParams {
     id: String,
-    author: String,
-    body: String,
-    heading: Option<String>,
+    #[serde(flatten)]
+    section: Section,
 }
 
 pub(super) fn research(state: &mut State, params: ResearchParams) -> Result<Value, RpcError> {
     let row = state.writable_task(&params.id)?;
-    if params.heading.as_deref().is_some_and(|h| h.contains('\n')) {
-        return Err(invalid("heading is one line"));
-    }
-    let at = now();
-    let heading = params.heading.unwrap_or_else(|| at.clone());
-    let file = research_file(&state.vault, &row.meta.id, false);
-    let mut text = read_research(&file)?.unwrap_or_default();
-    if !text.is_empty() {
-        if !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push('\n');
-    }
-    let (author, body) = (&params.author, params.body.trim_end());
-    text.push_str(&format!("## {heading}\n\n_{author}, {at}_\n\n{body}\n"));
-    write_research(state, &row, file, text)
-}
-
-/// Replaces the research file of the task at `row` with `text`, then announces it and returns the
-/// task with its research.
-fn write_research(
-    state: &mut State,
-    row: &TaskRow,
-    file: PathBuf,
-    text: String,
-) -> Result<Value, RpcError> {
-    let dir = file.parent().expect("a research file has a directory");
-    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
-    staged.write_all(text.as_bytes())?;
-    staged.persist(&file).map_err(|e| e.error)?;
-    state.seen_research.insert(file, text);
-    state.emit_task_changed(&row.meta, &row.file, vec!["research".to_owned()], None);
-    state.task_with_research_json(row)
+    state.append_section(&row.clone().try_into()?, RESEARCH, params.section)?;
+    state.task_with_research_json(&row)
 }
 
 #[derive(Deserialize)]
 pub(super) struct ResearchEditParams {
     id: String,
-    old: String,
-    new: String,
+    #[serde(flatten)]
+    replacement: Replacement,
 }
 
 pub(super) fn research_edit(
@@ -1247,21 +1156,8 @@ pub(super) fn research_edit(
     params: ResearchEditParams,
 ) -> Result<Value, RpcError> {
     let row = state.writable_task(&params.id)?;
-    let file = research_file(&state.vault, &row.meta.id, false);
-    let text = read_research(&file)?.unwrap_or_default();
-    let found = if params.old.is_empty() {
-        0
-    } else {
-        text.matches(&params.old).count()
-    };
-    if found != 1 {
-        return Err(invalid(format!(
-            "old occurs {found} times in the research of task {}, not once",
-            row.meta.id
-        )));
-    }
-    let text = text.replacen(&params.old, &params.new, 1);
-    write_research(state, &row, file, text)
+    state.replace_text(&row.clone().try_into()?, RESEARCH, &params.replacement)?;
+    state.task_with_research_json(&row)
 }
 
 /// Each repo in `repos.toml` with its worktrees: `missing` when its path is not there, and the

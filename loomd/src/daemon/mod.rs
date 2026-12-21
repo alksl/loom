@@ -3,6 +3,7 @@
 //! `PROTOCOL.md` at the repo root documents every method and event. Each connection gets a reader
 //! thread and a writer thread; all state sits behind one lock, which the watcher takes too.
 
+mod documents;
 mod plans;
 pub mod repo;
 mod tasks;
@@ -44,11 +45,14 @@ pub struct Config {
 /// Indexes the vault, then answers connections on `listener` until the process ends.
 pub fn serve(listener: UnixListener, config: &Config) -> Result<(), Error> {
     let vault = std::path::absolute(&config.vault)?;
-    for dir in
-        watch::DIRS
-            .iter()
-            .chain(&["archive/tasks", "archive/plans", "archive/research", "docs"])
-    {
+    for dir in watch::DIRS.iter().chain(&[
+        "documents/tasks",
+        "documents/plans",
+        "archive/tasks",
+        "archive/plans",
+        "archive/research",
+        "docs",
+    ]) {
         std::fs::create_dir_all(vault.join(dir))?;
     }
     let shared = Arc::new(Shared(Mutex::new(State {
@@ -57,7 +61,7 @@ pub fn serve(listener: UnixListener, config: &Config) -> Result<(), Error> {
         seen: HashMap::new(),
         seen_tasks: HashMap::new(),
         seen_plans: HashMap::new(),
-        seen_research: HashMap::new(),
+        seen_documents: HashMap::new(),
         ids: ulid::Generator::new(),
         subscribers: Vec::new(),
     })));
@@ -103,8 +107,8 @@ struct State {
     /// As `seen`, for task files. Loaded at start, so a hand edit can name the fields it changed.
     seen_tasks: HashMap<PathBuf, Task>,
     seen_plans: HashMap<PathBuf, Plan>,
-    /// The text of each research file loomd wrote or announced, so its own append stays quiet.
-    seen_research: HashMap<PathBuf, String>,
+    /// The text of each document loomd wrote or announced, so its own append stays quiet.
+    seen_documents: HashMap<PathBuf, String>,
     /// Monotonic, so tasks created in one request sort in the order they were made.
     ids: ulid::Generator,
     subscribers: Vec<Subscriber>,
@@ -145,7 +149,7 @@ impl State {
     }
 
     /// Reads every indexed task and plan file into `seen_tasks` and `seen_plans`, and every
-    /// research file into `seen_research`.
+    /// live document into `seen_documents`.
     fn load_seen(&mut self) -> Result<(), index::Error> {
         self.seen_tasks.clear();
         for row in self.index.tasks()? {
@@ -159,14 +163,10 @@ impl State {
                 self.seen_plans.insert(row.file, plan);
             }
         }
-        self.seen_research.clear();
-        let files = std::fs::read_dir(self.vault.join("research"));
-        for file in files.into_iter().flatten().flatten() {
-            let file = file.path();
-            if tasks::research_task(&self.vault, &file).is_some()
-                && let Ok(text) = std::fs::read_to_string(&file)
-            {
-                self.seen_research.insert(file, text);
+        self.seen_documents.clear();
+        for file in documents::live_files(&self.vault) {
+            if let Ok(text) = std::fs::read_to_string(&file) {
+                self.seen_documents.insert(file, text);
             }
         }
         Ok(())
@@ -306,6 +306,11 @@ fn call(
         "task.request" => tasks::request(&mut shared.lock(), parse(params)?),
         "task.comment" => tasks::comment(&mut shared.lock(), parse(params)?),
         "task.comment_done" => tasks::comment_done(&mut shared.lock(), parse(params)?),
+        "document.append" => documents::append(&mut shared.lock(), parse(params)?),
+        "document.edit" => documents::edit(&mut shared.lock(), parse(params)?),
+        "document.get" => documents::get(&shared.lock(), parse(params)?),
+        "document.comment" => documents::comment(&mut shared.lock(), parse(params)?),
+        "document.comment_done" => documents::comment_done(&mut shared.lock(), parse(params)?),
         "category.list" => tasks::category_list(&shared.lock()),
         "repo.list" => tasks::repo_list(&shared.lock()),
         "plan.add" => plans::add(&mut shared.lock(), parse(params)?),

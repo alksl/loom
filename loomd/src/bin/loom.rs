@@ -37,6 +37,9 @@ enum Command {
     /// Work with plans
     #[command(subcommand)]
     Plan(PlanCommand),
+    /// Work with the named documents of tasks and plans
+    #[command(subcommand)]
+    Document(DocumentCommand),
     /// Print the cwd's repo, worktree, whether it is the main worktree, and branch
     Repo {
         #[command(subcommand)]
@@ -337,6 +340,62 @@ enum PlanCommand {
     },
 }
 
+#[derive(Subcommand)]
+enum DocumentCommand {
+    /// Append a section to a document, its body read from stdin
+    Append {
+        /// A task's id or a plan's slug
+        owner: String,
+        name: String,
+        /// [default: $USER]
+        #[arg(long)]
+        author: Option<String>,
+        /// The section's heading [default: the current time]
+        #[arg(long)]
+        heading: Option<String>,
+    },
+    /// Replace text that occurs exactly once in a document
+    Edit {
+        /// A task's id or a plan's slug
+        owner: String,
+        name: String,
+        /// The text to replace
+        #[arg(long, allow_hyphen_values = true)]
+        old: String,
+        /// What replaces it
+        #[arg(long, allow_hyphen_values = true)]
+        new: String,
+    },
+    /// Comment on lines of a document
+    Comment {
+        /// A task's id or a plan's slug
+        owner: String,
+        name: String,
+        /// `<start>-<end>` or `<line>`, counted from 1
+        lines: String,
+        /// The comment
+        #[arg(short = 'm', long = "message")]
+        body: String,
+        /// [default: $USER]
+        #[arg(long)]
+        by: Option<String>,
+    },
+    /// Clear a comment on a document
+    CommentDone {
+        /// A task's id or a plan's slug
+        owner: String,
+        name: String,
+        /// The comment's id, as `show` prints it
+        comment: String,
+    },
+    /// Print a document and the comments on it
+    Show {
+        /// A task's id or a plan's slug
+        owner: String,
+        name: String,
+    },
+}
+
 #[derive(Clone, Copy, ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum TaskStatus {
@@ -380,6 +439,7 @@ fn main() -> ExitCode {
         Command::Task(TaskCommand::Upsert) => upsert(cli.socket),
         Command::Task(command) => task(cli.socket, cli.json, command),
         Command::Plan(command) => plan(cli.socket, cli.json, command),
+        Command::Document(command) => document(cli.socket, cli.json, command),
         Command::Repo { command: None } => repo_info(cli.json),
         Command::Repo {
             command: Some(RepoCommand::List),
@@ -771,6 +831,69 @@ fn plan(socket: Option<PathBuf>, json: bool, command: PlanCommand) -> Result<Exi
     Ok(ExitCode::SUCCESS)
 }
 
+fn document(socket: Option<PathBuf>, json: bool, command: DocumentCommand) -> Result<ExitCode> {
+    let client = connect(socket)?;
+    let (method, params) = match command {
+        DocumentCommand::Append {
+            owner,
+            name,
+            author,
+            heading,
+        } => {
+            let author = author.unwrap_or_else(user);
+            let mut body = String::new();
+            std::io::stdin().read_to_string(&mut body)?;
+            let params = json!({"owner": owner, "name": name, "author": author, "body": body,
+                                "heading": heading});
+            ("document.append", without_nulls(params))
+        }
+        DocumentCommand::Edit {
+            owner,
+            name,
+            old,
+            new,
+        } => (
+            "document.edit",
+            json!({"owner": owner, "name": name, "old": old, "new": new}),
+        ),
+        DocumentCommand::Comment {
+            owner,
+            name,
+            lines,
+            body,
+            by,
+        } => {
+            let (start, end) = line_range(&lines, &lines)?;
+            let document = client.call("document.get", json!({"owner": owner, "name": name}))?;
+            let snippet = loomd::anchor::lines(text(&document["text"]), start, end)
+                .ok_or_else(|| format!("{name}: has no lines {start}-{end}"))?;
+            let params = json!({"owner": owner, "name": name, "by": by.unwrap_or_else(user),
+                                "body": body, "start": start, "end": end, "snippet": snippet});
+            ("document.comment", params)
+        }
+        DocumentCommand::CommentDone {
+            owner,
+            name,
+            comment,
+        } => (
+            "document.comment_done",
+            json!({"owner": owner, "name": name, "comment": comment}),
+        ),
+        DocumentCommand::Show { owner, name } => {
+            ("document.get", json!({"owner": owner, "name": name}))
+        }
+    };
+    let result = client.call(method, params)?;
+    if json {
+        print_json(&result);
+    } else if method == "document.get" {
+        print!("{}{}", text(&result["text"]), comments(&result));
+    } else {
+        println!("{}  {}", text(&result["owner"]), text(&result["name"]));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 /// Prints the `/goal` command for the plan `slug`, failing when the plan has no goal.
 fn plan_goal(socket: Option<PathBuf>, slug: &str) -> Result<ExitCode> {
     let plan = connect(socket)?.call("plan.get", json!({"slug": slug}))?;
@@ -836,6 +959,7 @@ fn show_task(task: &Value) -> String {
             out += &format!("{field}: {}\n", values.join(", "));
         }
     }
+    out += &documents(task);
     out += &format!("\n{}", text(&task["body"]));
     out + &replies(task)
 }
@@ -866,9 +990,51 @@ fn show_plan(plan: &Value) -> String {
     if let Some(doc) = plan["doc"].as_str() {
         out += &format!("doc: {doc}\n");
     }
+    out += &documents(plan);
     out += &format!("\n{}\n", text(&plan["body"]).trim_end());
     steps(&mut out, &plan["tree"], 0);
     out + &replies(plan)
+}
+
+/// The comments on a Document as people read them: each one's id, who wrote it and where, the
+/// lines quoted, then its body.
+fn comments(document: &Value) -> String {
+    let mut out = String::new();
+    for comment in document["comments"].as_array().into_iter().flatten() {
+        out += &format!(
+            "\n{}  {} at {} on lines {}-{} ({}):\n",
+            text(&comment["id"]),
+            text(&comment["by"]),
+            text(&comment["at"]),
+            comment["start"],
+            comment["end"],
+            text(&comment["state"]),
+        );
+        for line in text(&comment["snippet"]).lines() {
+            out += &format!("> {line}\n");
+        }
+        out += &format!("{}\n", text(&comment["body"]).trim_end());
+    }
+    out
+}
+
+/// The line naming the documents of a Task or Plan, or nothing when it has none.
+fn documents(owner: &Value) -> String {
+    let documents = owner["documents"].as_array().into_iter().flatten();
+    let names: Vec<String> = documents
+        .map(|document| {
+            let name = text(&document["name"]);
+            match document["comments"].as_u64().unwrap_or_default() {
+                0 => name.to_owned(),
+                1 => format!("{name} (1 comment)"),
+                count => format!("{name} ({count} comments)"),
+            }
+        })
+        .collect();
+    if names.is_empty() {
+        return String::new();
+    }
+    format!("documents: {}\n", names.join(", "))
 }
 
 fn replies(value: &Value) -> String {
@@ -965,15 +1131,7 @@ fn add_params(location: &str, rev: Option<&str>, body: String) -> Result<Value> 
     let (path, lines) = location
         .rsplit_once(':')
         .ok_or_else(|| format!("{location}: expected <path>:<start>-<end>"))?;
-    let (start, end) = lines.split_once('-').unwrap_or((lines, lines));
-    let parse = |n: &str| match n.parse::<u32>() {
-        Ok(n) if n > 0 => Ok(n),
-        _ => Err(format!("{location}: line numbers start at 1")),
-    };
-    let (start, end) = (parse(start)?, parse(end)?);
-    if end < start {
-        return Err(format!("{location}: the range ends before it starts").into());
-    }
+    let (start, end) = line_range(lines, location)?;
 
     let cwd = std::env::current_dir()?.canonicalize()?;
     let top = repo::info(&cwd)?.worktree;
@@ -1002,6 +1160,20 @@ fn add_params(location: &str, rev: Option<&str>, body: String) -> Result<Value> 
         anchor["rev"] = json!(rev);
     }
     Ok(json!({"worktree": top, "anchor": anchor, "body": markdown(body)}))
+}
+
+/// The first and last line of `<start>-<end>` or `<line>`, naming `location` when it is neither.
+fn line_range(lines: &str, location: &str) -> Result<(u32, u32)> {
+    let (start, end) = lines.split_once('-').unwrap_or((lines, lines));
+    let parse = |n: &str| match n.parse::<u32>() {
+        Ok(n) if n > 0 => Ok(n),
+        _ => Err(format!("{location}: line numbers start at 1")),
+    };
+    let (start, end) = (parse(start)?, parse(end)?);
+    if end < start {
+        return Err(format!("{location}: the range ends before it starts").into());
+    }
+    Ok((start, end))
 }
 
 /// The top of the worktree holding the current directory.

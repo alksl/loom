@@ -40,6 +40,8 @@ forward to loomd:
   `task_comment_done`.
 - Plans: `plans_list`, `plan_get`, `plan_add`, `plan_set`, `plan_reply`, `plan_expand`,
   `plan_start`, `plan_complete`, `plan_archive`, and `plan_goal_check` for the Stop hook.
+- Documents of tasks and plans: `document_append`, `document_edit`, `document_get`,
+  `document_comment`, `document_comment_done`.
 - Waiting: `tasks_wait {plan?, timeout_s?}` returns as soon as a step of an in-progress plan is
   ready for the session's repo, or `[]` after `timeout_s` (300 s, at most 600). It re-checks on the
   bridge's loomd events rather than polling, so a headless session, which no push can wake, can
@@ -79,11 +81,11 @@ worktree's notes.
 
 - `category`: tasks added or triaged into that category.
 - `needs_triage`: tasks that need triage.
-- `plan`: each change to the plan's steps, a step becoming unblocked, each new revision of the
-  plan, and the plan becoming completable.
-- `repo`: the repo's new tasks, requests and research comments on its tasks, changes to their
-  status, claim, worktree, category or research, and a task becoming unblocked. `repo: true` is the
-  session's own, and the name is matched ignoring case.
+- `plan`: each change to the plan's steps or documents, comments on those documents, a step becoming
+  unblocked, each new revision of the plan, and the plan becoming completable.
+- `repo`: the repo's new tasks, requests on its tasks and comments on their documents, changes to
+  their status, claim, worktree, category or documents, and a task becoming unblocked. `repo: true`
+  is the session's own, and the name is matched ignoring case.
 
 A successful `task_claim` on a step of a plan makes the session follow that plan's revisions and
 the unblocks of its unclaimed steps for the rest of the session; `tasks_follow` lists it as
@@ -117,12 +119,16 @@ the hook and the session stops as usual.
 A request on a task with no repo reaches nobody and stays pending.
 `tasks_list {requested: true}` lists the pending requests, and `task_request_done` clears one.
 `task_research` appends findings to the task's research file as `claude`, or as the `author` a
-subagent passes, and `task_get` returns it as `research: {file, text}`.
+subagent passes, and `task_get` returns it as `research: {file, text}`. It is one of the
+[documents](../PROTOCOL.md#documents) a task or plan keeps; the others are read by name.
 
 A comment on lines of the research arrives as an `event="commented"` push with the quoted lines
 and the comment's id in `comment`. The session answers by changing the research with
 `task_research_edit`, which replaces one exact occurrence, then clears the comment with
-`task_comment_done`. `tasks_list {commented: true}` lists the tasks with comments still pending.
+`task_comment_done`. One on another document names it in `document`, is answered with
+`document_edit` and `document_comment_done`, and for a plan's document goes to the sessions
+following the plan. `tasks_list {commented: true}` lists the tasks with comments still pending on
+any document.
 
 ## Skills
 

@@ -1,6 +1,6 @@
 ---
 name: tasks
-description: Use when working loom tasks or plans — claiming and finishing a task, triaging tasks that need a category, following a task stream, answering a request on a task, writing research findings, answering a comment on a task's research, running a plan's steps, or archiving a finished plan into a doc. Also when a `<channel source="plugin:loom:loom" kind="task">` or `kind="plan"` tag arrives, or `task_claim` says a task belongs to another worktree or repo. Covers the claim contract, `tasks_list`, `tasks_follow`, triage with `task_set`, requests with `task_research` and `task_request_done`, research comments with `task_research_edit` and `task_comment_done`, and running a plan with `plan_start`, `plan_complete` and `plan_archive`. Trigger on "loom task", "claim a task", "triage", "research request", "task_research", "research comment", "archive the plan", "tasks_follow". To add a task, see `loom:todo`; to draft or revise a plan, see `loom:plan`.
+description: Use when working loom tasks or plans — claiming and finishing a task, triaging tasks that need a category, following a task stream, answering a request on a task, writing research findings, reading or writing a named document on a task or plan, answering a comment on a task's research, running a plan's steps, or archiving a finished plan into a doc. Also when a `<channel source="plugin:loom:loom" kind="task">` or `kind="plan"` tag arrives, or `task_claim` says a task belongs to another worktree or repo. Covers the claim contract, `tasks_list`, `tasks_follow`, triage with `task_set`, requests with `task_research` and `task_request_done`, research comments with `task_research_edit` and `task_comment_done`, documents with `document_append`, `document_edit`, `document_get`, `document_comment` and `document_comment_done`, and running a plan with `plan_start`, `plan_complete` and `plan_archive`. Trigger on "loom task", "claim a task", "triage", "research request", "task_research", "research comment", "document_get", "archive the plan", "tasks_follow". To add a task, see `loom:todo`; to draft or revise a plan, see `loom:plan`.
 ---
 
 # Working loom tasks and plans
@@ -53,14 +53,14 @@ Whether you commit or only stage your work is decided by how you were started, n
 Nothing is pushed until you follow a stream. `tasks_follow` takes one or more of these, and
 `tasks_unfollow` stops them.
 
-- `{repo: "<owner>/<name>"}`, any case, or `{repo: true}` for this session's repo (an error when
-  it has none): tasks added for the repo, requests and research comments on them, changes to their
-  status, claim, worktree, category or research, deletion or archiving, and a task becoming
+- `{repo: "<owner>/<name>"}`, any case, or `{repo: true}` for this session's repo (an error when it
+  has none): tasks added for the repo, requests on them and comments on their documents, changes to
+  their status, claim, worktree, category or documents, deletion or archiving, and a task becoming
   unblocked.
 - `{category: "<name>"}`: tasks added with that category, or triaged into it later.
 - `{needs_triage: true}`: each task that comes to need triage.
-- `{plan: "<slug>"}`: each change to the plan's steps, a step becoming unblocked, each new
-  revision of the plan, and the plan becoming completable.
+- `{plan: "<slug>"}`: each change to the plan's steps or documents, comments on those documents, a
+  step becoming unblocked, each new revision of the plan, and the plan becoming completable.
 
 Claiming a step of a plan also follows that plan's revisions and the unblocks of its unclaimed
 steps for the rest of the session, listed as `{revisions: "<slug>"}`. An `event="revised"` push
@@ -109,6 +109,30 @@ answers requests decides who answers comments.
   is the answer. Then `task_comment_done {id, comment}` clears it. A drifted comment's lines have
   changed since it was written; find the passage it meant by its snippet and body, or, when it no
   longer applies, clear it and say why in a `task_reply`.
+
+## Documents
+
+A task or a plan keeps any number of named documents, and the research is the one named `research`.
+Put text there that others will read or revise and that is too long for a body or a reply, under a
+name that says what it is, such as `design`.
+
+- **Finding one.** `task_get` and `plan_get` return `research` in full and list every document's
+  name under `documents`. `document_get {owner, name}` returns another one; `owner` is the task's id
+  or the plan's slug.
+- **Writing one.** `document_append {owner, name, body, heading?, author?}` adds a section and
+  creates the document on first use. `document_edit {owner, name, old, new}` replaces text that
+  occurs exactly once. When something in a document is no longer true, edit it rather than append a
+  section that contradicts it.
+- **Hearing of one.** A push names a changed document in `changed`, as `research` or
+  `document:<name>`.
+- **Commenting.** `document_comment {owner, name, body, start, end, snippet, by?}` points at lines
+  of a document for whoever revises it, where `snippet` is the whole text of those lines. When you
+  are the one revising, edit the text instead.
+- **Answering a comment.** An `event="commented"` push names the document in `document`, or names
+  none when it is the research.
+  `documents` counts the comments on each document, and `document_get` returns them. Answer as for
+  research above, with `document_edit`, then clear it with `document_comment_done {owner, name,
+  comment}`.
 
 ## Triage
 

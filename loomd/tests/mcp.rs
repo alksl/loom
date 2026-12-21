@@ -290,6 +290,11 @@ fn mcp_lists_the_tools_and_each_forwards_to_loomd() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     let expected = [
+        "document_append",
+        "document_comment",
+        "document_comment_done",
+        "document_edit",
+        "document_get",
         "note_get",
         "note_reply",
         "note_set_status",
@@ -1788,6 +1793,198 @@ fn mcp_task_research_is_by_claude_when_no_author_is_named() {
 
     let text = written["research"]["text"].as_str().unwrap();
     assert!(text.contains("_claude, "), "{text}");
+}
+
+#[test]
+fn mcp_document_tools_write_and_read_a_document_of_a_task_and_a_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    let task = shop_task(dir.path());
+    loomd_call(
+        dir.path(),
+        "plan.add",
+        json!({"slug": "cart-fix", "title": "Fix the cart"}),
+    );
+
+    for owner in [task["id"].clone(), json!("cart-fix")] {
+        let written = bridge.ok(
+            "document_append",
+            json!({"owner": owner, "name": "design", "heading": "Shape",
+                   "body": "Keep the cart."}),
+        );
+        bridge.ok(
+            "document_edit",
+            json!({"owner": owner, "name": "design", "old": "the cart", "new": "the basket"}),
+        );
+        let got = bridge.ok("document_get", json!({"owner": owner, "name": "design"}));
+
+        let text = written["text"].as_str().unwrap();
+        assert!(text.starts_with("## Shape\n\n_claude, "), "{text}");
+        let text = got["text"].as_str().unwrap();
+        assert!(text.ends_with("Keep the basket.\n"), "{text}");
+    }
+    let task = bridge.ok("task_get", json!({"id": task["id"]}));
+    let plan = bridge.ok("plan_get", json!({"slug": "cart-fix"}));
+    assert_eq!(task["documents"][0]["name"], "design");
+    assert_eq!(plan["documents"][0]["name"], "design");
+}
+
+#[test]
+fn mcp_tasks_follow_repo_pushes_a_document_written_on_one_of_its_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    let task = shop_task(dir.path());
+    bridge.ok("tasks_follow", json!({"repo": true}));
+
+    write_design(dir.path(), &task["id"]);
+
+    let params = bridge.notification()["params"].clone();
+    assert_eq!(params["meta"]["id"], task["id"]);
+    assert_eq!(params["meta"]["changed"], "document:design");
+    let content = params["content"].as_str().unwrap();
+    assert!(content.contains("document:design"), "{content}");
+    bridge.no_notification();
+}
+
+#[test]
+fn mcp_tasks_follow_plan_pushes_a_document_written_on_the_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    loomd_call(
+        dir.path(),
+        "plan.add",
+        json!({"slug": "cart-fix", "title": "Fix the cart"}),
+    );
+    bridge.ok("tasks_follow", json!({"plan": "cart-fix"}));
+
+    write_design(dir.path(), &json!("cart-fix"));
+
+    let params = bridge.notification()["params"].clone();
+    assert_eq!(
+        params["meta"],
+        json!({"kind": "plan", "event": "changed", "slug": "cart-fix",
+               "changed": "document:design"})
+    );
+    let content = params["content"].as_str().unwrap();
+    for part in ["cart-fix", "document design", "document_get"] {
+        assert!(content.contains(part), "{part} missing from {content}");
+    }
+    bridge.no_notification();
+}
+
+fn comment_on_design(dir: &Path, owner: &Value) -> Value {
+    let commented = loomd_call(
+        dir,
+        "document.comment",
+        json!({"owner": owner, "name": "design", "by": "person", "body": "Why keep it?",
+               "start": 5, "end": 5, "snippet": "Keep the cart.\n"}),
+    );
+    commented["comments"][0].clone()
+}
+
+#[test]
+fn mcp_document_comment_reaches_a_session_following_the_tasks_repo() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let task = shop_task(dir.path());
+    write_design(dir.path(), &task["id"]);
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    bridge.ok("tasks_follow", json!({"repo": true}));
+
+    let comment = comment_on_design(dir.path(), &task["id"]);
+
+    let params = bridge.notification()["params"].clone();
+    assert_eq!(
+        params["meta"],
+        json!({"kind": "task", "event": "commented", "id": task["id"], "repo": "acme/shop",
+               "comment": comment["id"], "document": "design"})
+    );
+    let content = params["content"].as_str().unwrap();
+    for part in [
+        "lines 5-5 of its document design",
+        "> Keep the cart.",
+        "Why keep it?",
+    ] {
+        assert!(content.contains(part), "{part} missing from {content}");
+    }
+    bridge.no_notification();
+}
+
+#[test]
+fn mcp_document_comment_reaches_a_session_following_the_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    loomd_call(
+        dir.path(),
+        "plan.add",
+        json!({"slug": "cart-fix", "title": "Fix the cart"}),
+    );
+    write_design(dir.path(), &json!("cart-fix"));
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    let mut other = Bridge::start(dir.path(), &shop);
+    bridge.ok("tasks_follow", json!({"plan": "cart-fix"}));
+    other.ok("tasks_follow", json!({"repo": true}));
+
+    let comment = comment_on_design(dir.path(), &json!("cart-fix"));
+
+    let params = bridge.notification()["params"].clone();
+    assert_eq!(
+        params["meta"],
+        json!({"kind": "plan", "event": "commented", "slug": "cart-fix",
+               "comment": comment["id"], "document": "design"})
+    );
+    let content = params["content"].as_str().unwrap();
+    for part in [
+        "Fix the cart",
+        "document design",
+        "> Keep the cart.",
+        "Why keep it?",
+    ] {
+        assert!(content.contains(part), "{part} missing from {content}");
+    }
+    bridge.no_notification();
+    other.no_notification();
+}
+
+#[test]
+fn mcp_document_comment_tools_place_a_comment_and_clear_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    let task = shop_task(dir.path());
+    write_design(dir.path(), &task["id"]);
+
+    let commented = bridge.ok(
+        "document_comment",
+        json!({"owner": task["id"], "name": "design", "body": "Why keep it?", "start": 5,
+               "end": 5, "snippet": "Keep the cart.\n"}),
+    );
+    let comment = &commented["comments"][0];
+    let cleared = bridge.ok(
+        "document_comment_done",
+        json!({"owner": task["id"], "name": "design", "comment": comment["id"]}),
+    );
+
+    assert_eq!(comment["by"], "claude");
+    assert_eq!(cleared["comments"], json!([]));
+}
+
+/// Writes a document `design` on `owner`, whose line 5 is `Keep the cart.`.
+fn write_design(dir: &Path, owner: &Value) {
+    loomd_call(
+        dir,
+        "document.append",
+        json!({"owner": owner, "name": "design", "author": "scout", "body": "Keep the cart."}),
+    );
 }
 
 #[test]

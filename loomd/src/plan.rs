@@ -6,6 +6,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::note::{self, Reply};
+use crate::task::Comment;
 
 pub use crate::note::{Error, Result};
 
@@ -33,6 +34,9 @@ pub struct Frontmatter {
     pub repos: Vec<String>,
     #[serde(default)]
     pub doc: Option<String>,
+    /// Comments on lines of the plan's documents, until a session clears each.
+    #[serde(default)]
+    pub comments: Vec<Comment>,
     #[serde(default)]
     pub replies: Vec<Reply>,
 }
@@ -149,6 +153,7 @@ The overview: why the plan exists and how its steps fit together.
                     goal: None,
                     repos: vec!["acme/shop".into()],
                     doc: None,
+                    comments: vec![],
                     replies: vec![],
                 },
                 body: "The overview: why the plan exists and how its steps fit together.\n".into(),

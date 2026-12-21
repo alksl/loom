@@ -537,6 +537,89 @@ fn cli_task_request_research_and_drop_a_task() {
 }
 
 #[test]
+fn cli_document_commands_write_and_show_a_document_of_a_task_and_a_plan() {
+    let daemon = Daemon::start();
+    let repo = Repo::new();
+    let cwd = &repo.path;
+    let task = daemon.json(cwd, &["task", "add", "Fix the cart"]);
+    let id = task["id"].as_str().unwrap();
+    daemon.ok(cwd, &["plan", "add", "cart-fix", "Fix the cart"]);
+
+    for owner in [id, "cart-fix"] {
+        let args = [
+            "document",
+            "append",
+            owner,
+            "design",
+            "--author",
+            "scout",
+            "--heading",
+            "Shape",
+        ];
+        let out = daemon.loom_stdin(cwd, &args, "- Keep the cart.\n");
+        assert!(out.status.success(), "{}", stderr(&out));
+        let edit = [
+            "document", "edit", owner, "design", "--old", "- Keep", "--new", "- Drop",
+        ];
+        let edited = daemon.ok(cwd, &edit);
+        let shown = daemon.ok(cwd, &["document", "show", owner, "design"]);
+
+        assert_eq!(edited, format!("{owner}  design\n"));
+        assert!(shown.starts_with("## Shape\n\n_scout, "), "{shown}");
+        assert!(shown.ends_with("_\n\n- Drop the cart.\n"), "{shown}");
+    }
+    let task = daemon.ok(cwd, &["task", "show", id]);
+    let plan = daemon.ok(cwd, &["plan", "show", "cart-fix"]);
+    for shown in [task, plan] {
+        assert!(shown.contains("documents: design\n"), "{shown}");
+    }
+}
+
+#[test]
+fn cli_document_comment_quotes_the_lines_and_comment_done_clears_it() {
+    let daemon = Daemon::start();
+    let repo = Repo::new();
+    let cwd = &repo.path;
+    daemon.ok(cwd, &["plan", "add", "cart-fix", "Fix the cart"]);
+    let append = [
+        "document", "append", "cart-fix", "design", "--author", "scout",
+    ];
+    daemon.loom_stdin(cwd, &append, "Keep the cart.\n\nDrop the tax.\n");
+    let comment = [
+        "document", "comment", "cart-fix", "design", "5-7", "-m", "Why?", "--by", "anton",
+    ];
+
+    let commented = daemon.json(cwd, &comment);
+    let shown = daemon.ok(cwd, &["document", "show", "cart-fix", "design"]);
+    let plan = daemon.ok(cwd, &["plan", "show", "cart-fix"]);
+    let beyond = daemon.loom(
+        cwd,
+        &[
+            "document", "comment", "cart-fix", "design", "99", "-m", "Why?",
+        ],
+    );
+    let id = commented["comments"][0]["id"].as_str().unwrap();
+    let cleared = daemon.json(cwd, &["document", "comment-done", "cart-fix", "design", id]);
+
+    assert_eq!(commented["comments"][0]["by"], "anton");
+    assert_eq!(
+        commented["comments"][0]["snippet"],
+        "Keep the cart.\n\nDrop the tax.\n"
+    );
+    for part in [id, "anton", "lines 5-7", "> Keep the cart.", "Why?"] {
+        assert!(shown.contains(part), "{part} missing from {shown}");
+    }
+    assert!(plan.contains("documents: design (1 comment)\n"), "{plan}");
+    assert!(!beyond.status.success());
+    assert!(
+        stderr(&beyond).contains("has no lines 99-99"),
+        "{}",
+        stderr(&beyond)
+    );
+    assert_eq!(cleared["comments"], json!([]));
+}
+
+#[test]
 fn cli_plan_commands_run_a_plan_from_proposal_to_archived_doc() {
     let daemon = Daemon::start();
     let repo = Repo::new();

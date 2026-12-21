@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use common::{Client, Daemon, Repo};
 use serde_json::{Value, json};
@@ -449,6 +449,455 @@ fn plan_archive_writes_the_doc_and_moves_the_plan_and_its_tasks() {
     assert_eq!(again["task"]["title"], "From GitHub");
     assert_eq!(again["task"]["archived"], true);
     client.no_event();
+}
+
+fn append(client: &mut Client, owner: &Value, name: &str, body: &str) -> Value {
+    client.ok(
+        "document.append",
+        json!({"owner": owner, "name": name, "author": "scout", "body": body}),
+    )
+}
+
+/// A completed plan `slug` whose one step is done, and that step's id.
+fn completed_plan(client: &mut Client, slug: &str) -> Value {
+    let plan = add_plan(client, slug, json!([{"title": "One"}]));
+    let step = plan["tree"][0]["id"].clone();
+    client.ok("plan.start", json!({"slug": slug}));
+    client.ok("task.set", json!({"id": step, "status": "done"}));
+    client.ok("plan.complete", json!({"slug": slug}));
+    step
+}
+
+#[test]
+fn plan_document_is_announced_and_leaves_the_revision_alone() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let plan = add_plan(&mut client, "shop", json!([]));
+    client.ok("subscribe", json!({}));
+
+    let design = append(&mut client, &json!("shop"), "design", "Keep the cart.");
+    let designed = client.event();
+    let research = append(&mut client, &json!("shop"), "research", "It is slow.");
+    let researched = client.event();
+    client.no_event();
+
+    let dir = daemon.vault().join("documents/plans/shop");
+    assert_eq!(file(&design), dir.join("design.md"));
+    assert_eq!(file(&research), dir.join("research.md"));
+    assert_eq!(designed["method"], "plan.changed");
+    assert_eq!(designed["params"]["slug"], "shop");
+    assert_eq!(designed["params"]["changed"], json!(["document:design"]));
+    assert_eq!(researched["params"]["changed"], json!(["research"]));
+    let got = client.ok("plan.get", json!({"slug": "shop"}));
+    assert_eq!(got["revision"], plan["revision"]);
+    assert_eq!(
+        got["research"],
+        json!({"file": research["file"], "text": research["text"]})
+    );
+    assert_eq!(got["documents"][0]["name"], "design");
+    assert_eq!(got["documents"][1]["name"], "research");
+    assert!(!got.to_string().contains("Keep the cart."), "{got}");
+}
+
+fn comment(client: &mut Client, owner: &Value, name: &str, body: &str) -> Value {
+    client.ok(
+        "document.comment",
+        json!({"owner": owner, "name": name, "by": "person", "body": body, "start": 5, "end": 5,
+               "snippet": "Keep the cart.\n"}),
+    )
+}
+
+#[test]
+fn plan_document_comment_is_stored_and_announced_and_leaves_the_revision_alone() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let plan = add_plan(&mut client, "shop", json!([]));
+    append(&mut client, &json!("shop"), "design", "Keep the cart.");
+    client.ok("subscribe", json!({}));
+
+    let commented = comment(&mut client, &json!("shop"), "design", "Why keep it?");
+
+    let id = &commented["comments"][0]["id"];
+    let changed = client.event();
+    assert_eq!(changed["method"], "plan.changed");
+    assert_eq!(changed["params"]["changed"], json!(["comments"]));
+    assert_eq!(changed["params"]["revision"], plan["revision"]);
+    let event = client.event();
+    assert_eq!(event["method"], "plan.commented");
+    assert_eq!(event["params"]["slug"], "shop");
+    assert_eq!(event["params"]["comments"], json!([]));
+    assert_eq!(event["params"]["comment"]["id"], *id);
+    assert_eq!(event["params"]["comment"]["document"], "design");
+    client.no_event();
+
+    let done = client.ok(
+        "document.comment_done",
+        json!({"owner": "shop", "name": "design", "comment": id}),
+    );
+    assert_eq!(done["comments"], json!([]));
+    let cleared = client.event();
+    assert_eq!(cleared["params"]["changed"], json!(["comments"]));
+    assert_eq!(cleared["params"]["revision"], plan["revision"]);
+    client.no_event();
+    assert_eq!(
+        client.error_code(
+            "document.comment_done",
+            json!({"owner": "shop", "name": "design", "comment": id}),
+        ),
+        -32001
+    );
+}
+
+#[test]
+fn plan_get_returns_only_comments_on_research_and_counts_the_others() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    add_plan(&mut client, "shop", json!([]));
+    for name in ["design", "research"] {
+        append(&mut client, &json!("shop"), name, "Keep the cart.");
+        comment(&mut client, &json!("shop"), name, name);
+    }
+
+    let got = client.ok("plan.get", json!({"slug": "shop"}));
+    let set = client.ok("plan.set", json!({"slug": "shop", "title": "t"}));
+    let listed = client.ok("plan.list", json!({}));
+
+    for plan in [&got, &set] {
+        let comments = plan["comments"].as_array().unwrap();
+        assert_eq!(comments.len(), 1, "{plan}");
+        assert_eq!(comments[0]["body"], "research");
+    }
+    assert_eq!(got["comments"][0]["state"], "ok");
+    assert_eq!(
+        got["documents"],
+        json!([{"name": "design", "comments": 1}, {"name": "research", "comments": 1}])
+    );
+    assert!(listed[0].get("comments").is_none(), "{listed}");
+}
+
+#[test]
+fn plan_archive_keeps_comments_readable_and_takes_no_more() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    completed_plan(&mut client, "shop");
+    append(&mut client, &json!("shop"), "design", "Keep the cart.");
+    let commented = comment(&mut client, &json!("shop"), "design", "Why keep it?");
+    client.ok("plan.archive", json!({"slug": "shop", "body": "# Shop\n"}));
+
+    let got = client.ok("document.get", json!({"owner": "shop", "name": "design"}));
+
+    assert_eq!(got["comments"], commented["comments"]);
+    for (method, params) in [
+        (
+            "document.comment",
+            json!({"by": "person", "body": "b", "start": 5, "end": 5, "snippet": "s"}),
+        ),
+        (
+            "document.comment_done",
+            json!({"comment": got["comments"][0]["id"]}),
+        ),
+    ] {
+        let mut params = params;
+        params["owner"] = json!("shop");
+        params["name"] = json!("design");
+        assert_eq!(client.error_code(method, params), -32013, "{method}");
+    }
+}
+
+#[test]
+fn plan_document_saved_by_hand_is_announced() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    add_plan(&mut client, "shop", json!([]));
+    client.ok("subscribe", json!({}));
+    let dir = daemon.vault().join("documents/plans/shop");
+
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("design.md"), "By hand.\n").unwrap();
+
+    let event = client.event();
+    assert_eq!(event["method"], "plan.changed");
+    assert_eq!(event["params"]["changed"], json!(["document:design"]));
+    client.no_event();
+}
+
+#[test]
+fn plan_archive_moves_the_documents_of_the_plan_and_its_tasks() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let step = completed_plan(&mut client, "shop");
+    let id = step.as_str().unwrap();
+    let plan_design = append(&mut client, &json!("shop"), "design", "Keep the cart.");
+    append(&mut client, &json!("shop"), "research", "It is slow.");
+    let step_design = append(&mut client, &step, "design", "Drop the tax.");
+    append(&mut client, &step, "research", "In the cart.");
+    client.ok("subscribe", json!({}));
+
+    client.ok("plan.archive", json!({"slug": "shop", "body": "# Shop\n"}));
+
+    let archive = daemon.vault().join("archive");
+    for (owner, name, path, body) in [
+        (
+            json!("shop"),
+            "design",
+            "documents/plans/shop/design.md".to_owned(),
+            "Keep the cart.",
+        ),
+        (
+            json!("shop"),
+            "research",
+            "documents/plans/shop/research.md".to_owned(),
+            "It is slow.",
+        ),
+        (
+            step.clone(),
+            "design",
+            format!("documents/tasks/{id}/design.md"),
+            "Drop the tax.",
+        ),
+        (
+            step.clone(),
+            "research",
+            format!("research/{id}.md"),
+            "In the cart.",
+        ),
+    ] {
+        let got = client.ok("document.get", json!({"owner": owner, "name": name}));
+        assert_eq!(file(&got), archive.join(path));
+        assert!(got["text"].as_str().unwrap().contains(body), "{got}");
+        assert_eq!(got["archived"], true);
+        for (method, params) in [
+            (
+                "document.append",
+                json!({"author": "scout", "body": "Late."}),
+            ),
+            ("document.edit", json!({"old": body, "new": "Late."})),
+        ] {
+            let mut params = params;
+            params["owner"] = owner.clone();
+            params["name"] = json!(name);
+            assert_eq!(
+                client.error_code(method, params),
+                -32013,
+                "{method} {owner}"
+            );
+        }
+    }
+    assert!(!file(&plan_design).parent().unwrap().exists());
+    assert!(!file(&step_design).parent().unwrap().exists());
+    assert_eq!(client.event()["params"]["archived"], true);
+    let (methods, params) = methods_until_plan_changed(&mut client);
+    assert!(methods.is_empty(), "{methods:?}");
+    assert_eq!(params["archived"], true);
+    client.no_event();
+}
+
+#[test]
+fn plan_archive_retry_moves_the_documents_that_are_left() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let step = completed_plan(&mut client, "shop");
+    let id = step.as_str().unwrap();
+    let plan_design = append(&mut client, &json!("shop"), "design", "Keep the cart.");
+    append(&mut client, &json!("shop"), "notes", "Ask first.");
+    let step_design = append(&mut client, &step, "design", "Drop the tax.");
+    append(&mut client, &step, "research", "In the cart.");
+    let archive = daemon.vault().join("archive");
+    for (document, dir) in [
+        (&plan_design, "documents/plans/shop".to_owned()),
+        (&step_design, format!("documents/tasks/{id}")),
+    ] {
+        std::fs::create_dir_all(archive.join(&dir)).unwrap();
+        std::fs::rename(file(document), archive.join(dir).join("design.md")).unwrap();
+    }
+
+    client.ok("plan.archive", json!({"slug": "shop", "body": "# Shop\n"}));
+
+    for (path, body) in [
+        (
+            "documents/plans/shop/design.md".to_owned(),
+            "Keep the cart.",
+        ),
+        ("documents/plans/shop/notes.md".to_owned(), "Ask first."),
+        (format!("documents/tasks/{id}/design.md"), "Drop the tax."),
+        (format!("research/{id}.md"), "In the cart."),
+    ] {
+        let text = std::fs::read_to_string(archive.join(&path)).unwrap();
+        assert!(text.contains(body), "{path}: {text}");
+    }
+}
+
+/// A move stopped by a step's documents leaves the step in `tasks/`, where a retry finds it.
+#[test]
+fn plan_archive_retry_after_a_step_was_stopped_moves_its_documents() {
+    for name in ["design", "research"] {
+        let daemon = Daemon::start();
+        let mut client = daemon.client();
+        let step = completed_plan(&mut client, "shop");
+        let id = step.as_str().unwrap();
+        append(&mut client, &step, "design", "Drop the tax.");
+        append(&mut client, &step, "research", "In the cart.");
+        let archive = daemon.vault().join("archive");
+        let taken = if name == "research" {
+            archive.join(format!("research/{id}.md"))
+        } else {
+            archive.join(format!("documents/tasks/{id}/design.md"))
+        };
+        std::fs::create_dir_all(taken.parent().unwrap()).unwrap();
+        std::fs::write(&taken, "Old.\n").unwrap();
+        let body = json!({"slug": "shop", "body": "# Shop\n"});
+
+        let refused = client.error_code("plan.archive", body.clone());
+        let kept = std::fs::read_to_string(&taken).unwrap();
+        std::fs::remove_file(&taken).unwrap();
+        client.ok("plan.archive", body);
+
+        assert_eq!(refused, -32010, "{name}");
+        assert_eq!(kept, "Old.\n", "{name}");
+        for (name, body) in [("design", "Drop the tax."), ("research", "In the cart.")] {
+            let got = client.ok("document.get", json!({"owner": step, "name": name}));
+            assert_eq!(got["archived"], true);
+            assert!(got["text"].as_str().unwrap().contains(body), "{got}");
+        }
+    }
+}
+
+#[test]
+fn plan_with_a_slug_that_is_no_plain_file_name_has_no_documents() {
+    let outside = tempfile::tempdir().unwrap();
+    let absolute = outside.path().join("plan").to_str().unwrap().to_owned();
+    for slug in ["../../../outside", &absolute, "a/b", ".."] {
+        let daemon = Daemon::start_with(|vault| {
+            std::fs::create_dir_all(vault.join("plans")).unwrap();
+            let text = format!(
+                "---\nslug: {slug}\ncreated: 2026-11-15T09:00:00Z\ntitle: t\nstatus: completed\n---\n"
+            );
+            std::fs::write(vault.join("plans/hand.md"), text).unwrap();
+        });
+        let mut client = daemon.client();
+
+        for (method, params) in [
+            (
+                "document.append",
+                json!({"owner": slug, "name": "design", "author": "a", "body": "b"}),
+            ),
+            ("document.get", json!({"owner": slug, "name": "design"})),
+            ("plan.get", json!({"slug": slug})),
+            ("plan.archive", json!({"slug": slug, "body": "b"})),
+        ] {
+            assert_eq!(client.error_code(method, params), -32602, "{method} {slug}");
+        }
+
+        assert_eq!(client.ok("plan.list", json!({}))[0]["slug"], *slug);
+        assert_eq!(entries(outside.path()), 0, "{slug}");
+        assert_eq!(entries(&daemon.vault().join("docs")), 0, "{slug}");
+        assert_eq!(
+            entries(&daemon.vault().join("documents/plans")),
+            0,
+            "{slug}"
+        );
+        assert!(!daemon.vault().join("../outside").exists());
+    }
+}
+
+#[test]
+fn plan_expand_refuses_a_slug_that_is_no_plain_file_name_before_it_adds_a_step() {
+    let daemon = Daemon::start_with(|vault| {
+        std::fs::create_dir_all(vault.join("plans")).unwrap();
+        std::fs::write(
+            vault.join("plans/hand.md"),
+            "---\nslug: a/b\ncreated: 2026-11-15T09:00:00Z\ntitle: t\nstatus: in_progress\n---\n",
+        )
+        .unwrap();
+    });
+    let mut client = daemon.client();
+
+    let code = client.error_code(
+        "plan.expand",
+        json!({"slug": "a/b", "steps": [{"title": "Later"}]}),
+    );
+
+    assert_eq!(code, -32602);
+    assert_eq!(client.ok("task.list", json!({})), json!([]));
+}
+
+#[test]
+fn plan_archive_refuses_a_step_whose_id_is_no_plain_file_name_before_it_writes() {
+    let daemon = Daemon::start_with(|vault| {
+        for dir in ["plans", "tasks"] {
+            std::fs::create_dir_all(vault.join(dir)).unwrap();
+        }
+        let front = "created: 2026-11-15T09:00:00Z\ntitle: t";
+        for (file, text) in [
+            (
+                "plans/shop.md",
+                format!("slug: shop\n{front}\nstatus: completed"),
+            ),
+            (
+                "tasks/a.md",
+                format!("id: a\n{front}\nstatus: done\nplan: shop"),
+            ),
+            (
+                "tasks/b.md",
+                format!("id: ../b\n{front}\nstatus: done\nplan: shop"),
+            ),
+        ] {
+            std::fs::write(vault.join(file), format!("---\n{text}\n---\n")).unwrap();
+        }
+    });
+    let mut client = daemon.client();
+
+    let code = client.error_code("plan.archive", json!({"slug": "shop", "body": "b"}));
+
+    assert_eq!(code, -32602);
+    assert_eq!(entries(&daemon.vault().join("docs")), 0);
+    assert!(daemon.vault().join("tasks/a.md").is_file());
+}
+
+fn entries(dir: &Path) -> usize {
+    std::fs::read_dir(dir).unwrap().count()
+}
+
+#[test]
+fn plan_archive_never_replaces_a_document_in_the_archive() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    completed_plan(&mut client, "shop");
+    let design = append(&mut client, &json!("shop"), "design", "New.");
+    let archived = daemon.vault().join("archive/documents/plans/shop");
+    std::fs::create_dir_all(&archived).unwrap();
+    std::fs::write(archived.join("design.md"), "Old.\n").unwrap();
+
+    let code = client.error_code("plan.archive", json!({"slug": "shop", "body": "# Shop\n"}));
+
+    assert_eq!(code, -32010);
+    assert_eq!(
+        std::fs::read_to_string(archived.join("design.md")).unwrap(),
+        "Old.\n"
+    );
+    assert!(file(&design).is_file());
+    assert_eq!(
+        client.ok("plan.get", json!({"slug": "shop"}))["status"],
+        "completed"
+    );
+}
+
+#[test]
+fn plan_add_refuses_a_slug_whose_documents_an_earlier_plan_left() {
+    for left in ["documents/plans/shop", "archive/documents/plans/shop"] {
+        let daemon = Daemon::start();
+        let mut client = daemon.client();
+        let dir = daemon.vault().join(left);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("design.md"), "The old plan's.\n").unwrap();
+
+        let refused = client.error_code("plan.add", json!({"slug": "shop", "title": "t"}));
+        std::fs::remove_file(dir.join("design.md")).unwrap();
+        let added = client.ok("plan.add", json!({"slug": "shop", "title": "t"}));
+
+        assert_eq!(refused, -32010, "{left}");
+        assert_eq!(added["documents"], json!([]));
+    }
 }
 
 #[test]

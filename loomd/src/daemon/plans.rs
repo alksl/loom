@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::tasks::{OneOrMany, Step, categories, check_repo, invalid, repos, research_file};
+use super::documents::{left_by_plan, on_research, without_comment};
+use super::tasks::{OneOrMany, Step, categories, check_repo, invalid, repos};
 use super::{
     ALREADY_EXISTS, ARCHIVED, DUPLICATE_ID, NOT_FOUND, PLAN_NOT_COMPLETE, PLAN_NOT_IN_PROGRESS,
     PLAN_NOT_PROPOSED, PLAN_REVISED, PLAN_UNFINISHED, RpcError, State, now,
@@ -16,7 +17,7 @@ use crate::categories::Categories;
 use crate::index::{PlanRow, TaskRow};
 use crate::note::Reply;
 use crate::plan::{self, Frontmatter, Plan, Status};
-use crate::task::{self, Task, present};
+use crate::task::{self, Comment, Task, present};
 
 /// The tasks of a plan's tree, counted by status.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -137,20 +138,31 @@ impl State {
         Ok(())
     }
 
-    /// A plan as the protocol's Plan shape, with `tree` when asked.
-    fn plan_json(&self, file: &Path, with_tree: bool) -> Result<Value, RpcError> {
+    /// A plan as the protocol's Plan shape, with only the comments on its research, and without
+    /// `tree`, `research` and `documents`.
+    fn plan_json(&self, file: &Path) -> Result<Value, RpcError> {
         let plan = Plan::read(file)?;
         let mut value = serde_json::to_value(&plan).expect("a plan serializes to JSON");
+        value["comments"] = json!(on_research(&plan.meta.comments));
         self.add_plan_computed(&mut value, &plan.meta, file)?;
-        if with_tree {
-            value["tree"] = self.tree(&plan.meta.slug, &categories(self)?)?;
-        }
+        Ok(value)
+    }
+
+    /// The plan `slug` as `plan.get` returns it: a Plan with its `tree`, its research's text and
+    /// the names of its documents.
+    fn whole_plan_json(&self, slug: &str) -> Result<Value, RpcError> {
+        let row = self.find_plan(slug)?;
+        let mut value = self.plan_json(&row.file)?;
+        value["tree"] = self.tree(slug, &categories(self)?)?;
+        self.add_documents(&mut value, &row.try_into()?)?;
         Ok(value)
     }
 
     fn plan_entry_json(&self, row: &PlanRow) -> Result<Value, RpcError> {
         let mut value = serde_json::to_value(&row.meta).expect("a plan serializes to JSON");
-        value.as_object_mut().unwrap().remove("replies");
+        let fields = value.as_object_mut().unwrap();
+        fields.remove("replies");
+        fields.remove("comments");
         self.add_plan_computed(&mut value, &row.meta, &row.file)?;
         Ok(value)
     }
@@ -207,6 +219,45 @@ impl State {
         if !updated.changed.is_empty() {
             self.plan_written(batch, file, &updated.plan, updated.changed)?;
         }
+        Ok(())
+    }
+
+    /// Stores `comment` on the plan at `row` and announces it.
+    pub(super) fn comment_on_plan(
+        &mut self,
+        row: &PlanRow,
+        comment: Comment,
+    ) -> Result<(), RpcError> {
+        let mut batch = Batch::default();
+        self.write_plan(&mut batch, &row.file, |plan| {
+            let mut plan = plan.clone();
+            plan.meta.comments.push(comment.clone());
+            plan
+        })?;
+        self.finish(batch);
+        let mut event = self.plan_json(&row.file)?;
+        event["comment"] = json!(comment);
+        self.emit("plan.commented", None, event);
+        Ok(())
+    }
+
+    /// Removes the comment `id` on the document `name` of the plan at `row`.
+    pub(super) fn clear_plan_comment(
+        &mut self,
+        row: &PlanRow,
+        name: &str,
+        id: &str,
+    ) -> Result<(), RpcError> {
+        let plan = Plan::read(&row.file)?;
+        let owner = row.clone().try_into()?;
+        let left = without_comment(&plan.meta.comments, &owner, name, id)?;
+        let mut batch = Batch::default();
+        self.write_plan(&mut batch, &row.file, |plan| {
+            let mut plan = plan.clone();
+            plan.meta.comments = left.clone();
+            plan
+        })?;
+        self.finish(batch);
         Ok(())
     }
 
@@ -349,6 +400,16 @@ pub(super) fn add(state: &mut State, params: AddParams) -> Result<Value, RpcErro
             format!("plan {} already exists", params.slug),
         ));
     }
+    if let Some(dir) = left_by_plan(&state.vault, &params.slug) {
+        return Err(RpcError::new(
+            ALREADY_EXISTS,
+            format!(
+                "{} holds documents of an earlier plan {}; move or delete them first",
+                dir.display(),
+                params.slug
+            ),
+        ));
+    }
     let categories = categories(state)?;
     let known = repos(state)?;
     for repo in &params.repos {
@@ -375,6 +436,7 @@ pub(super) fn add(state: &mut State, params: AddParams) -> Result<Value, RpcErro
             goal: params.goal,
             repos: params.repos,
             doc: params.doc,
+            comments: vec![],
             replies: vec![],
         },
         body: params.body,
@@ -389,7 +451,7 @@ pub(super) fn add(state: &mut State, params: AddParams) -> Result<Value, RpcErro
         state.create_task(&mut batch, &categories, task)?;
     }
     state.finish(batch);
-    state.plan_json(&file, true)
+    state.whole_plan_json(&slug)
 }
 
 /// The plan's repo when `repos` names exactly one.
@@ -414,8 +476,7 @@ pub(super) struct SlugParams {
 }
 
 pub(super) fn get(state: &State, params: SlugParams) -> Result<Value, RpcError> {
-    let row = state.find_plan(&params.slug)?;
-    state.plan_json(&row.file, true)
+    state.whole_plan_json(&params.slug)
 }
 
 #[derive(Deserialize)]
@@ -510,7 +571,7 @@ pub(super) fn set(state: &mut State, params: SetParams) -> Result<Value, RpcErro
         plan
     })?;
     state.finish(batch);
-    state.plan_json(&row.file, false)
+    state.plan_json(&row.file)
 }
 
 #[derive(Deserialize)]
@@ -538,7 +599,7 @@ pub(super) fn reply(state: &mut State, params: ReplyParams) -> Result<Value, Rpc
         plan
     })?;
     state.finish(batch);
-    state.plan_json(&row.file, false)
+    state.plan_json(&row.file)
 }
 
 #[derive(Deserialize)]
@@ -552,6 +613,8 @@ pub(super) struct ExpandParams {
 
 pub(super) fn expand(state: &mut State, params: ExpandParams) -> Result<Value, RpcError> {
     let row = state.writable_plan(&params.slug)?;
+    // The answer lists the plan's documents, so a slug that can have none fails before any write.
+    super::documents::Owner::try_from(row.clone())?;
     check_revision(&row, params.revision)?;
     if !matches!(row.meta.status, Status::Proposed | Status::InProgress) {
         return Err(RpcError::new(
@@ -590,7 +653,7 @@ pub(super) fn expand(state: &mut State, params: ExpandParams) -> Result<Value, R
         state.create_task(&mut batch, &categories, task)?;
     }
     state.finish(batch);
-    state.plan_json(&row.file, true)
+    state.whole_plan_json(&params.slug)
 }
 
 /// Moves the plan `slug` from `from` to `to`, failing with `code` from any other status.
@@ -619,7 +682,7 @@ fn transition(
         plan
     })?;
     state.finish(batch);
-    state.plan_json(&row.file, false)
+    state.plan_json(&row.file)
 }
 
 pub(super) fn start(state: &mut State, params: SlugParams) -> Result<Value, RpcError> {
@@ -668,10 +731,9 @@ pub(super) struct ArchiveParams {
     body: String,
 }
 
-/// Writes the doc, moves the plan's tasks to `archive/tasks/` and their research files to
-/// `archive/research/`, then writes the archived plan to
-/// `archive/plans/` and removes it from `plans/`. Until that last step the plan stays completed in
-/// `plans/`, so a failure part-way can be retried.
+/// Writes the doc, moves the plan's tasks and the documents of both to the archive, then writes the
+/// archived plan to `archive/plans/` and removes it from `plans/`. Until that last step the plan
+/// stays completed in `plans/`, so a failure part-way can be retried.
 pub(super) fn archive(state: &mut State, params: ArchiveParams) -> Result<Value, RpcError> {
     // A move cut off after the archived copy was written leaves one plan, by `created`, in both
     // places; the live one is redone, replacing the copy.
@@ -691,6 +753,13 @@ pub(super) fn archive(state: &mut State, params: ArchiveParams) -> Result<Value,
             ),
         ));
     }
+    let owner = row.clone().try_into()?;
+    let mut steps = Vec::new();
+    for task in state.index.tasks_in_plan(&params.slug)? {
+        if !task.archived {
+            steps.push((task.clone().try_into()?, task));
+        }
+    }
     let doc = match &row.meta.doc {
         Some(doc) => PathBuf::from(doc),
         None => state.vault.join("docs").join(format!("{}.md", params.slug)),
@@ -703,16 +772,9 @@ pub(super) fn archive(state: &mut State, params: ArchiveParams) -> Result<Value,
     let mut batch = Batch::default();
     batch.touch(state, &params.slug)?;
     let tasks_dir = state.vault.join("archive/tasks");
-    for task in state.index.tasks_in_plan(&params.slug)? {
-        if task.archived {
-            continue;
-        }
-        // The research goes first, so a retry never finds an archived task that left it behind.
-        let research = research_file(&state.vault, &task.meta.id, false);
-        if research.exists() {
-            std::fs::rename(&research, research_file(&state.vault, &task.meta.id, true))?;
-            state.seen_research.remove(&research);
-        }
+    for (owner, task) in &steps {
+        // Its documents go first, so a retry never finds an archived task that left them behind.
+        state.archive_documents(owner)?;
         let dest = tasks_dir.join(task.file.file_name().expect("a task file has a name"));
         std::fs::rename(&task.file, &dest)?;
         state.index.remove(&task.file)?;
@@ -723,6 +785,7 @@ pub(super) fn archive(state: &mut State, params: ArchiveParams) -> Result<Value,
         state.emit_task_changed(&task.meta, &dest, vec![], Some("archived"));
     }
 
+    state.archive_documents(&owner)?;
     let plans_dir = state.vault.join("archive/plans");
     let dest = plans_dir.join(format!("{}.md", params.slug));
     let doc = doc.to_string_lossy().into_owned();
@@ -738,5 +801,5 @@ pub(super) fn archive(state: &mut State, params: ArchiveParams) -> Result<Value,
     state.plan_written(&mut batch, &dest, &updated.plan, updated.changed)?;
     batch.touch(state, &params.slug)?.flag = Some("archived");
     state.finish(batch);
-    state.plan_json(&dest, true)
+    state.whole_plan_json(&params.slug)
 }

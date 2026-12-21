@@ -93,6 +93,7 @@ fn task_add_fills_in_the_task_and_get_and_list_find_it() {
     );
     let mut got = task.clone();
     got["research"] = json!(null);
+    got["documents"] = json!([]);
     assert_eq!(client.ok("task.get", json!({"id": id})), got);
 
     let mut entry = task.clone();
@@ -454,7 +455,9 @@ fn task_set_writes_only_the_fields_given_and_locks_status_and_category() {
         "a model triage locked the category"
     );
     let mut got = client.ok("task.get", json!({"id": id}));
-    got.as_object_mut().unwrap().remove("research");
+    for field in ["research", "documents"] {
+        got.as_object_mut().unwrap().remove(field);
+    }
     assert_eq!(got, set);
 
     let cleared = client.ok("task.set", json!({"id": id, "category": null}));
@@ -1195,6 +1198,497 @@ fn task_watcher_knows_the_research_files_that_were_there_at_start() {
     assert_eq!(event["params"]["id"], "01GOOD");
     assert_eq!(event["params"]["changed"], json!(["research"]));
     client.no_event();
+}
+
+/// A task with a document `design`, whose line 5 is `Keep the cart.` and line 7 is `Drop the tax.`.
+fn designed(client: &mut Client) -> Value {
+    let task = add(client, json!({"title": "t", "category": "review"}));
+    client.ok(
+        "document.append",
+        json!({"owner": task["id"], "name": "design", "author": "scout", "heading": "Shape",
+               "body": "Keep the cart.\n\nDrop the tax."}),
+    );
+    task
+}
+
+#[test]
+fn document_append_writes_a_section_to_a_named_document_of_a_task() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let task = add(&mut client, json!({"title": "t", "category": "review"}));
+    let id = task["id"].as_str().unwrap();
+    client.ok("subscribe", json!({}));
+
+    let written = client.ok(
+        "document.append",
+        json!({"owner": id, "name": "design", "author": "scout", "heading": "Shape",
+               "body": "Keep the cart."}),
+    );
+
+    let path = daemon
+        .vault()
+        .join(format!("documents/tasks/{id}/design.md"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.starts_with("## Shape\n\n_scout, "), "{text}");
+    assert!(text.ends_with("_\n\nKeep the cart.\n"), "{text}");
+    assert_eq!(written["owner"], id);
+    assert_eq!(written["name"], "design");
+    assert_eq!(written["file"], path.to_str().unwrap());
+    assert_eq!(written["text"], text);
+    assert_eq!(written["archived"], false);
+    let event = client.event();
+    assert_eq!(event["method"], "task.changed");
+    assert_eq!(event["params"]["id"], id);
+    assert_eq!(event["params"]["changed"], json!(["document:design"]));
+    client.no_event();
+    assert_eq!(
+        client.ok("document.get", json!({"owner": id, "name": "design"})),
+        written
+    );
+}
+
+#[test]
+fn document_edit_replaces_the_one_occurrence_and_announces_it() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let task = designed(&mut client);
+    client.ok("subscribe", json!({}));
+    let edit = |old: &str| {
+        json!({
+            "owner": task["id"],
+            "name": "design",
+            "old": old,
+            "new": "Keep the basket.",
+        })
+    };
+
+    let edited = client.ok("document.edit", edit("Keep the cart."));
+    let gone = client.error_code("document.edit", edit("Keep the cart."));
+
+    let text = edited["text"].as_str().unwrap();
+    assert!(text.contains("Keep the basket."), "{text}");
+    assert_eq!(std::fs::read_to_string(file(&edited)).unwrap(), text);
+    assert_eq!(gone, -32602);
+    assert_eq!(
+        client.event()["params"]["changed"],
+        json!(["document:design"])
+    );
+    client.no_event();
+}
+
+#[test]
+fn document_named_research_is_the_tasks_research_file() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let task = add(&mut client, json!({"title": "t", "category": "review"}));
+    let id = task["id"].as_str().unwrap();
+    client.ok("subscribe", json!({}));
+
+    let written = client.ok(
+        "document.append",
+        json!({"owner": id, "name": "research", "author": "scout", "body": "In the cart."}),
+    );
+
+    let path = daemon.vault().join(format!("research/{id}.md"));
+    assert_eq!(written["file"], path.to_str().unwrap());
+    assert_eq!(client.event()["params"]["changed"], json!(["research"]));
+    let got = client.ok("task.get", json!({"id": id}));
+    assert_eq!(
+        got["research"],
+        json!({"file": path, "text": written["text"]})
+    );
+}
+
+#[test]
+fn task_get_lists_documents_and_returns_only_research_in_full() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let task = designed(&mut client);
+
+    let without = client.ok("task.get", json!({"id": task["id"]}));
+    client.ok(
+        "task.research",
+        json!({"id": task["id"], "author": "scout", "body": "In the cart."}),
+    );
+    let with = client.ok("task.get", json!({"id": task["id"]}));
+
+    assert_eq!(names(&without), ["design"]);
+    assert_eq!(without["research"], Value::Null);
+    assert_eq!(names(&with), ["design", "research"]);
+    assert!(!with.to_string().contains("Keep the cart."), "{with}");
+}
+
+#[test]
+fn document_methods_refuse_a_name_that_could_leave_its_directory_or_clash() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let task = designed(&mut client);
+    let id = &task["id"];
+    client.ok("subscribe", json!({}));
+
+    for name in [
+        "",
+        ".",
+        "..",
+        "../design",
+        "a/b",
+        "/etc/x",
+        "a\\b",
+        ".hidden",
+        "design.md",
+        "Design",
+        "a\0b",
+    ] {
+        for (method, params) in [
+            ("document.append", json!({"author": "scout", "body": "b"})),
+            ("document.edit", json!({"old": "Keep", "new": "Drop"})),
+            ("document.get", json!({})),
+            (
+                "document.comment",
+                json!({"by": "person", "body": "b", "start": 5, "end": 5, "snippet": "s"}),
+            ),
+            ("document.comment_done", json!({"comment": "01X"})),
+        ] {
+            let mut params = params;
+            params["owner"] = id.clone();
+            params["name"] = json!(name);
+
+            assert_eq!(
+                client.error_code(method, params),
+                -32602,
+                "{method} {name:?}"
+            );
+        }
+    }
+
+    client.no_event();
+    let got = client.ok("task.get", json!({"id": id}));
+    assert_eq!(names(&got), ["design"]);
+}
+
+#[test]
+fn document_methods_refuse_an_owner_or_a_document_that_is_not_there() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let task = designed(&mut client);
+
+    for (owner, name) in [
+        (json!("nope"), "design"),
+        (json!("../tasks"), "design"),
+        (task["id"].clone(), "plan"),
+        (task["id"].clone(), "research"),
+    ] {
+        let code = client.error_code("document.get", json!({"owner": owner, "name": name}));
+
+        assert_eq!(code, -32001, "{owner} {name}");
+    }
+}
+
+#[test]
+fn task_with_an_id_that_is_no_plain_file_name_has_no_documents() {
+    let outside = tempfile::tempdir().unwrap();
+    let absolute = outside.path().join("task").to_str().unwrap().to_owned();
+    for id in ["../../../outside", "../../outside", &absolute, "a/b", ".."] {
+        let daemon = Daemon::start_with(|vault| {
+            std::fs::create_dir_all(vault.join("tasks")).unwrap();
+            std::fs::write(vault.join("tasks/hand.md"), task_text(id, "open")).unwrap();
+            // The research path of `../../outside`, which must not be read.
+            std::fs::write(vault.join("../outside.md"), "Not loom's.\n").unwrap();
+        });
+        let mut client = daemon.client();
+        let remark = json!({"by": "p", "body": "b", "start": 1, "end": 1, "snippet": "s"});
+
+        for (method, params) in [
+            (
+                "document.append",
+                json!({"owner": id, "name": "design", "author": "a", "body": "b"}),
+            ),
+            (
+                "document.append",
+                json!({"owner": id, "name": "research", "author": "a", "body": "b"}),
+            ),
+            (
+                "document.edit",
+                json!({"owner": id, "name": "research", "old": "Not", "new": "x"}),
+            ),
+            ("document.get", json!({"owner": id, "name": "research"})),
+            (
+                "task.research",
+                json!({"id": id, "author": "a", "body": "b"}),
+            ),
+            (
+                "task.research_edit",
+                json!({"id": id, "old": "Not", "new": "x"}),
+            ),
+            ("task.comment", with(remark, "id", id)),
+            ("task.get", json!({"id": id})),
+        ] {
+            assert_eq!(client.error_code(method, params), -32602, "{method} {id}");
+        }
+
+        let listed = client.ok("task.list", json!({}));
+        assert_eq!(listed[0]["id"], *id);
+        assert_eq!(listed[0]["research"], false);
+        assert_eq!(
+            std::fs::read_dir(outside.path()).unwrap().count(),
+            0,
+            "{id}"
+        );
+        assert!(!daemon.vault().join("../outside").exists(), "{id}");
+        assert_eq!(
+            std::fs::read_to_string(daemon.vault().join("../outside.md")).unwrap(),
+            "Not loom's.\n"
+        );
+        let documents = daemon.vault().join("documents/tasks");
+        assert_eq!(std::fs::read_dir(documents).unwrap().count(), 0, "{id}");
+    }
+}
+
+fn with(mut params: Value, key: &str, value: &str) -> Value {
+    params[key] = json!(value);
+    params
+}
+
+#[test]
+fn document_owner_that_is_both_a_task_and_a_plan_is_refused() {
+    let daemon = Daemon::start_with(|vault| {
+        for dir in ["tasks", "plans"] {
+            std::fs::create_dir_all(vault.join(dir)).unwrap();
+        }
+        std::fs::write(vault.join("tasks/both.md"), task_text("both", "open")).unwrap();
+        std::fs::write(
+            vault.join("plans/both.md"),
+            "---\nslug: both\ncreated: 2026-11-15T09:00:00Z\ntitle: t\nstatus: proposed\n---\n",
+        )
+        .unwrap();
+    });
+    let mut client = daemon.client();
+
+    let code = client.error_code(
+        "document.append",
+        json!({"owner": "both", "name": "design", "author": "scout", "body": "b"}),
+    );
+
+    assert_eq!(code, -32002);
+}
+
+#[test]
+fn document_saved_or_deleted_by_hand_is_announced() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let task = add(&mut client, json!({"title": "t", "category": "review"}));
+    let id = task["id"].as_str().unwrap();
+    client.ok("subscribe", json!({}));
+    let dir = daemon.vault().join(format!("documents/tasks/{id}"));
+
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("design.md"), "By hand.\n").unwrap();
+    let saved = client.event();
+    client.no_event();
+    std::fs::write(dir.join("Not a name.md"), "Ignored.\n").unwrap();
+    client.no_event();
+    std::fs::remove_file(dir.join("design.md")).unwrap();
+    let deleted = client.event();
+    client.no_event();
+
+    for event in [saved, deleted] {
+        assert_eq!(event["method"], "task.changed");
+        assert_eq!(event["params"]["id"], id);
+        assert_eq!(event["params"]["changed"], json!(["document:design"]));
+    }
+    let got = client.ok("task.get", json!({"id": id}));
+    assert_eq!(got["documents"], json!([]));
+}
+
+#[test]
+fn document_there_at_start_is_known() {
+    let daemon = Daemon::start_with(|vault| {
+        for dir in ["tasks", "documents/tasks/01GOOD"] {
+            std::fs::create_dir_all(vault.join(dir)).unwrap();
+        }
+        std::fs::write(vault.join("tasks/01GOOD.md"), task_text("01GOOD", "open")).unwrap();
+        std::fs::write(vault.join("documents/tasks/01GOOD/design.md"), "Before.\n").unwrap();
+    });
+    let mut client = daemon.client();
+    client.ok("subscribe", json!({}));
+    let design = daemon.vault().join("documents/tasks/01GOOD/design.md");
+
+    std::fs::write(&design, "Before.\n").unwrap();
+    client.no_event();
+    std::fs::write(&design, "After.\n").unwrap();
+
+    assert_eq!(
+        client.event()["params"]["changed"],
+        json!(["document:design"])
+    );
+}
+
+/// Comments on the line `Keep the cart.` of the document `design` of `owner`.
+fn comment_on_design(client: &mut Client, owner: &Value) -> Value {
+    client.ok(
+        "document.comment",
+        json!({"owner": owner, "name": "design", "by": "person", "body": "Why keep it?",
+               "start": 5, "end": 5, "snippet": "Keep the cart.\n"}),
+    )
+}
+
+#[test]
+fn document_comment_is_stored_on_the_task_and_announced_with_its_document() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let task = designed(&mut client);
+    client.ok("subscribe", json!({}));
+
+    let commented = comment_on_design(&mut client, &task["id"]);
+
+    let comment = &commented["comments"][0];
+    assert_eq!(commented["name"], "design");
+    assert_eq!(comment["document"], "design");
+    assert_eq!(comment["body"], "Why keep it?");
+    assert_eq!(comment["state"], "ok");
+    let event = client.event();
+    assert_eq!(event["method"], "task.changed");
+    assert_eq!(event["params"]["changed"], json!(["comments"]));
+    let event = client.event();
+    assert_eq!(event["method"], "task.commented");
+    assert_eq!(event["params"]["id"], task["id"]);
+    assert_eq!(event["params"]["comments"], json!([]));
+    assert_eq!(event["params"]["comment"]["id"], comment["id"]);
+    assert_eq!(event["params"]["comment"]["document"], "design");
+    client.no_event();
+}
+
+#[test]
+fn task_get_returns_only_comments_on_research_and_counts_the_others() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let task = researched(&mut client);
+    let id = &task["id"];
+    client.ok(
+        "document.append",
+        json!({"owner": id, "name": "design", "author": "scout", "body": "Keep the cart."}),
+    );
+    comment_on_design(&mut client, id);
+    comment(&mut client, id, "Which cart?", 5, "In the cart.\n");
+
+    let got = client.ok("task.get", json!({"id": id}));
+
+    assert_eq!(got["comments"].as_array().unwrap().len(), 1, "{got}");
+    assert_eq!(got["comments"][0]["body"], "Which cart?");
+    assert_eq!(
+        got["documents"],
+        json!([{"name": "design", "comments": 1}, {"name": "research", "comments": 1}])
+    );
+    let set = client.ok("task.set", json!({"id": id, "title": "u"}));
+    assert_eq!(set["comments"].as_array().unwrap().len(), 1, "{set}");
+}
+
+#[test]
+fn task_list_commented_counts_a_comment_on_any_document() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let task = designed(&mut client);
+    add(&mut client, json!({"title": "quiet"}));
+    comment_on_design(&mut client, &task["id"]);
+
+    let listed = client.ok("task.list", json!({"commented": true}));
+
+    assert_eq!(ids(&listed), [task["id"].as_str().unwrap()]);
+    assert_eq!(listed[0]["comments"][0]["document"], "design");
+}
+
+#[test]
+fn document_comment_done_clears_a_comment_on_that_document_only() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let task = designed(&mut client);
+    let id = &task["id"];
+    let comment = comment_on_design(&mut client, id)["comments"][0]["id"].clone();
+
+    let on_research = client.error_code("task.comment_done", json!({"id": id, "comment": comment}));
+    let elsewhere = client.error_code(
+        "document.comment_done",
+        json!({"owner": id, "name": "notes", "comment": comment}),
+    );
+    client.ok("subscribe", json!({}));
+    let done = client.ok(
+        "document.comment_done",
+        json!({"owner": id, "name": "design", "comment": comment}),
+    );
+
+    assert_eq!((on_research, elsewhere), (-32001, -32001));
+    assert_eq!(done["comments"], json!([]));
+    assert_eq!(client.event()["params"]["changed"], json!(["comments"]));
+    client.no_event();
+}
+
+#[test]
+fn document_comment_refuses_a_document_that_does_not_exist() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let task = researched(&mut client);
+
+    let code = client.error_code(
+        "document.comment",
+        json!({"owner": task["id"], "name": "notes", "by": "person", "body": "Why?",
+               "start": 5, "end": 5, "snippet": "In the cart.\n"}),
+    );
+
+    assert_eq!(code, -32602);
+}
+
+#[test]
+fn document_comment_on_research_is_stored_as_task_comment_stores_it() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let task = researched(&mut client);
+
+    client.ok(
+        "document.comment",
+        json!({"owner": task["id"], "name": "research", "by": "person", "body": "Which cart?",
+               "start": 5, "end": 5, "snippet": "In the cart.\n"}),
+    );
+
+    let got = client.ok("task.get", json!({"id": task["id"]}));
+    assert_eq!(got["comments"][0]["body"], "Which cart?");
+    let stored = std::fs::read_to_string(file(&task)).unwrap();
+    assert!(!stored.contains("document:"), "{stored}");
+}
+
+#[test]
+fn document_deleted_by_hand_is_listed_until_its_comments_are_cleared() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let task = designed(&mut client);
+    let commented = comment_on_design(&mut client, &task["id"]);
+    std::fs::remove_file(file(&commented)).unwrap();
+    let design = json!({"owner": task["id"], "name": "design"});
+
+    let left = client.ok("document.get", design.clone());
+    let listed = client.ok("task.get", json!({"id": task["id"]}));
+    let mut clear = design.clone();
+    clear["comment"] = left["comments"][0]["id"].clone();
+    client.ok("document.comment_done", clear);
+
+    assert_eq!(left["text"], Value::Null);
+    assert_eq!(left["comments"][0]["state"], "drifted");
+    assert_eq!(
+        listed["documents"],
+        json!([{"name": "design", "comments": 1}])
+    );
+    assert_eq!(client.error_code("document.get", design), -32001);
+    let cleared = client.ok("task.get", json!({"id": task["id"]}));
+    assert_eq!(cleared["documents"], json!([]));
+}
+
+/// The document names a Task or Plan lists.
+fn names(owner: &Value) -> Vec<&str> {
+    owner["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|document| document["name"].as_str().unwrap())
+        .collect()
 }
 
 #[test]

@@ -1,5 +1,5 @@
 //! The vault watcher: reindexes and announces note, task and plan files saved or deleted outside
-//! loomd, and announces research files.
+//! loomd, and announces documents.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -11,8 +11,9 @@ use notify::event::{AccessKind, AccessMode, EventKind, ModifyKind};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
 use serde::Serialize;
 
+use super::documents::{Location, Owner, locate};
 use super::plans::Batch;
-use super::tasks::{active, categories, research_task};
+use super::tasks::{active, categories};
 use super::{RpcError, Shared, State};
 use crate::categories::Categories;
 use crate::index::{self, Kind};
@@ -25,7 +26,14 @@ use crate::task::{self, Lockable, Task, TriageBy};
 const SETTLE: Duration = Duration::from_millis(100);
 
 /// The vault directories the watcher covers, each recursively.
-pub(super) const DIRS: [&str; 5] = ["notes", "tasks", "plans", "archive", "research"];
+pub(super) const DIRS: [&str; 6] = [
+    "notes",
+    "tasks",
+    "plans",
+    "archive",
+    "research",
+    "documents",
+];
 
 /// Watches the vault's [`DIRS`] until the returned watcher is dropped.
 pub(super) fn spawn(shared: Arc<Shared>, vault: &Path) -> notify::Result<RecommendedWatcher> {
@@ -82,7 +90,7 @@ fn collect(vault: &Path, event: notify::Result<notify::Event>, dirty: &mut BTree
 }
 
 fn watched(vault: &Path, file: &Path) -> bool {
-    index::kind(vault, file).is_some() || research_task(vault, file).is_some()
+    index::kind(vault, file).is_some() || locate(vault, file).is_some()
 }
 
 fn handle(state: &mut State, file: &Path) {
@@ -90,7 +98,7 @@ fn handle(state: &mut State, file: &Path) {
         Some(Kind::Note) => handle_note(state, file).map_err(RpcError::from),
         Some(Kind::Task { archived }) => handle_task(state, file, archived),
         Some(Kind::Plan { .. }) => handle_plan(state, file),
-        None => handle_research(state, file),
+        None => handle_document(state, file),
     };
     if let Err(e) = result {
         eprintln!("loomd: {}: {}", file.display(), e.message);
@@ -235,21 +243,25 @@ fn handle_plan(state: &mut State, file: &Path) -> Result<(), RpcError> {
     state.plan_saved(file, before.as_ref(), &plan)
 }
 
-/// Announces a research file saved or deleted outside loomd as a change to its task.
-fn handle_research(state: &mut State, file: &Path) -> Result<(), RpcError> {
-    let Some(id) = research_task(&state.vault, file) else {
+/// Announces a document saved or deleted outside loomd as a change to its owner.
+fn handle_document(state: &mut State, file: &Path) -> Result<(), RpcError> {
+    let Some(location) = locate(&state.vault, file) else {
         return Ok(());
     };
     let text = std::fs::read_to_string(file).ok();
-    if state.seen_research.get(file) == text.as_ref() {
+    if state.seen_documents.get(file) == text.as_ref() {
         return Ok(());
     }
     match text {
-        Some(text) => state.seen_research.insert(file.to_owned(), text),
-        None => state.seen_research.remove(file),
+        Some(text) => state.seen_documents.insert(file.to_owned(), text),
+        None => state.seen_documents.remove(file),
     };
-    if let Ok(row) = state.find_task(id) {
-        state.emit_task_changed(&row.meta, &row.file, vec!["research".to_owned()], None);
+    let (owner, name) = match location {
+        Location::Task { id, name } => (state.find_task(id).and_then(Owner::try_from), name),
+        Location::Plan { slug, name } => (state.find_plan(slug).and_then(Owner::try_from), name),
+    };
+    if let Ok(owner) = owner {
+        state.emit_document_changed(&owner, name)?;
     }
     Ok(())
 }

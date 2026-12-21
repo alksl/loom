@@ -38,7 +38,9 @@ repo's code before writing its steps. Skip a repo marked `missing` or with an `e
   `revision` to push yours through: that silently overwrites their work.
 - Drop a step with `task_set {id, status: "dropped"}` and move one with `task_set {id, parent}`.
   `task_set` takes no `revision`, so re-read the plan with `plan_get` just before.
-- Record each decision and its reason with `plan_reply`.
+- Record each decision and its reason with `plan_reply`. Text too long for the overview or a reply,
+  such as a design or research, goes in a document of the plan; see Documents in `loom:tasks`.
+  Writing one leaves `revision` alone.
 
 ## Resume
 
