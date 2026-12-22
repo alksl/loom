@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// The most labels in a set, and the most bytes in a key and in a value.
 const MOST: usize = 16;
@@ -57,6 +57,10 @@ impl Labels {
         Labels::parse(given)
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Whether every label of `others` is in this set. Every set holds all of an empty one.
     pub fn holds_all(&self, others: &Labels) -> bool {
         others
@@ -96,5 +100,13 @@ impl fmt::Display for Labels {
 impl Serialize for Labels {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_seq(self.0.iter().map(|(key, value)| format!("{key}={value}")))
+    }
+}
+
+/// From a list of `key=value` strings, which it fails on as [`Labels::parse`] does.
+impl<'de> Deserialize<'de> for Labels {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Labels, D::Error> {
+        let given = Vec::<String>::deserialize(deserializer)?;
+        Labels::parse(&given).map_err(serde::de::Error::custom)
     }
 }

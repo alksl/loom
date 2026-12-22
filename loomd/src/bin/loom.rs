@@ -60,6 +60,9 @@ enum Command {
         #[arg(value_name = "KEY=VALUE")]
         labels: Vec<String>,
     },
+    /// Send messages to sessions by their labels, and look at them
+    #[command(subcommand)]
+    Message(MessageCommand),
     /// Rebuild loomd's index from the note files
     Reindex,
     /// Serve MCP on stdio for a Claude session, bridging to loomd
@@ -414,6 +417,37 @@ enum DocumentCommand {
     },
 }
 
+#[derive(Subcommand)]
+enum MessageCommand {
+    /// Send a message to the sessions holding all the labels given
+    Send {
+        #[arg(value_name = "KEY=VALUE", required = true)]
+        to: Vec<String>,
+        /// Who it is from, in any words. It is recorded as stated, since loomd knows no session
+        /// behind it
+        #[arg(long)]
+        from: String,
+        /// The message [default: read from stdin]
+        #[arg(short = 'm', long = "message")]
+        body: Option<String>,
+        /// What it is about: `task:<id>`, `plan:<slug>`, `note:<id>`, `message:<id>` or
+        /// `path:<path>`; repeat for several
+        #[arg(long = "ref", value_name = "TYPE:NAME", value_parser = reference_arg)]
+        refs: Vec<Value>,
+        /// Record that it waits for a reply
+        #[arg(long)]
+        expects_answer: bool,
+    },
+    /// List the messages that are held or that a receiver has yet to read, one per line
+    List {
+        /// Only messages no session has matched yet
+        #[arg(long)]
+        held: bool,
+    },
+    /// Print a message, archived or not. It stays unread
+    Show { id: String },
+}
+
 #[derive(Clone, Copy, ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum TaskStatus {
@@ -471,6 +505,7 @@ fn main() -> ExitCode {
             worktree_info(cli.socket, cli.json, path.as_deref(), archived)
         }
         Command::Labels { labels } => label_holders(cli.socket, cli.json, &labels),
+        Command::Message(command) => message(cli.socket, cli.json, command),
         Command::Reindex => reindex(cli.socket, cli.json),
         Command::Mcp => loomd::mcp::run(cli.socket).map(|()| ExitCode::SUCCESS),
         Command::Web { port } => loomd::web::run(cli.socket, port).map(|()| ExitCode::SUCCESS),
@@ -633,12 +668,6 @@ fn label_holders(socket: Option<PathBuf>, json: bool, labels: &[String]) -> Resu
 
 /// `<since>  <exclusive or shared>  <who>  <labels>`, for a Holder.
 fn holder_line(holder: &Value) -> String {
-    let labels: Vec<&str> = holder["labels"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(text)
-        .collect();
     let how = if holder["exclusive"] == true {
         "exclusive"
     } else {
@@ -648,8 +677,135 @@ fn holder_line(holder: &Value) -> String {
         "{}  {how:<9}  {}  {}\n",
         text(&holder["since"]),
         text(&holder["by"]),
-        labels.join(" "),
+        words(&holder["labels"]),
     )
+}
+
+fn message(socket: Option<PathBuf>, json: bool, command: MessageCommand) -> Result<ExitCode> {
+    let (method, params, print): (_, _, fn(&Value) -> String) = match command {
+        MessageCommand::Send {
+            to,
+            from,
+            body,
+            refs,
+            expects_answer,
+        } => {
+            let body = markdown(body_or_stdin(body)?);
+            let params = json!({"by": from, "stated": true, "to": to, "body": body, "refs": refs,
+                                "expects_answer": expects_answer});
+            ("message.send", params, sent_line)
+        }
+        MessageCommand::List { held } => ("message.list", json!({"held": held}), message_lines),
+        MessageCommand::Show { id } => ("message.get", json!({"id": id}), show_message),
+    };
+    let result = connect(socket)?.call(method, params)?;
+    if json {
+        print_json(&result);
+    } else {
+        print!("{}", print(&result));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `body`, or what stdin holds when none is given.
+fn body_or_stdin(body: Option<String>) -> Result<String> {
+    if let Some(body) = body {
+        return Ok(body);
+    }
+    let mut body = String::new();
+    std::io::stdin().read_to_string(&mut body)?;
+    Ok(body)
+}
+
+/// Reads a `--ref`, making a path absolute.
+fn reference_arg(given: &str) -> std::result::Result<Value, String> {
+    let (kind, name) = given
+        .split_once(':')
+        .ok_or("expected <type>:<name>, such as task:<id>")?;
+    match kind {
+        "task" | "note" | "message" => Ok(json!({"type": kind, "id": name})),
+        "plan" => Ok(json!({"type": kind, "slug": name})),
+        "path" => {
+            let path = std::path::absolute(name).map_err(|e| e.to_string())?;
+            Ok(json!({"type": kind, "path": path}))
+        }
+        _ => Err(format!(
+            "{kind} is not one of task, plan, note, message and path"
+        )),
+    }
+}
+
+/// Whom a message just sent reached, or that it is held.
+fn sent_line(message: &Value) -> String {
+    let id = text(&message["id"]);
+    if message["outcome"] == "held" {
+        let to = words(&message["to"]);
+        return format!("{id}  held: no session holds {to}\n");
+    }
+    let receivers = message["receivers"].as_array().into_iter().flatten();
+    let reached: Vec<String> = receivers.map(|r| words(&r["labels"])).collect();
+    format!("{id}  sent to {}\n", reached.join(", "))
+}
+
+fn message_lines(messages: &Value) -> String {
+    let messages = messages.as_array().into_iter().flatten();
+    messages.map(message_line).collect()
+}
+
+/// `<id>  <created>  <held, unread or archived>  <sender>  <the labels it was sent to>`.
+fn message_line(message: &Value) -> String {
+    let state = if message["archived"].is_string() {
+        "archived"
+    } else if message["receivers"] == json!([]) {
+        "held"
+    } else {
+        "unread"
+    };
+    let from = &message["from"];
+    let stated = if from["stated"] == true {
+        " (stated)"
+    } else {
+        ""
+    };
+    format!(
+        "{}  {}  {state:<6}  {}{stated}  {}\n",
+        text(&message["id"]),
+        text(&message["created"]),
+        text(&from["by"]),
+        words(&message["to"]),
+    )
+}
+
+/// A message as people read it: its line, whom it reached, what it is about, then the body.
+fn show_message(message: &Value) -> String {
+    let mut out = message_line(message);
+    for receiver in message["receivers"].as_array().into_iter().flatten() {
+        let when = |what: &str| match receiver[what].as_str() {
+            Some(at) => format!("{what} {at}"),
+            None => format!("not {what}"),
+        };
+        let labels = words(&receiver["labels"]);
+        out += &format!("reached: {labels}, {}, {}\n", when("pushed"), when("read"));
+    }
+    for reference in message["refs"].as_array().into_iter().flatten() {
+        let name = ["id", "slug", "path"].map(|key| text(&reference[key]));
+        out += &format!("ref: {}:{}\n", text(&reference["type"]), name.concat());
+    }
+    if let Some(id) = message["reply_to"].as_str() {
+        out += &format!("reply to: {id}\n");
+    }
+    if let Some(id) = message["answered"]["message"].as_str() {
+        out += &format!("answered: {id} at {}\n", text(&message["answered"]["at"]));
+    } else if message["expects_answer"] == true {
+        out += "answered: not yet\n";
+    }
+    out + &format!("\n{}\n", text(&message["body"]).trim_end())
+}
+
+/// A JSON list of strings, with a space between them.
+fn words(list: &Value) -> String {
+    let words = list.as_array().into_iter().flatten();
+    words.map(text).collect::<Vec<_>>().join(" ")
 }
 
 fn repo_list(socket: Option<PathBuf>, json: bool) -> Result<ExitCode> {
@@ -915,14 +1071,7 @@ fn plan(socket: Option<PathBuf>, json: bool, command: PlanCommand) -> Result<Exi
         PlanCommand::Start { slug } => ("plan.start", json!({"slug": slug})),
         PlanCommand::Complete { slug } => ("plan.complete", json!({"slug": slug})),
         PlanCommand::Archive { slug, body } => {
-            let body = match body {
-                Some(body) => body,
-                None => {
-                    let mut body = String::new();
-                    std::io::stdin().read_to_string(&mut body)?;
-                    body
-                }
-            };
+            let body = body_or_stdin(body)?;
             ("plan.archive", json!({"slug": slug, "body": body}))
         }
         PlanCommand::Inspect { .. } => unreachable!("handled in main"),

@@ -5,6 +5,7 @@
 
 mod documents;
 mod labels;
+mod messages;
 mod plans;
 pub mod repo;
 mod tasks;
@@ -17,13 +18,14 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::index::{self, Entry, Filter, Index};
+use crate::message::Message;
 use crate::note::{self, Anchor, Frontmatter, Note, Reply, Repo, Status};
 use crate::plan::Plan;
 use crate::task::Task;
@@ -39,7 +41,7 @@ pub enum Error {
 }
 
 pub struct Config {
-    /// The vault: the directory holding `notes/`, `tasks/`, `plans/` and `archive/`.
+    /// The vault: the directory holding `notes/`, `tasks/`, `plans/`, `messages/` and `archive/`.
     pub vault: PathBuf,
     pub db: PathBuf,
 }
@@ -52,6 +54,7 @@ pub fn serve(listener: UnixListener, config: &Config) -> Result<(), Error> {
         "documents/plans",
         "archive/tasks",
         "archive/plans",
+        "archive/messages",
         "archive/research",
         "docs",
     ]) {
@@ -63,6 +66,7 @@ pub fn serve(listener: UnixListener, config: &Config) -> Result<(), Error> {
         seen: HashMap::new(),
         seen_tasks: HashMap::new(),
         seen_plans: HashMap::new(),
+        seen_messages: HashMap::new(),
         seen_documents: HashMap::new(),
         ids: ulid::Generator::new(),
         subscribers: Vec::new(),
@@ -77,7 +81,11 @@ pub fn serve(listener: UnixListener, config: &Config) -> Result<(), Error> {
             eprintln!("loomd: skipped {skipped}");
         }
         state.load_seen()?;
+        state.finish_archiving()?;
+        state.delete_expired(SystemTime::now());
     }
+    let sweeping = Arc::clone(&shared);
+    std::thread::spawn(move || sweep(&sweeping));
 
     for (conn, stream) in listener.incoming().enumerate() {
         match stream {
@@ -89,6 +97,16 @@ pub fn serve(listener: UnixListener, config: &Config) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// How often loomd looks for archived messages to delete.
+const SWEEP_EVERY: Duration = Duration::from_secs(60 * 60);
+
+fn sweep(shared: &Shared) {
+    loop {
+        std::thread::sleep(SWEEP_EVERY);
+        shared.lock().delete_expired(SystemTime::now());
+    }
 }
 
 struct Shared(Mutex<State>);
@@ -110,6 +128,7 @@ struct State {
     /// As `seen`, for task files. Loaded at start, so a hand edit can name the fields it changed.
     seen_tasks: HashMap<PathBuf, Task>,
     seen_plans: HashMap<PathBuf, Plan>,
+    seen_messages: HashMap<PathBuf, Message>,
     /// The text of each document loomd wrote or announced, so its own append stays quiet.
     seen_documents: HashMap<PathBuf, String>,
     /// Monotonic, so tasks created in one request sort in the order they were made.
@@ -130,8 +149,7 @@ impl State {
     /// Sends an event to every subscriber whose cwd is inside `worktree`, and to every subscriber
     /// without a cwd. An event without a worktree reaches only the latter.
     fn emit(&mut self, method: &str, worktree: Option<&str>, params: Value) {
-        let event = json!({"jsonrpc": "2.0", "method": method, "params": params, "at": now()});
-        let line = event.to_string();
+        let line = event_line(method, params);
         let worktree = worktree.map(Path::new);
         self.subscribers
             .retain(|subscriber| match (&subscriber.cwd, worktree) {
@@ -139,6 +157,14 @@ impl State {
                 (Some(_), None) => true,
                 _ => subscriber.tx.send(line.clone()).is_ok(),
             });
+    }
+
+    /// Sends an event to those of `conns` that subscribed, whatever their cwd, and to nobody else.
+    fn emit_to(&mut self, conns: &[usize], method: &str, params: Value) {
+        let line = event_line(method, params);
+        self.subscribers.retain(|subscriber| {
+            !conns.contains(&subscriber.conn) || subscriber.tx.send(line.clone()).is_ok()
+        });
     }
 
     fn emit_added(&mut self, note: &Note, file: &Path) {
@@ -154,8 +180,8 @@ impl State {
         self.emit("note.changed", Some(worktree), params);
     }
 
-    /// Reads every indexed task and plan file into `seen_tasks` and `seen_plans`, and every
-    /// live document into `seen_documents`.
+    /// Reads every indexed task, plan and message file, and every live document, into the `seen`
+    /// map of its kind.
     fn load_seen(&mut self) -> Result<(), index::Error> {
         self.seen_tasks.clear();
         for row in self.index.tasks()? {
@@ -167,6 +193,12 @@ impl State {
         for row in self.index.plans()? {
             if let Ok(plan) = Plan::read(&row.file) {
                 self.seen_plans.insert(row.file, plan);
+            }
+        }
+        self.seen_messages.clear();
+        for row in self.index.messages()? {
+            if let Ok(message) = Message::read(&row.file) {
+                self.seen_messages.insert(row.file, message);
             }
         }
         self.seen_documents.clear();
@@ -216,6 +248,11 @@ impl State {
             }
         }
     }
+}
+
+/// An event as a line to send, stamped with the current time.
+fn event_line(method: &str, params: Value) -> String {
+    json!({"jsonrpc": "2.0", "method": method, "params": params, "at": now()}).to_string()
 }
 
 /// Reads requests line by line and answers each in order. Events for this connection's
@@ -318,6 +355,12 @@ fn call(
         "labels.take" => labels::take(&mut shared.lock(), conn, parse(params)?),
         "labels.release" => Ok(labels::release(&mut shared.lock(), conn)),
         "labels.list" => labels::list(&shared.lock(), parse(params)?),
+        "message.get" => messages::get(&shared.lock(), parse(params)?),
+        "message.list" => messages::list(&shared.lock(), conn, parse(params)?),
+        "message.pushed" => messages::pushed(&mut shared.lock(), parse(params)?),
+        "message.read" => messages::read(&mut shared.lock(), conn, parse(params)?),
+        "message.reply" => messages::reply(&mut shared.lock(), conn, parse(params)?),
+        "message.send" => messages::send(&mut shared.lock(), conn, parse(params)?),
         "index.rebuild" => rebuild(&mut shared.lock()),
         "task.add" => tasks::add(&mut shared.lock(), parse(params)?),
         "task.upsert" => tasks::upsert(&mut shared.lock(), parse(params)?),
@@ -644,6 +687,7 @@ const ARCHIVED: i64 = -32013;
 const BLOCKED: i64 = -32014;
 const PLAN_REVISED: i64 = -32015;
 pub(crate) const LABELS_HELD: i64 = -32016;
+const NOT_A_RECEIVER: i64 = -32017;
 
 #[derive(Debug)]
 struct RpcError {

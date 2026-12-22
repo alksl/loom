@@ -20,6 +20,7 @@ The subcommands are thin wrappers over loomd's methods, and `--json` prints a me
   cwd by default; `--archived` adds the archived ones
 - `loom labels [key=value]...`, the sessions holding all the labels given, or every one that holds
   any. It only lists, since a command's own connection ends with it
+- `loom message send|list|show`, messages to sessions by their labels
 - `loom reindex`
 
 `loom note add lib/cart.rb:39-40 -m <body>` anchors a note to those lines, and `--rev` pins it to a
@@ -28,6 +29,11 @@ commit. `loom task list --ready` lists the tasks a claim would take now, and `lo
 params object as JSON on stdin and prints the result as JSON, for source scripts. `loom plan goal
 <slug>` prints a `/goal` command built from the plan's goal, which `claude -p "$(loom plan goal
 <slug>)"` uses to start a worker, and fails when the plan has no goal.
+
+`loom message send colour=green --from <who> -m <body>` sends to the sessions holding those labels,
+and reads the body from stdin without `-m`. `--from` is required and recorded as stated, since a
+command holds no labels: it does not send as the session it runs in, even with `LOOM_LABELS` set.
+Reading and answering a message take a session, so the CLI does neither.
 
 Every `--repo` takes a repo's name or the path of a checkout. A relative path has to be `.` or `..`,
 or start with `./` or `../`; anything else is read as a name.
@@ -104,6 +110,7 @@ A variable already set keeps its value. `loom init` writes no files and starts n
 | `daemon/` | loomd itself: `tasks.rs` and `plans.rs` serve `task.*` and `plan.*` |
 | `daemon/documents.rs` | the named documents of tasks and plans, and `document.*` |
 | `daemon/labels.rs` | which connection holds which labels, and `labels.*` |
+| `daemon/messages.rs` | messages between sessions, and `message.*` |
 | `daemon/watch.rs` | announces files saved outside loomd |
 | `daemon/worktree.rs` | `worktree.get`, from a directory to its tasks and plan steps |
 | `daemon/repo.rs` | what loomd reads from git: a worktree's remote and branch, a repo's worktrees |
@@ -115,6 +122,7 @@ A variable already set keeps its value. `loom init` writes no files and starts n
 | `labels.rs` | a set of labels: its format, and how two sets compare |
 | `anchor.rs` | anchor refresh, which relocates a note's anchor against its worktree's git history |
 | `task.rs`, `plan.rs`, `categories.rs` | the v2 task and plan files and `categories.toml` |
+| `message.rs` | the message files |
 | `repos.rs` | `repos.toml`, the repos loom knows |
 | `index.rs` | the SQLite index over the vault's files; delete it at any time and it is rebuilt |
 | `paths.rs` | the socket, vault and index paths, for every binary |

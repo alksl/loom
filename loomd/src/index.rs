@@ -1,8 +1,8 @@
-//! The SQLite index over the vault's note, task and plan files.
+//! The SQLite index over the vault's note, task, plan and message files.
 //!
-//! The files under `<vault>/notes/<repo-slug>/`, `tasks/`, `plans/` and `archive/` are the truth.
-//! The index holds one row per file that parses, keyed by the file's path, and can be deleted and
-//! rebuilt at any time.
+//! The files under `<vault>/notes/<repo-slug>/`, `tasks/`, `plans/`, `messages/` and `archive/` are
+//! the truth. The index holds one row per file that parses, keyed by the file's path, and can be
+//! deleted and rebuilt at any time.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::note::{Anchor, AnchorState, Note, Status};
-use crate::{plan, task};
+use crate::{message, plan, task};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -70,6 +70,7 @@ pub enum Kind {
     Note,
     Task { archived: bool },
     Plan { archived: bool },
+    Message { archived: bool },
 }
 
 /// A task as the index knows it: its frontmatter without `replies`.
@@ -88,6 +89,14 @@ pub struct PlanRow {
     pub meta: plan::Frontmatter,
 }
 
+/// A message as the index knows it: all of it but the body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MessageRow {
+    pub file: PathBuf,
+    pub archived: bool,
+    pub meta: message::Frontmatter,
+}
+
 impl Index {
     /// Opens the index at `db` for the vault rooted at `vault`, creating the database if needed.
     /// A database written by another schema version is emptied, to be refilled by a sync.
@@ -103,6 +112,7 @@ impl Index {
                  DROP TABLE IF EXISTS tasks;
                  DROP TABLE IF EXISTS task_pairs;
                  DROP TABLE IF EXISTS plans;
+                 DROP TABLE IF EXISTS messages;
                  {SCHEMA}
                  PRAGMA user_version = {SCHEMA_VERSION};"
             ))?;
@@ -118,7 +128,8 @@ impl Index {
         let files = self.scan()?;
         let tx = self.db.transaction()?;
         tx.execute_batch(
-            "DELETE FROM notes; DELETE FROM tasks; DELETE FROM task_pairs; DELETE FROM plans;",
+            "DELETE FROM notes; DELETE FROM tasks; DELETE FROM task_pairs; DELETE FROM plans;
+             DELETE FROM messages;",
         )?;
         let mut report = Report::default();
         for (kind, file) in files {
@@ -137,7 +148,8 @@ impl Index {
             .prepare(
                 "SELECT note_file, mtime FROM notes
                  UNION ALL SELECT file, mtime FROM tasks
-                 UNION ALL SELECT file, mtime FROM plans",
+                 UNION ALL SELECT file, mtime FROM plans
+                 UNION ALL SELECT file, mtime FROM messages",
             )?
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
@@ -245,6 +257,32 @@ impl Index {
             .collect())
     }
 
+    /// Every message, archived or not, oldest first.
+    pub fn messages(&self) -> Result<Vec<MessageRow>> {
+        self.select_messages("ORDER BY created, id", [])
+    }
+
+    /// Every row whose message has `id`, sorted by file. More than one means copies of a message.
+    pub fn messages_by_id(&self, id: &str) -> Result<Vec<MessageRow>> {
+        self.select_messages("WHERE id = ?1 ORDER BY file", [id])
+    }
+
+    fn select_messages(
+        &self,
+        clauses: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<MessageRow>> {
+        let rows = self.select_meta("messages", clauses, params)?;
+        Ok(rows
+            .into_iter()
+            .map(|(file, archived, meta)| MessageRow {
+                file,
+                archived,
+                meta,
+            })
+            .collect())
+    }
+
     /// The `file`, `archived` and parsed `meta` of the rows of `table` that `clauses` picks.
     fn select_meta<M: DeserializeOwned>(
         &self,
@@ -319,7 +357,14 @@ impl Index {
                 dirs.push(slug);
             }
         }
-        for dir in ["tasks", "plans", "archive/tasks", "archive/plans"] {
+        for dir in [
+            "tasks",
+            "plans",
+            "messages",
+            "archive/tasks",
+            "archive/plans",
+            "archive/messages",
+        ] {
             dirs.push(self.vault.join(dir));
         }
         let mut files = Vec::new();
@@ -354,11 +399,13 @@ pub fn kind(vault: &Path, file: &Path) -> Option<Kind> {
         ["archive", "tasks"] => Some(Kind::Task { archived: true }),
         ["plans"] => Some(Kind::Plan { archived: false }),
         ["archive", "plans"] => Some(Kind::Plan { archived: true }),
+        ["messages"] => Some(Kind::Message { archived: false }),
+        ["archive", "messages"] => Some(Kind::Message { archived: true }),
         _ => None,
     }
 }
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = r#"
 CREATE TABLE notes (
@@ -408,6 +455,15 @@ CREATE TABLE plans (
     mtime     INTEGER NOT NULL
 );
 CREATE INDEX plans_slug ON plans (slug);
+CREATE TABLE messages (
+    file      TEXT PRIMARY KEY,
+    id        TEXT NOT NULL,
+    created   TEXT NOT NULL,
+    archived  INTEGER NOT NULL,
+    meta      TEXT NOT NULL,
+    mtime     INTEGER NOT NULL
+);
+CREATE INDEX messages_id ON messages (id);
 "#;
 
 impl Report {
@@ -427,6 +483,7 @@ fn remove_rows(db: &rusqlite::Connection, file: &str) -> Result<()> {
     db.execute("DELETE FROM tasks WHERE file = ?1", [file])?;
     db.execute("DELETE FROM task_pairs WHERE file = ?1", [file])?;
     db.execute("DELETE FROM plans WHERE file = ?1", [file])?;
+    db.execute("DELETE FROM messages WHERE file = ?1", [file])?;
     Ok(())
 }
 
@@ -480,6 +537,22 @@ fn index_file(db: &rusqlite::Connection, kind: Kind, file: &Path) -> Result<()> 
                     meta.created,
                     archived,
                     serde_json::to_string(meta).expect("frontmatter serializes to JSON"),
+                    mtime,
+                ],
+            )?;
+            return Ok(());
+        }
+        Kind::Message { archived } => {
+            let meta = message::Message::read(file).map_err(parse_error)?.meta;
+            db.execute(
+                "INSERT INTO messages (file, id, created, archived, meta, mtime)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    key(file),
+                    meta.id,
+                    meta.created,
+                    archived,
+                    serde_json::to_string(&meta).expect("frontmatter serializes to JSON"),
                     mtime,
                 ],
             )?;

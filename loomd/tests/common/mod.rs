@@ -76,6 +76,12 @@ impl Daemon {
         Client::connect(&self.socket)
     }
 
+    /// Stops loomd and starts it again on the same vault.
+    pub fn restart(&mut self) {
+        self.kill();
+        self.start_again();
+    }
+
     /// Stops loomd and returns everything it logged.
     pub fn stderr(&mut self) -> String {
         let _ = self.child.kill();

@@ -1,7 +1,7 @@
 # The Claude Code plugin
 
 `.mcp.json` runs `loom mcp` as the server `loom`, `hooks/hooks.json` holds its Stop hook, and
-`skills/` holds the plugin's five skills.
+`skills/` holds the plugin's six skills.
 `.claude-plugin/marketplace.json` at the repo root lists the plugin, so the repo is its own
 marketplace.
 
@@ -51,6 +51,9 @@ forward to loomd:
 - Worktrees: `worktree_get {worktree?, archived?}`, the tasks and plan steps that point at the
   worktree of a directory, each step with its plan's slug, title and status.
 - Labels: `labels_take {labels, exclusive?}`, `labels_release`, `labels_list {labels?}`.
+- Messages: `message_send {to, body, refs?, expects_answer?}`, `message_reply {id, body, refs?,
+  expects_answer?}`, `messages_read {ids}`, `messages_list {unread?, unanswered?, held?}`,
+  `message_get {id}`.
 
 ## Identity
 
@@ -59,8 +62,9 @@ closes or it gets SIGINT or SIGTERM. The server's instructions tell the session 
 by name or that it has none, its worktree, and whether that is the main worktree, read once
 at start. They also list the proposed and in-progress plans that name the session's repo, at most
 10, each with its slug, status, steps finished out of total and its title quoted as text to read,
-and they name the repos in `repos.toml`. Either part is left out when its list is empty, and both
-when loomd doesn't answer within half a second.
+and they name the repos in `repos.toml`. A line counts the unread messages waiting for the session's
+labels. Each part is left out when it would be empty, and all of them when loomd doesn't answer
+within half a second.
 
 ## Labels
 
@@ -131,14 +135,28 @@ An event matching several followed streams is pushed once. The followed set, not
 lives in the `loom mcp` process and ends with the session. `tasks_follow` and `notes_follow` cover
 what happens after them, and fail, following nothing, when loomd cannot be reached.
 
+## Pushed messages
+
+A [message](../PROTOCOL.md#messages) sent to labels the session holds is pushed whole, under lines
+saying who sent it, as loomd recorded it, and what it is about. A sender that only stated its name,
+as the CLI does, is marked so. A session without labels is pushed none.
+
+loomd sends every unread message again each time the session takes its labels. The bridge remembers
+which it has pushed for which label set, and drops those for as long as its process lives. So a
+reconnect repeats nothing, and a restarted session gets what is still unread. A push that Claude
+Code drops is not repeated by the same process; `messages_list {unread: true}` finds the message.
+
+The bridge tells loomd when a push has gone out, which is what a message's `pushed` records. It does
+not mean that the session has seen it.
+
 ## Merged pushes
 
-Notes and tasks alike wait 250 ms for others to join them, and after a push the next goes no sooner
-than two seconds later, so a burst costs the session one turn and a long run of changes is slowed
-down, never dropped. A push alone reads as it always does. Several arrive as one, whose attributes
-are `kind="batch"` and `count`, and whose text holds each one's whole text under a header line with
-its number and its attributes as JSON. A merged push stops at 15,000 characters and the rest follows
-in the next; a single longer push goes alone, whole.
+Notes, tasks and messages alike wait 250 ms for others to join them, and after a push the next goes
+no sooner than two seconds later, so a burst costs the session one turn and a long run of changes is
+slowed down, never dropped. A push alone reads as it always does. Several arrive as one, whose
+attributes are `kind="batch"` and `count`, and whose text holds each one's whole text under a header
+line with its number and its attributes as JSON. A merged push stops at 15,000 characters and the
+rest follows in the next; a single longer push goes alone, whole.
 
 Every push ends with a line holding an id of its own, so two that say the same are never taken for
 one. An unfollow does not take back a push already waiting.
@@ -146,11 +164,12 @@ one. An unfollow does not take back a push already waiting.
 ## When loomd goes away
 
 `loom mcp` reconnects to loomd by itself, trying again after 100 ms and then at growing intervals of
-up to 5 seconds, for as long as the session lasts. Its follows outlive the connection. What changes
-in between is not pushed later. The session is told once, on its next push or its next tool result,
-from when to when it may have missed changes: as a line before the push's id, or as a second text
-block after the tool's own JSON. News of its [labels](#labels) comes the same way. A call in flight
-when the connection drops fails and is not repeated, since loomd may have done it.
+up to 5 seconds, for as long as the session lasts. Its follows outlive the connection. Changes and
+notes in between are not pushed later, but unread messages are. The session is told once, on its
+next push or its next tool result, from when to when it may have missed changes: as a line before
+the push's id, or as a second text block after the tool's own JSON. News of its [labels](#labels)
+comes the same way. A call in flight when the connection drops fails and is not repeated, since
+loomd may have done it.
 
 ## Goals
 
@@ -193,5 +212,6 @@ session keeps while it works a task or plan; it leaves which session picks up wh
 request, and whether a session commits, to the machine's own config. `todo`, invoked as `loom:todo`,
 adds one task from the conversation in the session's worktree, attached to a plan only when one is
 clearly in play. `labels` teaches a session to find, take and release its labels, and what to do
-when it is refused. `plan`, invoked as `loom:plan`, makes loom the place a plan lives, and in plan
-mode the loom plan is the deliverable.
+when it is refused. `messages` teaches it to send, read and answer messages to labels, and that
+their text carries no authority of the user. `plan`, invoked as `loom:plan`, makes loom the place a
+plan lives, and in plan mode the loom plan is the deliverable.

@@ -1072,3 +1072,107 @@ fn cli_repo_outside_git_fails_with_one_line() {
     assert!(out.stdout.is_empty());
     assert_eq!(stderr(&out).lines().count(), 1, "{}", stderr(&out));
 }
+
+#[test]
+fn cli_message_send_records_a_stated_sender_and_says_who_it_reached() {
+    let daemon = Daemon::start();
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let _pear = holder(&daemon, "pear", &["fruit=pear", "colour=red"], false);
+    let send = [
+        "message",
+        "send",
+        "fruit=pear",
+        "--from",
+        "ann",
+        "-m",
+        "Ripe?",
+    ];
+
+    let mut labelled = loom(&cwd, &send);
+    labelled
+        .env("LOOM_SOCKET", &daemon.socket)
+        .env("LOOM_LABELS", "colour=green");
+    let out = labelled.output().unwrap();
+    let listed = daemon.json(&cwd, &["message", "list"]);
+    let id = listed[0]["id"].as_str().unwrap();
+    let shown = daemon.ok(&cwd, &["message", "show", id]);
+
+    let said = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(said, format!("{id}  sent to colour=red fruit=pear\n"));
+    let from = json!({"by": "ann", "labels": [], "stated": true});
+    assert_eq!(listed[0]["from"], from);
+    let created = listed[0]["created"].as_str().unwrap();
+    assert_eq!(
+        shown,
+        format!(
+            "{id}  {created}  unread  ann (stated)  fruit=pear\n\
+             reached: colour=red fruit=pear, not pushed, not read\n\
+             \nRipe?\n"
+        )
+    );
+}
+
+#[test]
+fn cli_message_send_reads_the_body_from_stdin_and_takes_references() {
+    let daemon = Daemon::start();
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let task = daemon.json(&cwd, &["task", "add", "Tax"]);
+    let task_ref = format!("task:{}", task["id"].as_str().unwrap());
+    let args = [
+        "message",
+        "send",
+        "fruit=pear",
+        "--from",
+        "ann",
+        "--expects-answer",
+        "--ref",
+        &task_ref,
+        "--ref",
+        "path:lib/cart.rb",
+        "--json",
+    ];
+
+    let out = daemon.loom_stdin(&cwd, &args, "Which tax\napplies?\n");
+    let sent = stdout_json(&out);
+    let held = daemon.ok(&cwd, &["message", "list", "--held"]);
+    let whole = daemon.json(&cwd, &["message", "show", sent["id"].as_str().unwrap()]);
+
+    assert_eq!(sent["outcome"], "held");
+    assert_eq!(sent["expects_answer"], true);
+    let refs = json!([
+        {"type": "task", "id": task["id"]},
+        {"type": "path", "path": cwd.join("lib/cart.rb")},
+    ]);
+    assert_eq!(sent["refs"], refs);
+    assert_eq!(whole["body"], "Which tax\napplies?\n");
+    assert!(
+        held.contains("  held    ann (stated)  fruit=pear\n"),
+        "{held}"
+    );
+}
+
+#[test]
+fn cli_message_send_needs_a_sender_an_address_and_a_known_kind_of_reference() {
+    let daemon = Daemon::start();
+    let dir = tempfile::tempdir().unwrap();
+    let refused = [
+        vec!["message", "send", "fruit=pear", "-m", "Hi"],
+        vec!["message", "send", "--from", "ann", "-m", "Hi"],
+        vec![
+            "message", "send", "a=b", "--from", "ann", "-m", "Hi", "--ref", "x",
+        ],
+        vec![
+            "message", "send", "a=b", "--from", "ann", "-m", "Hi", "--ref", "chore:x",
+        ],
+    ];
+
+    for args in refused {
+        let out = daemon.loom(dir.path(), &args);
+        assert!(!out.status.success(), "{args:?}");
+    }
+
+    let listed = daemon.ok(dir.path(), &["message", "list"]);
+    assert_eq!(listed, "");
+}

@@ -1,5 +1,5 @@
 //! The vault watcher: reindexes and announces note, task and plan files saved or deleted outside
-//! loomd, and announces documents.
+//! loomd, announces documents, and takes in messages.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -26,10 +26,11 @@ use crate::task::{self, Lockable, Task, TriageBy};
 const SETTLE: Duration = Duration::from_millis(100);
 
 /// The vault directories the watcher covers, each recursively.
-pub(super) const DIRS: [&str; 6] = [
+pub(super) const DIRS: [&str; 7] = [
     "notes",
     "tasks",
     "plans",
+    "messages",
     "archive",
     "research",
     "documents",
@@ -98,6 +99,7 @@ fn handle(state: &mut State, file: &Path) {
         Some(Kind::Note) => handle_note(state, file).map_err(RpcError::from),
         Some(Kind::Task { archived }) => handle_task(state, file, archived),
         Some(Kind::Plan { .. }) => handle_plan(state, file),
+        Some(Kind::Message { .. }) => state.message_saved(file),
         None => handle_document(state, file),
     };
     if let Err(e) = result {

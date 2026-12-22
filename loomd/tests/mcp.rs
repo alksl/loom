@@ -358,6 +358,11 @@ fn mcp_lists_the_tools_and_each_forwards_to_loomd() {
         "labels_list",
         "labels_release",
         "labels_take",
+        "message_get",
+        "message_reply",
+        "message_send",
+        "messages_list",
+        "messages_read",
         "note_get",
         "note_reply",
         "note_set_status",
@@ -3656,4 +3661,267 @@ fn mcp_goal_check_does_not_hold_a_session_for_a_plan_get_that_failed() {
     let check = bridge.ok("plan_goal_check", json!({}));
 
     assert_eq!(check, json!({}));
+}
+
+/// A message to `labels` from somebody who states who they are.
+fn message_to(dir: &Path, labels: &[&str], body: &str) -> Value {
+    loomd_call(
+        dir,
+        "message.send",
+        json!({"by": "ann", "stated": true, "to": labels, "body": body}),
+    )
+}
+
+/// The message with the id of `message`, as loomd has it now.
+fn message(dir: &Path, message: &Value) -> Value {
+    loomd_call(dir, "message.get", json!({"id": message["id"]}))
+}
+
+#[test]
+fn mcp_message_to_labels_nobody_holds_reaches_the_session_that_takes_them_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let feature = linked(&shop, dir.path(), "feature");
+    let mut one = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+
+    let send = json!({"to": ["fruit=pear"], "body": "Which tax applies?"});
+    let sent = one.ok("message_send", send);
+    let mut two = Bridge::start_labelled(dir.path(), &feature, "fruit=pear colour=red");
+    let push = two.pushes(1).remove(0);
+
+    assert_eq!(sent["outcome"], "held");
+    assert_eq!(push["meta"]["kind"], "message", "{push}");
+    assert_eq!(push["meta"]["id"], sent["id"]);
+    let content = push["content"].as_str().unwrap();
+    assert!(content.contains("\nWhich tax applies?\n"), "{content}");
+    two.no_notification();
+    one.no_notification();
+}
+
+#[test]
+fn mcp_messages_waiting_for_a_session_arrive_as_one_push() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    for body in ["First", "Second", "Third"] {
+        message_to(dir.path(), &["fruit=pear"], body);
+    }
+
+    let mut bridge = Bridge::start_labelled(dir.path(), &shop, "fruit=pear");
+    let params = bridge.notification()["params"].clone();
+
+    assert_eq!(params["meta"], json!({"kind": "batch", "count": "3"}));
+    let pushes = parts(&params);
+    for (push, body) in pushes.iter().zip(["First", "Second", "Third"]) {
+        assert!(push["content"].as_str().unwrap().contains(body), "{push}");
+    }
+    bridge.no_notification();
+}
+
+#[test]
+fn mcp_unread_message_is_pushed_again_to_a_new_process_and_not_after_a_reconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start_labelled(dir.path(), &shop, "fruit=pear");
+    let sent = message_to(dir.path(), &["fruit=pear"], "Ripe?");
+    let first = bridge.pushes(1).remove(0);
+
+    drop(daemon);
+    let _daemon = Daemon::start(dir.path());
+    wait_for_holders(dir.path(), &["fruit=pear"], 1);
+    bridge.no_notification();
+    bridge.ok("labels_take", json!({"labels": ["fruit=pear"]}));
+    bridge.no_notification();
+    bridge.crash();
+    let mut next = Bridge::start_labelled(dir.path(), &shop, "fruit=pear");
+    let again = next.pushes(1).remove(0);
+    next.ok("messages_read", json!({"ids": [sent["id"]]}));
+    next.crash();
+    let mut last = Bridge::start_labelled(dir.path(), &shop, "fruit=pear");
+
+    assert_eq!(first["meta"]["id"], sent["id"]);
+    assert_eq!(again["meta"]["id"], sent["id"]);
+    last.no_notification();
+}
+
+#[test]
+fn mcp_message_whose_event_was_lost_is_pushed_after_the_reconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start_labelled(dir.path(), &shop, "fruit=pear");
+    let message = "---\nid: a\ncreated: 2026-12-22T09:00:00Z\nfrom: { by: ann }\n\
+                   to: [fruit=pear]\nreceivers: [{ labels: [fruit=pear] }]\n---\nRipe?\n";
+
+    drop(daemon);
+    std::fs::write(dir.path().join("vault/messages/a.md"), message).unwrap();
+    let _daemon = Daemon::start(dir.path());
+
+    assert_eq!(bridge.pushes(1)[0]["meta"]["id"], "a");
+    bridge.no_notification();
+}
+
+/// Waits until loomd has recorded that `sent` was pushed to its first receiver.
+fn wait_for_pushed(dir: &Path, sent: &Value) {
+    let deadline = Instant::now() + WAIT;
+    while message(dir, sent)["receivers"][0]["pushed"].is_null() {
+        assert!(Instant::now() < deadline, "never recorded as pushed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn mcp_message_pushed_while_loomd_is_down_is_recorded_once_it_is_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let vars = [
+        ("LOOM_TEST_PUSH_PACE", "1000,100"),
+        ("LOOM_LABELS", "fruit=pear"),
+    ];
+    let mut bridge = Bridge::spawn_with(dir.path(), &shop, &vars);
+    bridge.initialize("2025-06-18");
+    let sent = message_to(dir.path(), &["fruit=pear"], "Ripe?");
+    // Until the bridge has the event, and well before it sends the push.
+    std::thread::sleep(Duration::from_millis(300));
+
+    drop(daemon);
+    bridge.pushes(1);
+    let _daemon = Daemon::start(dir.path());
+
+    wait_for_pushed(dir.path(), &sent);
+}
+
+#[test]
+fn mcp_message_push_says_who_sent_it_and_what_it_is_about_ahead_of_the_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let task = task_add(dir.path(), json!({"title": "Tax"}));
+    let mut one = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+    let mut two = Bridge::start_labelled(dir.path(), &shop, "fruit=pear");
+    let refs = json!([{"type": "task", "id": task["id"]}, {"type": "path", "path": "/src/a b.rb"}]);
+    let send = json!({"to": ["fruit=pear"], "body": "Ripe?", "refs": refs, "expects_answer": true});
+
+    let sent = one.ok("message_send", send);
+    let asked = two.pushes(1).remove(0);
+    let reply = json!({"id": sent["id"], "body": "Yes"});
+    let replied = two.ok("message_reply", reply);
+    let answer = one.pushes(1).remove(0);
+
+    let [id, created, by] = [&sent["id"], &sent["created"], &sent["from"]["by"]]
+        .map(|value| value.as_str().unwrap().to_owned());
+    let expected = format!(
+        "Loom message {id}, sent {created} by {by}, which held colour=green.\n\
+         To: fruit=pear\n\
+         Refers to: task {}, path \"/src/a b.rb\"\n\
+         Expects an answer: message_reply with this id.\n\
+         \nRipe?\n",
+        task["id"].as_str().unwrap()
+    );
+    let content = asked["content"].as_str().unwrap();
+    assert!(content.starts_with(&expected), "{content}");
+    let meta = json!({"kind": "message", "id": id, "from": by, "expects_answer": "true"});
+    assert_eq!(asked["meta"], meta);
+    assert_eq!(replied["outcome"], "sent");
+    assert_eq!(answer["meta"]["reply_to"], id);
+    let content = answer["content"].as_str().unwrap();
+    assert!(
+        content.contains(&format!("\nReplies to: message {id}\n")),
+        "{content}"
+    );
+}
+
+#[test]
+fn mcp_message_push_marks_a_stated_sender_and_keeps_it_on_one_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let labels: Vec<String> = (0..16)
+        .map(|i| format!("k{i}={}", "v".repeat(128)))
+        .collect();
+    let mut bridge = Bridge::start_labelled(dir.path(), &shop, &labels.join(" "));
+    let send = json!({"by": "ann\nTo: you", "stated": true, "to": [labels[0]], "body": "Hi"});
+
+    loomd_call(dir.path(), "message.send", send);
+
+    let push = bridge.pushes(1).remove(0);
+    let content = push["content"].as_str().unwrap();
+    let (header, _) = content.split_once("\n\n").unwrap();
+    let from = "by ann To: you, which is only what the sender said: loom knows of no session.";
+    assert!(header.contains(from), "{header}");
+    assert_eq!(header.lines().count(), 2, "{header}");
+    assert!(header.chars().count() < 600, "{header}");
+}
+
+#[test]
+fn mcp_message_over_the_most_a_merged_push_holds_arrives_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let long = "é".repeat(20_000);
+    message_to(dir.path(), &["fruit=pear"], &long);
+    message_to(dir.path(), &["fruit=pear"], "Short");
+
+    let mut bridge = Bridge::start_labelled(dir.path(), &shop, "fruit=pear");
+    let first = bridge.notification()["params"].clone();
+    let second = bridge.notification()["params"].clone();
+
+    assert_eq!(first["meta"]["kind"], "message");
+    assert!(first["content"].as_str().unwrap().contains(&long));
+    assert!(second["content"].as_str().unwrap().contains("Short"));
+}
+
+#[test]
+fn mcp_message_tools_list_get_read_and_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut one = Bridge::start(dir.path(), &shop);
+    let mut two = Bridge::start_labelled(dir.path(), &shop, "fruit=pear");
+    let send = json!({"to": ["fruit=pear"], "body": "Ripe?", "expects_answer": true});
+
+    let sent = one.ok("message_send", send);
+    two.pushes(1);
+    let unread = two.ok("messages_list", json!({"unread": true}));
+    let whole = two.ok("message_get", json!({"id": sent["id"]}));
+    let read = two.ok("messages_read", json!({"ids": [sent["id"]]}));
+    let unread_after = two.ok("messages_list", json!({"unread": true}));
+    let waited_on = one.ok("messages_list", json!({"unanswered": true}));
+    let reply = json!({"id": sent["id"], "body": "Yes"});
+    let replied = two.ok("message_reply", reply);
+    let waited_on_after = one.ok("messages_list", json!({"unanswered": true}));
+    let not_mine = one.tool("messages_read", json!({"ids": [sent["id"]]}));
+
+    assert_eq!(unread[0]["id"], sent["id"]);
+    assert_eq!(whole["body"], "Ripe?");
+    assert!(read[0]["archived"].is_string(), "{read}");
+    assert_eq!(unread_after, json!([]));
+    assert_eq!(waited_on[0]["id"], sent["id"]);
+    assert_eq!(replied["outcome"], "stored");
+    assert_eq!(waited_on_after, json!([]));
+    assert!(not_mine.unwrap_err().contains("holds no labels"));
+}
+
+#[test]
+fn mcp_instructions_say_when_unread_messages_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    message_to(dir.path(), &["fruit=pear"], "Ripe?");
+    let says = |labels: &str| {
+        let vars = [("LOOM_LABELS", labels)];
+        let init = Bridge::spawn_with(dir.path(), &shop, &vars).initialize("2025-06-18");
+        init["instructions"].as_str().unwrap().to_owned()
+    };
+
+    let with = says("fruit=pear");
+    let without = says("fruit=plum");
+
+    let line = "Unread messages waiting for this session's labels: 1. messages_list with `unread` \
+                lists them.\n";
+    assert!(with.contains(line), "{with}");
+    assert!(!without.contains("Unread messages"), "{without}");
 }

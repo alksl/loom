@@ -8,12 +8,12 @@ use super::{LABELS_HELD, RpcError, State, now, tasks::invalid};
 use crate::labels::Labels;
 
 /// A connection's hold on a set of labels.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(super) struct Holder {
     #[serde(skip)]
-    conn: usize,
-    by: String,
-    labels: Labels,
+    pub(super) conn: usize,
+    pub(super) by: String,
+    pub(super) labels: Labels,
     exclusive: bool,
     since: String,
 }
@@ -26,7 +26,8 @@ pub(super) struct TakeParams {
     by: String,
 }
 
-/// Replaces the set `conn` holds. One that is refused leaves it holding none.
+/// Replaces the set `conn` holds, and hands it what waits for the new one. One that is refused
+/// leaves it holding none.
 pub(super) fn take(state: &mut State, conn: usize, params: TakeParams) -> Result<Value, RpcError> {
     let labels = Labels::parse_to_take(&params.labels).map_err(invalid)?;
     state.free_labels(conn);
@@ -42,6 +43,7 @@ pub(super) fn take(state: &mut State, conn: usize, params: TakeParams) -> Result
     };
     let taken = json!(holder);
     state.holders.push(holder);
+    state.hand_over_messages(conn);
     Ok(taken)
 }
 
@@ -87,6 +89,10 @@ fn refusal(holders: &[Holder], labels: &Labels, exclusive: bool) -> Option<Strin
 }
 
 impl State {
+    pub(super) fn holder(&self, conn: usize) -> Option<&Holder> {
+        self.holders.iter().find(|holder| holder.conn == conn)
+    }
+
     pub(super) fn free_labels(&mut self, conn: usize) {
         self.holders.retain(|holder| holder.conn != conn);
     }

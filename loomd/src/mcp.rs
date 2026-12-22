@@ -1,11 +1,11 @@
 //! `loom mcp`: the stdio MCP server Claude spawns per session, bridging to loomd.
 //!
 //! It keeps no state beyond its loomd connection, the name it claims tasks as, where its cwd is,
-//! what the session follows and the labels it asked for. Tools forward to protocol methods. The
-//! bridge subscribes to every event, and pushes each new note in the session's worktree, one it
-//! follows or one a followed plan is worked in, and each task event in a task stream it follows,
-//! all through [`crate::push`]. When loomd is down, tools fail naming the socket, and the bridge
-//! goes on trying to reconnect.
+//! what the session follows, the labels it asked for and the messages it was pushed. Tools forward
+//! to protocol methods. The bridge subscribes to every event, and pushes each new note in the
+//! session's worktree, one it follows or one a followed plan is worked in, each task event in a
+//! task stream it follows, and each message to its labels, all through [`crate::push`]. When loomd
+//! is down, tools fail naming the socket, and the bridge goes on trying to reconnect.
 
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -33,7 +33,7 @@ use crate::daemon::{LABELS_HELD, repo};
 use crate::labels::{self, Labels};
 use crate::note::Anchor;
 use crate::paths;
-use crate::push::{self, Outbox, Push, Untold};
+use crate::push::{self, Outbox, Push, Receipt, Sent, Untold};
 
 /// Serves MCP on stdin and stdout until the client goes away.
 pub fn run(socket: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
@@ -58,6 +58,7 @@ pub fn run(socket: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
             wakes: Arc::default(),
             engaged: Mutex::default(),
             pushes,
+            pushed: Arc::default(),
             untold,
         }),
         tool_router: Bridge::tool_router(),
@@ -74,7 +75,10 @@ pub fn run(socket: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
         let peer = service.peer().clone();
         let handle = runtime.handle().clone();
         let untold = bridge.inner.untold.clone();
-        std::thread::spawn(move || queue.send_all(&untold, &peer, &handle));
+        let (sent, receipts) = mpsc::channel();
+        std::thread::spawn(move || queue.send_all(&untold, &peer, &handle, &sent));
+        let inner = Arc::clone(&bridge.inner);
+        std::thread::spawn(move || report_pushed(&inner, &receipts));
         let inner = Arc::clone(&bridge.inner);
         std::thread::spawn(move || stay_connected(&inner));
         tokio::select! {
@@ -107,6 +111,20 @@ fn stay_connected(inner: &Inner) {
             Ok(_) => RETRY_FIRST,
             Err(_) => (wait * 2).min(RETRY_MOST),
         };
+    }
+}
+
+/// Tells loomd of each message that was pushed, on a thread of its own so that pushes go on while
+/// loomd is away.
+fn report_pushed(inner: &Inner, receipts: &mpsc::Receiver<Sent>) {
+    for sent in receipts {
+        let at = humantime::format_rfc3339_seconds(sent.at).to_string();
+        let receipts: Vec<Value> = sent
+            .receipts
+            .iter()
+            .map(|receipt| json!({"id": receipt.id, "labels": receipt.labels, "at": at}))
+            .collect();
+        inner.call_until_answered("message.pushed", json!({"receipts": receipts}));
     }
 }
 
@@ -302,6 +320,9 @@ struct Inner {
     engaged: Mutex<Engaged>,
     /// Outlives any connection to loomd, and takes pushes from before the MCP handshake is done.
     pushes: Outbox,
+    /// The messages left in `pushes`, each with the set it reached. loomd sends an unread message
+    /// again after every take, and this drops it for as long as the session's process lives.
+    pushed: Arc<Mutex<BTreeSet<Receipt>>>,
     untold: Untold,
 }
 
@@ -582,6 +603,22 @@ impl Inner {
             .map_err(|e| e.to_string())
     }
 
+    /// Makes a call again until loomd answers it, if only with an error, as one too old to know the
+    /// method does.
+    fn call_until_answered(&self, method: &str, params: Value) {
+        let mut wait = RETRY_FIRST;
+        loop {
+            let called = self
+                .link()
+                .map(|link| link.client.call(method, params.clone()));
+            if let Ok(Ok(_) | Err(client::Error::Rpc { .. })) = called {
+                return;
+            }
+            std::thread::sleep(wait);
+            wait = (wait * 2).min(RETRY_MOST);
+        }
+    }
+
     /// Records a follow once loomd has answered and every event from before that is handled, so
     /// the follow covers only what happens after it. Fails, recording nothing, when loomd cannot
     /// be reached.
@@ -597,12 +634,13 @@ impl Inner {
     }
 
     /// Turns `link`'s events into pushes: new notes in the cwd's worktree, a followed one or a
-    /// followed plan's, and events in a followed task stream.
+    /// followed plan's, events in a followed task stream, and messages not pushed before.
     fn forward(&self, link: &Link) {
         let Some(events) = link.client.events() else {
             return;
         };
         let pushes = self.pushes.clone();
+        let messages_pushed = Arc::clone(&self.pushed);
         let cwd = self.cwd.clone();
         let followed = Arc::clone(&self.followed);
         let session = self.session.clone();
@@ -621,6 +659,15 @@ impl Inner {
                 let at = Instant::now();
                 *lock(&wakes.0) += 1;
                 wakes.1.notify_all();
+                if event["method"] == "message.unread" {
+                    let message = &event["params"];
+                    let receipt = receipt(message);
+                    if lock(&messages_pushed).insert(receipt.clone()) {
+                        pushes.leave_for_receipt(at, message_push(message), receipt);
+                    }
+                    handled.one_more();
+                    continue;
+                }
                 let previous = announced.take();
                 let pushed = match event["method"].as_str() {
                     Some("note.added") => note_push(&event["params"], &cwd, &followed, &loomd)
@@ -676,6 +723,80 @@ impl Inner {
 fn sent_at(event: &Value) -> SystemTime {
     let at = event["at"].as_str().unwrap_or_default();
     humantime::parse_rfc3339(at).unwrap_or_else(|_| SystemTime::now())
+}
+
+fn receipt(message: &Value) -> Receipt {
+    let labels = message["receiver"].as_array().into_iter().flatten();
+    Receipt {
+        id: message["id"].as_str().unwrap_or_default().to_owned(),
+        labels: labels
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+    }
+}
+
+/// The most characters of a name, a label set or an id in the lines ahead of a message.
+const HEADER_MAX: usize = 200;
+
+/// The push for a message: who sent it as loomd recorded it and what it is about, a line each, then
+/// a blank line and the body, which another session wrote.
+fn message_push(message: &Value) -> Push {
+    let text = |value: &Value| flat(value.as_str().unwrap_or_default(), HEADER_MAX);
+    let id = text(&message["id"]);
+    let by = text(&message["from"]["by"]);
+    let mut meta = json!({"kind": "message", "id": id, "from": by});
+    let sender = if message["from"]["stated"] == true {
+        meta["stated"] = json!("true");
+        format!("{by}, which is only what the sender said: loom knows of no session")
+    } else {
+        format!(
+            "{by}, which held {}",
+            labels_line(&message["from"]["labels"])
+        )
+    };
+    let mut content = format!(
+        "Loom message {id}, sent {} by {sender}.\nTo: {}\n",
+        text(&message["created"]),
+        labels_line(&message["to"]),
+    );
+    let refs = message["refs"].as_array().into_iter().flatten();
+    let refs: Vec<String> = refs.map(reference_line).collect();
+    if !refs.is_empty() {
+        content += &format!("Refers to: {}\n", refs.join(", "));
+    }
+    if message["reply_to"].is_string() {
+        let reply_to = text(&message["reply_to"]);
+        content += &format!("Replies to: message {reply_to}\n");
+        meta["reply_to"] = json!(reply_to);
+    }
+    if message["expects_answer"] == true {
+        content += "Expects an answer: message_reply with this id.\n";
+        meta["expects_answer"] = json!("true");
+    }
+    content += &format!("\n{}", message["body"].as_str().unwrap_or_default());
+    Push { content, meta }
+}
+
+/// A label set on one line, cut when it is long.
+fn labels_line(labels: &Value) -> String {
+    let labels = labels.as_array().into_iter().flatten();
+    let labels: Vec<&str> = labels.filter_map(Value::as_str).collect();
+    if labels.is_empty() {
+        return "no labels".to_owned();
+    }
+    flat(&labels.join(" "), HEADER_MAX)
+}
+
+/// What a message refers to: its type, then its id or slug, or its path as a JSON string, which
+/// keeps any path whole and on one line.
+fn reference_line(reference: &Value) -> String {
+    let kind = reference["type"].as_str().unwrap_or_default();
+    if kind == "path" {
+        return format!("path {}", reference["path"]);
+    }
+    let name = reference["id"].as_str().or(reference["slug"].as_str());
+    format!("{kind} {}", flat(name.unwrap_or_default(), HEADER_MAX))
 }
 
 /// The one push for a new note, when it is in the cwd's worktree, a followed one, or one that an
@@ -1296,6 +1417,76 @@ struct LabelsListArgs {
 }
 
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
+struct MessageSendArgs {
+    /// Each `key=value`, at least one: it goes to every session holding all of these
+    to: Vec<String>,
+    /// The message, as markdown
+    body: String,
+    /// What it is about
+    #[serde(default)]
+    refs: Vec<RefArg>,
+    /// Keep it in `messages_list {unanswered: true}` until somebody replies
+    #[serde(default)]
+    expects_answer: bool,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+struct MessageReplyArgs {
+    /// The id of the message to answer
+    id: String,
+    /// The reply, as markdown
+    body: String,
+    /// What it is about
+    #[serde(default)]
+    refs: Vec<RefArg>,
+    /// Keep the reply in `messages_list {unanswered: true}` until somebody replies to it
+    #[serde(default)]
+    expects_answer: bool,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum RefArg {
+    /// A task, or a step of a plan
+    Task {
+        id: String,
+    },
+    Plan {
+        slug: String,
+    },
+    Note {
+        id: String,
+    },
+    Message {
+        id: String,
+    },
+    Path {
+        /// Absolute
+        path: String,
+    },
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+struct MessagesReadArgs {
+    ids: Vec<String>,
+}
+
+/// At most one of these; without any, every message not archived.
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+struct MessagesListArgs {
+    /// Only messages to this session's labels that no session holding them has marked read
+    #[serde(default)]
+    unread: bool,
+    /// Only messages this session's labels sent that still wait for an answer, or this session
+    /// itself when it holds none
+    #[serde(default)]
+    unanswered: bool,
+    /// Only messages no session has matched yet
+    #[serde(default)]
+    held: bool,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
 struct TasksListArgs {
     /// Statuses to list: open, doing, done, dropped [default: open and doing]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1748,6 +1939,68 @@ impl Bridge {
     )]
     async fn labels_list(&self, Parameters(args): Parameters<LabelsListArgs>) -> ToolResult {
         self.blocking(move |inner| inner.call("labels.list", params(args)))
+            .await
+    }
+
+    #[tool(
+        description = "Send a message to every session that holds all the given labels. The \
+                       result's `outcome` is `sent`, with the label sets it reached in \
+                       `receivers`, or `held` when no session matches: the first set taken that \
+                       does then gets it. Never reaches this session itself."
+    )]
+    async fn message_send(&self, Parameters(args): Parameters<MessageSendArgs>) -> ToolResult {
+        self.blocking(move |inner| {
+            let mut params = json!(args);
+            params["by"] = json!(inner.session);
+            inner.call("message.send", params)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Answer a message this session's labels received, which also marks it read. \
+                       The reply goes to the labels its sender held. The result's `outcome` is \
+                       `sent`, `waiting` when no session holds those labels now, or `stored` when \
+                       the sender held none: nobody is then pushed the reply."
+    )]
+    async fn message_reply(&self, Parameters(args): Parameters<MessageReplyArgs>) -> ToolResult {
+        self.blocking(move |inner| {
+            let mut params = json!(args);
+            params["by"] = json!(inner.session);
+            inner.call("message.reply", params)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Mark messages read for the labels this session holds, and so for every \
+                       session holding the same set. Until then a new session with these labels \
+                       is pushed them again."
+    )]
+    async fn messages_read(&self, Parameters(args): Parameters<MessagesReadArgs>) -> ToolResult {
+        self.blocking(move |inner| inner.call("message.read", json!(args)))
+            .await
+    }
+
+    #[tool(
+        description = "List messages without their bodies, oldest first. Listing marks none read."
+    )]
+    async fn messages_list(&self, Parameters(args): Parameters<MessagesListArgs>) -> ToolResult {
+        self.blocking(move |inner| {
+            let mut params = json!(args);
+            params["by"] = json!(inner.session);
+            inner.call("message.list", params)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Get a message whole, archived or not: its body, who sent it, whom it \
+                       reached, who read it, and in `answered` the first reply. Does not mark it \
+                       read."
+    )]
+    async fn message_get(&self, Parameters(args): Parameters<IdArgs>) -> ToolResult {
+        self.blocking(move |inner| inner.call("message.get", json!({"id": args.id})))
             .await
     }
 
@@ -2335,7 +2588,8 @@ const CONTEXT_WAIT: Duration = Duration::from_millis(500);
 /// The most plans the instructions list.
 const PLANS_SHOWN: usize = 10;
 
-/// The open plans and known repos, or nothing when loomd is not connected or slow to answer.
+/// The unread messages, open plans and known repos, or nothing when loomd is not connected or slow
+/// to answer.
 fn known_context(inner: &Arc<Inner>) -> String {
     let Some(link) = lock(&inner.conn).open().cloned() else {
         return String::new();
@@ -2349,7 +2603,7 @@ fn known_context(inner: &Arc<Inner>) -> String {
 }
 
 fn context(client: &Client, repo: Option<&str>) -> String {
-    let mut out = String::new();
+    let mut out = unread_context(client);
     if let Some(repo) = repo
         && let Ok(plans) = client.call(
             "plan.list",
@@ -2376,6 +2630,19 @@ fn context(client: &Client, repo: Option<&str>) -> String {
         }
     }
     out
+}
+
+/// How many unread messages wait for the labels held, or nothing when there are none of either.
+fn unread_context(client: &Client) -> String {
+    let unread = client.call("message.list", json!({"unread": true}));
+    let count = unread.map_or(0, |unread| unread.as_array().map_or(0, Vec::len));
+    if count == 0 {
+        return String::new();
+    }
+    format!(
+        "Unread messages waiting for this session's labels: {count}. messages_list with `unread` \
+         lists them.\n"
+    )
 }
 
 /// The plans for `repo`, one line each, capped at [`PLANS_SHOWN`].

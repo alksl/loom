@@ -27,6 +27,10 @@ When there is none, you hold no labels.
   less is a different set and never in the way.
 - `labels_release` gives up the whole set.
 
+A message that reaches a set goes to all the sessions holding it, as one receiver: when one of them
+marks it read, it is read for the others too. Taking a set brings you its unread messages. The
+`messages` skill covers the rest.
+
 What you last took or released is what loom takes after a reconnect, in place of `LOOM_LABELS`.
 Labels end with the session, and a new session starts from the variable again.
 

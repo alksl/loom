@@ -1,12 +1,13 @@
 # loom
 
-loom is a vault of review notes, tasks and plans shared by Neovim and Claude Code. One daemon,
-`loomd`, owns the vault and a unix socket. Neovim and the `loom` CLI talk to the socket directly,
-and each Claude session reaches it through `loom mcp`, an MCP server the session spawns.
+loom is a vault of review notes, tasks, plans and messages shared by Neovim and Claude Code. One
+daemon, `loomd`, owns the vault and a unix socket. Neovim and the `loom` CLI talk to the socket
+directly, and each Claude session reaches it through `loom mcp`, an MCP server the session spawns.
 
 A note is a review comment anchored to lines of code in a worktree. A task is something to do,
-which a session claims and works; a plan is a tree of tasks. [`PROTOCOL.md`](PROTOCOL.md) specifies
-the files, loomd's methods, its events and its error codes.
+which a session claims and works; a plan is a tree of tasks. A message goes from one session to
+others by the labels they hold, and is kept until they have read it. [`PROTOCOL.md`](PROTOCOL.md)
+specifies the files, loomd's methods, its events and its error codes.
 
 ## Layout
 
@@ -34,14 +35,14 @@ shows up in Neovim and in a Claude session.
   tasks. See [`loom.nvim/`](loom.nvim/README.md).
 - **Lua:** `require("loom")`, with `note_add`, `list`, `tasks`, `plans` and `on`. See the
   [Lua API](loom.nvim/README.md#lua-api).
-- **A shell or script:** `loom note`, `loom task` and `loom plan`, with `--json` for a method's raw
-  result. See [the CLI](loomd/README.md#the-cli).
+- **A shell or script:** `loom note`, `loom task`, `loom plan` and `loom message`, with `--json` for
+  a method's raw result. See [the CLI](loomd/README.md#the-cli).
 - **A browser:** `loom web`, read-only pages on this machine. See
   [the CLI](loomd/README.md#the-cli).
-- **A Claude session:** MCP tools such as `notes_list`, `task_claim` and `plan_get`, and notes and
-  tasks pushed to the session. See [`claude/`](claude/README.md).
-- **Your own client:** JSON-RPC lines on the socket, with the methods `note.*`, `task.*` and
-  `plan.*` and loomd's events. See [`PROTOCOL.md`](PROTOCOL.md).
+- **A Claude session:** MCP tools such as `notes_list`, `task_claim` and `plan_get`, and notes,
+  tasks and messages pushed to the session. See [`claude/`](claude/README.md).
+- **Your own client:** JSON-RPC lines on the socket, with the methods `note.*`, `task.*`, `plan.*`
+  and `message.*` and loomd's events. See [`PROTOCOL.md`](PROTOCOL.md).
 
 The vault's files are an interface too: they are markdown with YAML frontmatter, and loomd
 announces a file saved outside it, such as one edited in Neovim.

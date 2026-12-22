@@ -21,21 +21,23 @@ or `repos.toml`) are loom v2, and the `loom` CLI and `loom mcp` reach them as we
 ├── documents/tasks/<id>/<name>.md    the task <id>'s other documents
 ├── documents/plans/<slug>/<name>.md  the plan <slug>'s documents
 ├── plans/<slug>.md              plans that are proposed, in progress or completed
+├── messages/<id>.md             messages that are held, or that a receiver has yet to read
 ├── docs/<slug>.md               docs written by plan.archive
 ├── archive/plans/<slug>.md      archived plans
 ├── archive/tasks/<id>.md        the tasks of archived plans
 ├── archive/research/<id>.md     their research files
 ├── archive/documents/           the documents of archived plans and tasks, laid out as above
+├── archive/messages/<id>.md     messages every receiver has read, for 30 days
 ├── categories.toml              the task categories and the triage threshold
 ├── repos.toml                   the repos loom knows and their main checkouts
 └── index.db                     the index, unless --db puts it elsewhere
 ```
 
 loomd creates the directories it writes to, watches all of them, and indexes `notes/`, `tasks/`,
-`plans/`, `archive/tasks/` and `archive/plans/`. It writes `docs/` and never reads it back. It
-never writes `categories.toml` or `repos.toml`, and reads each afresh for each request that needs
-it. A missing `categories.toml` means no categories and the default threshold; a missing
-`repos.toml` means no repos, and any repo name is accepted.
+`plans/`, `messages/`, `archive/tasks/`, `archive/plans/` and `archive/messages/`. It writes `docs/`
+and never reads it back. It never writes `categories.toml` or `repos.toml`, and reads each afresh
+for each request that needs it. A missing `categories.toml` means no categories and the default
+threshold; a missing `repos.toml` means no repos, and any repo name is accepted.
 
 Every file loomd indexes is YAML front matter between `---` lines, then a markdown body, as a note
 is. A method writes only the fields it changes, and leaves the body and every other field
@@ -255,6 +257,47 @@ The plan's steps are the tasks whose `plan` is its slug. Those without a `parent
 level, and each task's children are the tasks whose `parent` is its id. Siblings are ordered by id,
 which is creation order. Progress is computed from the tree and never stored.
 
+### The message file
+
+```markdown
+---
+id: 01MAD…
+created: 2026-12-22T09:00:00Z
+from: { by: "claude-01MAC…@/src/shop", labels: [colour=green], stated: false }
+to: [fruit=pear]
+refs:
+  - { type: task, id: 01JD2F… }
+  - { type: path, path: /src/shop/lib/cart.rb }
+reply_to: null
+expects_answer: true
+answered: null           # {at, message} once somebody replied
+receivers:
+  - { labels: [colour=red, fruit=pear], pushed: null, read: null }
+archived: null
+---
+Which tax applies to an empty cart?
+```
+
+- `id`, ULID, and `created`, UTC RFC 3339 to the second. The file name is `<id>.md`.
+- `from`, the sender: the name in `by`, the [labels](#labels) its connection held, and `stated`,
+  true when the sender only said who it is and holds no labels loomd knows of. A file that leaves
+  `stated` out is read as true.
+- `to`, the labels it was sent to, at least one. Only an archived reply that reached nobody has
+  none.
+- `refs`, what it refers to, each `{type: task, id}`, a plan's step included, `{type: plan, slug}`,
+  `{type: note, id}`, `{type: message, id}` or `{type: path, path}` with an absolute path. What a
+  reference names may be gone later.
+- `reply_to`, the id of the message this one answers, or null.
+- `expects_answer`, whether the sender waits for a reply.
+- `answered`, `{at, message}` from the first reply, whose id is `message`, or null.
+- `receivers`, one entry for each label set it reached, with when it was first `pushed` to a session
+  holding the set and when one marked it `read`, each null until then. A message without receivers
+  is **held**.
+- `archived`, when the last receiver read it, or null.
+- The body is the message, and cannot be blank.
+
+A file that breaks one of these rules is logged and left alone, as one that does not parse is.
+
 ### categories.toml
 
 ```toml
@@ -398,6 +441,19 @@ until its comments are cleared:
  "text": "## Shape\n…", "comments": [], "archived": false}
 ```
 
+**Message** is a message file, every front-matter field and the body as `body`, plus `file`:
+
+```json
+{"id": "01MAD…", "file": "/…/messages/01MAD….md", "created": "2026-12-22T09:00:00Z",
+ "from": {"by": "claude-01MAC…@/src/shop", "labels": ["colour=green"], "stated": false},
+ "to": ["fruit=pear"], "refs": [{"type": "task", "id": "01JD2F…"}], "reply_to": null,
+ "expects_answer": true, "answered": null,
+ "receivers": [{"labels": ["colour=red", "fruit=pear"], "pushed": null, "read": null}],
+ "archived": null, "body": "Which tax applies to an empty cart?\n"}
+```
+
+**MessageEntry** is a Message without `body`.
+
 **Step** is what `plan.add` and `plan.expand` take for each new task: `{title, body?, category?,
 triage?, tags?, priority?, repo?, worktree?, blocked_by?}`, the `task.add` params without `plan`,
 `parent`, `status`, `source`, `external_id` and `url`. A step that has no `repo`, given or derived
@@ -428,9 +484,9 @@ path that gives no name fails with `-32003`. A relative path that is `.` or `..`
 - **`note.set_status {id, status}`** → Note. `status` is `open` or `addressed`.
 - **`note.refresh {worktree}`** → `{changed: [Note], failed: [{id, file, message}]}`. Relocates the
   anchor of every note in the worktree, and rewrites only the notes whose anchor changed.
-- **`index.rebuild {}`** → `{indexed, skipped}`. Drops the index and reindexes every note, task and
-  plan file, returning how many it indexed and how many failed to parse. loomd logs each skipped
-  file.
+- **`index.rebuild {}`** → `{indexed, skipped}`. Drops the index and reindexes every note, task,
+  plan and message file, returning how many it indexed and how many failed to parse. loomd logs
+  each skipped file.
 - **`subscribe {cwd?}`** → `null`. Starts sending this connection events: for notes and tasks
   whose worktree contains `cwd`, or for everything when `cwd` is left out. Subscribing again
   replaces the filter, and the subscription ends with the connection. [Events](#events) says
@@ -628,13 +684,79 @@ of `key=value` strings sorted by key, whether it holds the set exclusively, and 
 - **`labels.list {labels?}`** → [Holder], in the order they took their sets: every connection whose
   set holds all of `labels`, or every one that holds any when `labels` is empty or left out.
 
+### Messages
+
+A message is sent to labels, and its receivers are **label sets**, not connections: sessions holding
+the identical set are one receiver, and so is a later session that takes that set. A connection
+gets messages by the set it holds, so one without labels can send but receives nothing. The
+connection that sent a message, known by its `by`, never gets it back, even when it shares the set
+with one that does.
+
+A message reaches every distinct set that is held when it is sent and has all of its labels. With no
+such set it is held, and the first matching set taken after that becomes its one receiver. A message
+that has receivers gains no more.
+
+loomd sends a connection `message.unread` for each message it is to have: when the message is sent,
+and again, for every message still unread by its set, after each `labels.take` that succeeds. So a
+client that reconnects hears of the same messages again, and has to remember what it already showed.
+
+After a restart of loomd its sessions reconnect over a few seconds. A message sent in that time
+reaches only the matching sets that are back, which the result names, and is held when none is.
+
+- **`message.send {by, to, body, refs?, expects_answer?, stated?}`** → MessageEntry plus `outcome`,
+  `"sent"` when `receivers` names the sets it reached or `"held"` when there is none yet. `to` is a
+  list of at least one label, and `body` cannot be blank (`-32602`). `refs` are as in
+  [the message file](#the-message-file), and all but a path must exist (`-32001`). `by` is the
+  sender's name, as in `labels.take`; the labels recorded beside it are the ones this connection
+  holds. A client that is no session passes `stated: true`, which records the name as only stated,
+  with no labels.
+- **`message.reply {id, by, body, refs?, expects_answer?}`** → MessageEntry of the reply plus
+  `outcome`. The connection must hold a set the message `id` reached and not be its sender
+  (`-32017`); an archived message can still be answered. The first reply sets `answered` on that
+  message, whether or not it expected one, and every reply marks the replier's own copy read. The
+  reply's one receiver is the exact set the sender held, never a larger one: `outcome` is `"sent"`
+  when a session holds it now and `"waiting"` when none does. A sender without labels, or a stated
+  one, cannot be reached. The reply is then `"stored"`: archived at once, without receivers, and
+  found through `answered`.
+- **`message.read {ids}`** → [MessageEntry]. Marks each message read by the set this connection
+  holds, which settles it for every session holding that set. Nothing else marks one read: not
+  getting it, listing it or being sent it. A message already read stays as it is, and an id given
+  twice counts once. Fails with `-32017`, marking none of them, when one did not reach this set or
+  was sent by this session.
+- **`message.pushed {receipts}`** → `null`. Records when a client handed messages to its session,
+  each receipt `{id, labels, at}` with the set the message was for. The first time is kept, and a
+  message that is gone is skipped. loomd never sets `pushed` itself, since it cannot know what a
+  client does with an event.
+- **`message.get {id}`** → Message, archived or not.
+- **`message.list {held?, unread?, unanswered?, by?}`** → [MessageEntry], oldest first: every
+  message in `messages/`, or what one of these picks. More than one of them fails with `-32602`.
+  - `held: true`, the held ones.
+  - `unread: true`, those the set this connection holds has yet to read, its own left out. Fails
+    with `-32017` on a connection without labels.
+  - `unanswered: true`, those that expect an answer and have none, archived ones included, sent by
+    the set this connection holds, or by the session named `by` when it holds none.
+
+The request that marks a message read by its last receiver also sets `archived` and moves the file
+to `archive/messages/`, under the name it has. Should a file of that name be there, or loomd stop in
+between, the message stays in `messages/` until loomd starts again. An edit by hand that sets the
+last `read` archives the message too.
+
+loomd deletes a message 30 days after `archived`, looking for such files when it starts and every
+hour. It leaves alone any whose `archived` is missing or not a time, that a receiver has yet to
+read, or that reached nobody and is no reply. A later reply does not restart the 30 days.
+
+A new message file written by hand is sent as if by `message.send`, and one that is still held is
+matched again when it is edited. An edit to a message that has receivers is sent to nobody.
+
 ### Search
 
 `search` is not part of this contract yet. It is specified here when it is built.
 
 ## Events
 
-Events are JSON-RPC notifications. A note or task event goes to every subscriber whose `cwd` is
+Events are JSON-RPC notifications. `message.unread` goes only to the sessions a message is for, and
+the rest of this paragraph is about the others. A note or task event goes to every subscriber whose
+`cwd` is
 inside its worktree, and to every subscriber without a `cwd`. A task without a worktree, and every
 plan event, reaches only the subscribers without a `cwd`. Filtering by category, plan or triage is
 the client's: `loom mcp` subscribes to everything and decides what to push. Beside `method`, each
@@ -687,6 +809,9 @@ has `at`, when loomd sent it, as UTC RFC 3339 to the second.
   request. Sent once for each request that writes the plan file or one of its documents, or changes
   its `progress`, after that request's task events, and for each save or delete made outside loomd.
 
+- **`message.unread`**, params Message plus `receiver`, the label set it is for. Sent only to
+  subscribed connections that hold that set, whatever their `cwd`, as [Messages](#messages) says.
+
 ## Errors
 
 The error object is `{code, message}`. The message is for people; clients branch on the code.
@@ -698,14 +823,14 @@ The error object is `{code, message}`. The message is for people; clients branch
   in `categories.toml`, a repo not in `repos.toml` or given as a path starting with a dot, a bad
   slug, or a `parent` outside the plan.
 - `-32603` internal error: the index failed.
-- `-32001` no note or task has that id, no plan has that slug, or the owner has no such document or
-  comment.
+- `-32001` no note, task or message has that id, no plan has that slug, or the owner has no such
+  document or comment.
 - `-32002` more than one file has that id or slug, an `owner` is both a task and a plan, or more
   than one task file has that `(source, external_id)` or `key`; the message names every file.
 - `-32003` git: the worktree is not a git worktree, a `rev` does not resolve, or a path given as a
   repo is missing, is in no checkout, or has a default remote that gives no name.
-- `-32004` a note, task, plan, doc, `categories.toml` or `repos.toml` file could not be read,
-  parsed or written.
+- `-32004` a note, task, plan, message, doc, `categories.toml` or `repos.toml` file could not be
+  read, parsed or written.
 - `-32005` a file kept changing on disk while loomd tried to write it, three times running.
   Retrying the request is safe.
 - `-32006` already claimed: someone else holds the task's claim; the message names them.
@@ -726,3 +851,5 @@ The error object is `{code, message}`. The message is for people; clients branch
   each one, its title and who holds it.
 - `-32016` labels held: `labels.take` on a set another connection holds, when either wants it
   exclusively. The message names the first holder and says how many more there are.
+- `-32017` not a receiver: this connection holds no labels, or a message it named did not reach the
+  set it holds or was sent by it.

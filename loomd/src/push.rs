@@ -12,6 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use rmcp::model::{CustomNotification, RequestId, ServerNotification};
 use rmcp::service::{Peer, RoleServer, ServiceError};
+use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
 
@@ -36,6 +37,20 @@ pub struct Push {
 struct Held {
     at: Instant,
     push: Push,
+    receipt: Option<Receipt>,
+}
+
+/// Says that a message was pushed to a session for the label set it reached.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Receipt {
+    pub id: String,
+    pub labels: Vec<String>,
+}
+
+/// The receipts of the pushes that went out together, and when.
+pub struct Sent {
+    pub at: SystemTime,
+    pub receipts: Vec<Receipt>,
 }
 
 /// What the session has yet to be told, on its next push or tool result. Whoever takes it tells the
@@ -145,7 +160,8 @@ impl News {
 fn missed_line((from, to): (SystemTime, SystemTime)) -> String {
     format!(
         "Loom could not reach loomd from {} to {}: changes and review notes in between may have \
-         been missed and are not pushed later. Look with tasks_list, plan_get and notes_list.",
+         been missed and are not pushed later. Look with tasks_list, plan_get and notes_list. \
+         Unread messages are pushed later.",
         humantime::format_rfc3339_seconds(from),
         humantime::format_rfc3339_seconds(to),
     )
@@ -166,14 +182,27 @@ pub fn outbox() -> (Outbox, Queue) {
 impl Outbox {
     /// Leaves a push for an event that arrived `at`. It goes nowhere once the session is gone.
     pub fn leave(&self, at: Instant, push: Push) {
-        let _ = self.0.send(Held { at, push });
+        let receipt = None;
+        let _ = self.0.send(Held { at, push, receipt });
+    }
+
+    /// As [`Outbox::leave`], for a push whose `receipt` is wanted once it is sent.
+    pub fn leave_for_receipt(&self, at: Instant, push: Push, receipt: Receipt) {
+        let receipt = Some(receipt);
+        let _ = self.0.send(Held { at, push, receipt });
     }
 }
 
 impl Queue {
     /// Sends the session what is left in the outbox, merged and paced, until either is gone. A push
-    /// also tells what is `untold`.
-    pub fn send_all(&self, untold: &Untold, peer: &Peer<RoleServer>, runtime: &Handle) {
+    /// also tells what is `untold`, and the receipts of those that went out go to `sent`.
+    pub fn send_all(
+        &self,
+        untold: &Untold,
+        peer: &Peer<RoleServer>,
+        runtime: &Handle,
+        sent: &mpsc::Sender<Sent>,
+    ) {
         let (hold, interval) = pace();
         let mut held = VecDeque::new();
         let mut free_at = Instant::now();
@@ -184,8 +213,13 @@ impl Queue {
             }
             let due = free_at.max(held[0].at + hold);
             self.gather(&mut held, due);
-            if send(peer, runtime, next(&mut held, untold.take())).is_err() {
+            let (push, receipts) = next(&mut held, untold.take());
+            if send(peer, runtime, push).is_err() {
                 return;
+            }
+            if !receipts.is_empty() {
+                let at = SystemTime::now();
+                let _ = sent.send(Sent { at, receipts });
             }
             free_at = Instant::now() + interval;
         }
@@ -221,23 +255,26 @@ fn pace() -> (Duration, Duration) {
         .unwrap_or((HOLD, INTERVAL))
 }
 
-/// Takes from the front of `held`, which is not empty, what goes in the next push, and ends it with
-/// what is `untold`, if anything. Its last line is an id of its own, so two pushes that say the
-/// same are never dropped as one.
-fn next(held: &mut VecDeque<Held>, untold: Option<String>) -> Push {
+/// Takes from the front of `held`, which is not empty, what goes in the next push, with the
+/// receipts for it, and ends it with what is `untold`, if anything. Its last line is an id of its
+/// own, so two pushes that say the same are never dropped as one.
+fn next(held: &mut VecDeque<Held>, untold: Option<String>) -> (Push, Vec<Receipt>) {
     let id = ulid::Ulid::generate().to_string();
     let untold = untold.map_or(String::new(), |lines| format!("\n{lines}\n"));
     let ending = format!("{untold}\n(loom push {id})\n");
     let room = MERGED_MAX.saturating_sub(ending.chars().count());
     let count = fitting(held, &id, room);
-    let mut taken: Vec<Push> = held.drain(..count).map(|held| held.push).collect();
+    let (mut taken, receipts): (Vec<Push>, Vec<Option<Receipt>>) = held
+        .drain(..count)
+        .map(|held| (held.push, held.receipt))
+        .unzip();
     let mut push = if count == 1 {
         taken.remove(0)
     } else {
         merged(&taken, &id)
     };
     push.content = ended(&push.content) + &ending;
-    push
+    (push, receipts.into_iter().flatten().collect())
 }
 
 /// How many of the first `held` pushes fit in a merged push of `room` characters, and at least one.
@@ -295,6 +332,10 @@ mod tests {
                 content: content.clone(),
                 meta: json!({"id": i.to_string()}),
             },
+            receipt: Some(Receipt {
+                id: i.to_string(),
+                labels: vec!["colour=green".to_owned()],
+            }),
         };
         contents.iter().enumerate().map(hold).collect()
     }
@@ -303,7 +344,7 @@ mod tests {
     fn push_merged_holds_each_text_whole_under_its_meta() {
         let mut held = held(&["One\n\nmore".to_owned(), "Two\n".to_owned()]);
 
-        let push = next(&mut held, None);
+        let (push, _) = next(&mut held, None);
 
         let (_, id) = push.content.trim_end().rsplit_once(' ').unwrap();
         let id = id.trim_end_matches(')');
@@ -324,14 +365,19 @@ mod tests {
     fn push_merged_stops_at_the_most_it_may_hold_and_leaves_the_rest() {
         let mut held = held(&["é".repeat(6_000), "b".repeat(6_000), "c".repeat(6_000)]);
 
-        let first = next(&mut held, None);
-        let second = next(&mut held, None);
+        let (first, first_receipts) = next(&mut held, None);
+        let (second, second_receipts) = next(&mut held, None);
+        let ids = |receipts: Vec<Receipt>| -> Vec<String> {
+            receipts.into_iter().map(|receipt| receipt.id).collect()
+        };
 
         assert_eq!(first.meta["count"], "2");
         assert!(first.content.contains(&"b".repeat(6_000)));
         assert!(first.content.chars().count() <= MERGED_MAX);
         assert_eq!(second.meta["id"], "2");
         assert!(second.content.contains(&"c".repeat(6_000)));
+        assert_eq!(ids(first_receipts), ["0", "1"]);
+        assert_eq!(ids(second_receipts), ["2"]);
     }
 
     #[test]
@@ -339,7 +385,7 @@ mod tests {
         let long = "a".repeat(MERGED_MAX + 1);
         let mut held = held(&[long.clone(), "b".to_owned()]);
 
-        let first = next(&mut held, None);
+        let (first, _) = next(&mut held, None);
 
         assert!(first.content.starts_with(&long));
         assert_eq!(first.meta["id"], "0");
@@ -353,7 +399,7 @@ mod tests {
         untold.missed(at(60), at(65));
         untold.missed(at(0), at(5));
 
-        let push = next(&mut held(&["Review note".to_owned()]), untold.take());
+        let (push, _) = next(&mut held(&["Review note".to_owned()]), untold.take());
 
         let (_, ending) = push.content.split_once("Review note\n\n").unwrap();
         assert!(ending.starts_with(
@@ -451,7 +497,7 @@ mod tests {
     fn push_ends_with_all_that_is_untold_however_long() {
         let line = "x".repeat(MERGED_MAX);
 
-        let push = next(&mut held(&["Review note".to_owned()]), Some(line.clone()));
+        let (push, _) = next(&mut held(&["Review note".to_owned()]), Some(line.clone()));
 
         assert!(push.content.starts_with("Review note\n"));
         assert!(push.content.contains(&line));

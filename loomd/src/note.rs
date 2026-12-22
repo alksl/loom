@@ -20,6 +20,9 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("the file kept changing on disk while loomd tried to write it")]
     Contended,
+    /// A file that parses and still says something it may not.
+    #[error("{0}")]
+    Invalid(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

@@ -7,6 +7,7 @@ pub mod daemon;
 pub mod index;
 pub mod labels;
 pub mod mcp;
+pub mod message;
 pub mod note;
 pub mod paths;
 pub mod plan;
