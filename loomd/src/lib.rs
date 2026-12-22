@@ -5,6 +5,7 @@ pub mod categories;
 pub mod client;
 pub mod daemon;
 pub mod index;
+pub mod labels;
 pub mod mcp;
 pub mod note;
 pub mod paths;

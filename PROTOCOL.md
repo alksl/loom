@@ -605,6 +605,29 @@ Writing to an archived plan fails with `-32013`.
   writes the doc again and moves what is left. A document whose place in the archive is taken stops
   the move with `-32010` rather than replace what is there.
 
+### Labels
+
+A connection can hold one set of labels, which is what a session is addressed by. loomd keeps the
+sets in memory, compares them and never interprets them. A set is freed when its connection closes,
+so after a restart of loomd every set is free.
+
+A label is `key=value`, split at the first `=`. The key is 1 to 64 characters from `a-z`, `0-9`,
+`-`, `_` and `.`; the value is 1 to 128 bytes without whitespace or control characters. A set has
+at most 16 labels, each key once, in any order. Anything else fails with `-32602`.
+
+**Holder** is `{by, labels, exclusive, since}`: the name the connection gave, its labels as a list
+of `key=value` strings sorted by key, whether it holds the set exclusively, and when it took it.
+
+- **`labels.take {labels, exclusive?, by}`** → Holder. Replaces the set this connection holds, whose
+  own hold is never in the way. `labels` is a list of labels and cannot be empty. It fails with
+  `-32016` while another connection holds the identical set exclusively, and with `exclusive: true`
+  while another holds the identical set at all. A connection that is refused so holds no labels
+  afterwards, whatever it held before; one that sent something invalid keeps what it held. `by` is
+  who the connection says it is, as in `task.claim`.
+- **`labels.release {}`** → `null`, also when the connection held none.
+- **`labels.list {labels?}`** → [Holder], in the order they took their sets: every connection whose
+  set holds all of `labels`, or every one that holds any when `labels` is empty or left out.
+
 ### Search
 
 `search` is not part of this contract yet. It is specified here when it is built.
@@ -701,3 +724,5 @@ The error object is `{code, message}`. The message is for people; clients branch
   plan with `plan.get` and decide again.
 - `-32014` blocked: `task.claim` without `force` on a task with an open blocker; the message names
   each one, its title and who holds it.
+- `-32016` labels held: `labels.take` on a set another connection holds, when either wants it
+  exclusively. The message names the first holder and says how many more there are.

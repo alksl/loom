@@ -55,6 +55,11 @@ enum Command {
         #[arg(long)]
         archived: bool,
     },
+    /// Print the sessions holding all the labels given, or any when none are, one per line
+    Labels {
+        #[arg(value_name = "KEY=VALUE")]
+        labels: Vec<String>,
+    },
     /// Rebuild loomd's index from the note files
     Reindex,
     /// Serve MCP on stdio for a Claude session, bridging to loomd
@@ -465,6 +470,7 @@ fn main() -> ExitCode {
         Command::Worktree { path, archived } => {
             worktree_info(cli.socket, cli.json, path.as_deref(), archived)
         }
+        Command::Labels { labels } => label_holders(cli.socket, cli.json, &labels),
         Command::Reindex => reindex(cli.socket, cli.json),
         Command::Mcp => loomd::mcp::run(cli.socket).map(|()| ExitCode::SUCCESS),
         Command::Web { port } => loomd::web::run(cli.socket, port).map(|()| ExitCode::SUCCESS),
@@ -604,6 +610,45 @@ fn step_line(plan: &Value) -> String {
         text(&plan["slug"]),
         text(&plan["status"]),
         text(&plan["title"]),
+    )
+}
+
+fn label_holders(socket: Option<PathBuf>, json: bool, labels: &[String]) -> Result<ExitCode> {
+    let result = connect(socket)?.call("labels.list", json!({"labels": labels}))?;
+    if json {
+        print_json(&result);
+        return Ok(ExitCode::SUCCESS);
+    }
+    let holders = result.as_array().map_or(&[][..], Vec::as_slice);
+    if holders.is_empty() && labels.is_empty() {
+        println!("no session holds labels");
+    } else if holders.is_empty() {
+        println!("no session holds {}", labels.join(" "));
+    }
+    for holder in holders {
+        print!("{}", holder_line(holder));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `<since>  <exclusive or shared>  <who>  <labels>`, for a Holder.
+fn holder_line(holder: &Value) -> String {
+    let labels: Vec<&str> = holder["labels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(text)
+        .collect();
+    let how = if holder["exclusive"] == true {
+        "exclusive"
+    } else {
+        "shared"
+    };
+    format!(
+        "{}  {how:<9}  {}  {}\n",
+        text(&holder["since"]),
+        text(&holder["by"]),
+        labels.join(" "),
     )
 }
 

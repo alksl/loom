@@ -137,6 +137,11 @@ impl Client {
         }
     }
 
+    /// Closes the connection, as a process that ends does.
+    pub fn close(self) {
+        self.writer.shutdown(std::net::Shutdown::Both).unwrap();
+    }
+
     pub fn send_line(&mut self, line: &str) {
         self.writer.write_all(line.as_bytes()).unwrap();
         self.writer.write_all(b"\n").unwrap();

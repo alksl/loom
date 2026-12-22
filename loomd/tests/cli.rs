@@ -1,7 +1,7 @@
 //! Runs the real `loom` CLI against the real `loomd` on a temp socket, vault and database, from
 //! inside a temp git repo.
 
-use std::io::Write as _;
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -910,6 +910,55 @@ fn cli_worktree_says_when_nothing_points_at_it_and_fails_outside_git() {
     assert_eq!(none_archived, none.replace("live ", ""));
     assert!(!outside.status.success());
     assert_eq!(stderr(&outside).lines().count(), 1, "{}", stderr(&outside));
+}
+
+/// A connection to loomd holding `labels` as `by` for as long as the stream is kept.
+fn holder(daemon: &Daemon, by: &str, labels: &[&str], exclusive: bool) -> UnixStream {
+    let mut stream = UnixStream::connect(&daemon.socket).unwrap();
+    let params = json!({"labels": labels, "exclusive": exclusive, "by": by});
+    let request = json!({"jsonrpc": "2.0", "id": 1, "method": "labels.take", "params": params});
+    stream.write_all(format!("{request}\n").as_bytes()).unwrap();
+    let mut answer = String::new();
+    BufReader::new(&stream).read_line(&mut answer).unwrap();
+    assert!(answer.contains("since"), "{answer}");
+    stream
+}
+
+#[test]
+fn cli_labels_prints_who_holds_the_labels_given() {
+    let daemon = Daemon::start();
+    let cwd = daemon.vault();
+    let _one = holder(&daemon, "one", &["fruit=pear", "colour=green"], false);
+    let _two = holder(&daemon, "two", &["colour=red"], true);
+
+    let all = daemon.ok(&cwd, &["labels"]);
+    let pear = daemon.ok(&cwd, &["labels", "fruit=pear", "colour=green"]);
+    let json = daemon.json(&cwd, &["labels", "colour=red"]);
+
+    let lines: Vec<&str> = all.lines().collect();
+    assert_eq!(lines.len(), 2, "{all}");
+    assert!(
+        lines[0].ends_with("  shared     one  colour=green fruit=pear"),
+        "{all}"
+    );
+    assert!(lines[1].ends_with("  exclusive  two  colour=red"), "{all}");
+    assert_eq!(pear.lines().collect::<Vec<_>>(), lines[..1]);
+    assert_eq!(json.as_array().unwrap().len(), 1, "{json}");
+    assert_eq!(json[0]["by"], "two");
+}
+
+#[test]
+fn cli_labels_says_when_nobody_holds_them() {
+    let daemon = Daemon::start();
+    let cwd = daemon.vault();
+
+    let none = daemon.ok(&cwd, &["labels"]);
+    let none_named = daemon.ok(&cwd, &["labels", "colour=green", "fruit=pear"]);
+    let json = daemon.json(&cwd, &["labels"]);
+
+    assert_eq!(none, "no session holds labels\n");
+    assert_eq!(none_named, "no session holds colour=green fruit=pear\n");
+    assert_eq!(json, json!([]));
 }
 
 #[test]

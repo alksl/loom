@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
@@ -93,12 +93,27 @@ impl Bridge {
         Bridge::spawn_at_pace(dir, cwd, Some(PACE))
     }
 
+    /// Started with `labels` as its `LOOM_LABELS`.
+    fn start_labelled(dir: &Path, cwd: &Path, labels: &str) -> Bridge {
+        let vars = [("LOOM_TEST_PUSH_PACE", PACE), ("LOOM_LABELS", labels)];
+        let mut bridge = Bridge::spawn_with(dir, cwd, &vars);
+        bridge.initialize("2025-06-18");
+        bridge
+    }
+
     fn spawn_at_pace(dir: &Path, cwd: &Path, pace: Option<&str>) -> Bridge {
+        let pace = pace.map(|pace| ("LOOM_TEST_PUSH_PACE", pace));
+        Bridge::spawn_with(dir, cwd, pace.as_slice())
+    }
+
+    /// Spawned with `vars` set, and no labels of the developer's own session.
+    fn spawn_with(dir: &Path, cwd: &Path, vars: &[(&str, &str)]) -> Bridge {
         let mut child = Command::new(env!("CARGO_BIN_EXE_loom"))
             .arg("mcp")
             .current_dir(cwd)
+            .env_remove("LOOM_LABELS")
             .env("LOOM_SOCKET", dir.join("loomd.sock"))
-            .envs(pace.map(|pace| ("LOOM_TEST_PUSH_PACE", pace)))
+            .envs(vars.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -227,6 +242,12 @@ impl Bridge {
         assert!(status.success(), "kill -s {signal} {pid}");
     }
 
+    /// Ends the bridge without letting it clean up, as a crash does.
+    fn crash(mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+    }
+
     fn wait_for_exit(&mut self) {
         let deadline = Instant::now() + WAIT;
         loop {
@@ -334,6 +355,9 @@ fn mcp_lists_the_tools_and_each_forwards_to_loomd() {
         "document_comment_done",
         "document_edit",
         "document_get",
+        "labels_list",
+        "labels_release",
+        "labels_take",
         "note_get",
         "note_reply",
         "note_set_status",
@@ -711,6 +735,462 @@ fn mcp_tells_of_a_lost_connection_after_a_tool_call_the_client_cancelled() {
 
     assert_eq!(told.len(), 2, "{told:?}");
     assert!(told[1].contains(MISSED), "{told:?}");
+}
+
+/// How long a bridge goes on trying to take labels another session holds, and some more.
+const REFUSED: Duration = Duration::from_millis(5500);
+
+/// Who holds all of `labels`.
+fn holders(dir: &Path, labels: &[&str]) -> Vec<String> {
+    let listed = loomd_call(dir, "labels.list", json!({"labels": labels}));
+    let by = |holder: &Value| holder["by"].as_str().unwrap().to_owned();
+    listed.as_array().unwrap().iter().map(by).collect()
+}
+
+/// Waits until `count` sessions hold all of `labels`, and returns them.
+fn wait_for_holders(dir: &Path, labels: &[&str], count: usize) -> Vec<String> {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let holders = holders(dir, labels);
+        if holders.len() == count {
+            return holders;
+        }
+        assert!(Instant::now() < deadline, "{holders:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A connection holding `labels` exclusively as `by`, for as long as the stream is kept.
+fn hold_exclusively(dir: &Path, by: &str, labels: &[&str]) -> UnixStream {
+    let mut stream = UnixStream::connect(dir.join("loomd.sock")).unwrap();
+    let params = json!({"labels": labels, "exclusive": true, "by": by});
+    let request = json!({"jsonrpc": "2.0", "id": 1, "method": "labels.take", "params": params});
+    stream.write_all(format!("{request}\n").as_bytes()).unwrap();
+    let mut answer = String::new();
+    BufReader::new(&stream).read_line(&mut answer).unwrap();
+    assert!(answer.contains("since"), "{answer}");
+    stream
+}
+
+const NO_LABELS: &str = "holds no loom labels";
+
+#[test]
+fn mcp_holds_the_labels_in_its_variable_and_takes_them_again_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start_labelled(dir.path(), &shop, " fruit=pear\n\tcolour=green ");
+
+    let first = loomd_call(dir.path(), "labels.list", json!({}));
+    drop(daemon);
+    let _daemon = Daemon::start(dir.path());
+    let again = wait_for_holders(dir.path(), &["colour=green", "fruit=pear"], 1);
+    let told = blocks(&mut bridge, "tasks_list");
+
+    assert_eq!(first[0]["labels"], json!(["colour=green", "fruit=pear"]));
+    assert_eq!(first[0]["exclusive"], false);
+    let by = first[0]["by"].as_str().unwrap();
+    assert!(by.starts_with("claude-"), "{by}");
+    assert!(by.ends_with(&format!("@{}", shop.display())), "{by}");
+    assert_eq!(again, [by]);
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(!told[1].contains("labels"), "{told:?}");
+}
+
+#[test]
+fn mcp_without_labels_in_its_variable_holds_none_and_says_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut unset = Bridge::start(dir.path(), &shop);
+    let mut blank = Bridge::start_labelled(dir.path(), &shop, " \n");
+
+    let holding = holders(dir.path(), &[]);
+    let told = [&mut unset, &mut blank].map(|bridge| blocks(bridge, "tasks_list"));
+
+    assert!(holding.is_empty(), "{holding:?}");
+    assert_eq!(told, [["[]"], ["[]"]]);
+}
+
+#[test]
+fn mcp_sessions_share_a_set_and_one_killed_frees_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let crashing = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+    let _staying = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+
+    let both = holders(dir.path(), &["colour=green"]);
+    crashing.crash();
+    let left = wait_for_holders(dir.path(), &["colour=green"], 1);
+
+    assert_eq!(both.len(), 2);
+    assert_eq!(left, both[1..]);
+}
+
+#[test]
+fn mcp_tells_of_refused_labels_once_on_the_next_push_and_works_as_usual() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let _holder = Bridge::start_labelled(dir.path(), &shop, "colour=green exclusive");
+    let mut refused = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+
+    let trying = blocks(&mut refused, "tasks_list");
+    std::thread::sleep(REFUSED);
+    refused.no_notification();
+    add_cart_note(dir.path(), &shop);
+    let push = refused.notification()["params"].clone();
+    let after = blocks(&mut refused, "tasks_list");
+
+    let holding = holders(dir.path(), &[]);
+    assert_eq!(holding.len(), 1, "{holding:?}");
+    assert_eq!(trying, ["[]"]);
+    let content = push["content"].as_str().unwrap();
+    assert!(content.contains("Review note"), "{content}");
+    assert!(content.contains(NO_LABELS), "{content}");
+    let reason = format!("{} holds colour=green exclusively", holding[0]);
+    assert!(content.contains(&reason), "{content}");
+    assert_eq!(after, ["[]"]);
+}
+
+#[test]
+fn mcp_started_as_its_old_process_ends_is_not_refused_by_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let old = Bridge::start_labelled(dir.path(), &shop, "exclusive colour=green");
+    let old_name = holders(dir.path(), &[]);
+
+    let mut new = Bridge::start_labelled(dir.path(), &shop, "exclusive colour=green");
+    std::thread::sleep(Duration::from_secs(1));
+    old.crash();
+    let deadline = Instant::now() + WAIT;
+    while holders(dir.path(), &["colour=green"]) == old_name || holders(dir.path(), &[]).is_empty()
+    {
+        assert!(Instant::now() < deadline, "the new process holds nothing");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let told = blocks(&mut new, "tasks_list");
+
+    assert_eq!(told, ["[]"]);
+}
+
+#[test]
+fn mcp_tells_of_refused_labels_beside_a_lost_connection_and_then_of_getting_them_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+
+    bridge.signal("STOP");
+    drop(daemon);
+    let daemon = Daemon::start(dir.path());
+    let holder = hold_exclusively(dir.path(), "other", &["colour=green"]);
+    bridge.signal("CONT");
+    std::thread::sleep(REFUSED);
+    let refused = blocks(&mut bridge, "tasks_list");
+    drop(holder);
+    drop(daemon);
+    let _daemon = Daemon::start(dir.path());
+    wait_for_holders(dir.path(), &["colour=green"], 1);
+    let held = blocks(&mut bridge, "tasks_list");
+    let after = blocks(&mut bridge, "tasks_list");
+
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    assert!(refused[1].contains(MISSED), "{refused:?}");
+    assert!(refused[1].contains(NO_LABELS), "{refused:?}");
+    assert!(
+        refused[1].contains("other holds colour=green exclusively"),
+        "{refused:?}"
+    );
+    assert_eq!(held.len(), 2, "{held:?}");
+    assert!(
+        held[1].contains("now holds its loom labels: colour=green"),
+        "{held:?}"
+    );
+    assert_eq!(after, ["[]"]);
+}
+
+#[test]
+fn mcp_tells_of_a_malformed_variable_and_works_as_usual() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+
+    for malformed in ["colour", "exclusive"] {
+        let mut bridge = Bridge::start_labelled(dir.path(), &shop, malformed);
+        let told = blocks(&mut bridge, "tasks_list");
+        let after = blocks(&mut bridge, "tasks_list");
+
+        assert_eq!(told.len(), 2, "{malformed}: {told:?}");
+        assert_eq!(told[0], "[]");
+        assert!(told[1].contains(NO_LABELS), "{malformed}: {told:?}");
+        assert!(told[1].contains("LOOM_LABELS"), "{malformed}: {told:?}");
+        assert_eq!(after, ["[]"]);
+    }
+    assert!(holders(dir.path(), &[]).is_empty());
+}
+
+/// Answers on `dir`'s socket as a loomd from before labels does.
+fn old_loomd(dir: &Path) {
+    let listener = UnixListener::bind(dir.join("loomd.sock")).unwrap();
+    let answer = |line: String| {
+        let request: Value = serde_json::from_str(&line).unwrap();
+        let mut response = json!({"jsonrpc": "2.0", "id": request["id"]});
+        match request["method"].as_str().unwrap() {
+            "subscribe" => response["result"] = Value::Null,
+            "task.list" => response["result"] = json!([]),
+            method => {
+                let message = format!("no method {method}");
+                response["error"] = json!({"code": -32601, "message": message});
+            }
+        }
+        format!("{response}\n")
+    };
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        for line in BufReader::new(stream.try_clone().unwrap()).lines() {
+            stream.write_all(answer(line.unwrap()).as_bytes()).unwrap();
+        }
+    });
+}
+
+#[test]
+fn mcp_tells_that_a_loomd_without_labels_holds_none_and_works_as_usual() {
+    let dir = tempfile::tempdir().unwrap();
+    old_loomd(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+
+    let told = blocks(&mut bridge, "tasks_list");
+    let after = blocks(&mut bridge, "tasks_list");
+
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert_eq!(told[0], "[]");
+    assert!(told[1].contains(NO_LABELS), "{told:?}");
+    assert!(told[1].contains("no method labels.take"), "{told:?}");
+    assert_eq!(after, ["[]"]);
+}
+
+#[test]
+fn mcp_takes_lists_and_releases_labels_through_its_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+
+    let taken = bridge.ok(
+        "labels_take",
+        json!({"labels": ["colour=red", "fruit=pear"], "exclusive": true}),
+    );
+    let red = bridge.ok("labels_list", json!({"labels": ["colour=red"]}));
+    let green = bridge.ok("labels_list", json!({"labels": ["colour=green"]}));
+    let released = bridge.ok("labels_release", json!({}));
+    let all = bridge.ok("labels_list", json!({}));
+
+    assert_eq!(taken["labels"], json!(["colour=red", "fruit=pear"]));
+    assert_eq!(taken["exclusive"], true);
+    assert_eq!(red, json!([taken]));
+    assert_eq!(green, json!([]));
+    assert_eq!(released, Value::Null);
+    assert_eq!(all, json!([]));
+}
+
+#[test]
+fn mcp_refused_labels_take_names_the_holder_frees_the_old_set_and_is_not_told_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+    let _holder = hold_exclusively(dir.path(), "other", &["colour=red"]);
+
+    let started = Instant::now();
+    let refused = bridge.tool("labels_take", json!({"labels": ["colour=red"]}));
+    let answered_in = started.elapsed();
+    let after = blocks(&mut bridge, "tasks_list");
+
+    let error = refused.unwrap_err();
+    assert!(
+        error.contains("other holds colour=red exclusively"),
+        "{error}"
+    );
+    assert!(error.contains(NO_LABELS), "{error}");
+    assert!(error.contains("held before"), "{error}");
+    assert!(answered_in < Duration::from_secs(1), "{answered_in:?}");
+    assert_eq!(after, ["[]"]);
+    assert_eq!(holders(dir.path(), &[]), ["other"]);
+}
+
+/// Calls a tool and cancels it while loomd is suspended, so that it is cancelled before it has an
+/// answer, and returns once it has ended anyway.
+fn cancelled(bridge: &mut Bridge, daemon: &Daemon, name: &str, arguments: Value) {
+    let loomd = |signal: &str| {
+        let pid = daemon.child.id().to_string();
+        let sent = Command::new("kill").args(["-s", signal, &pid]).status();
+        assert!(sent.unwrap().success(), "kill -s {signal} {pid}");
+    };
+    loomd("STOP");
+    let id = bridge.send_request("tools/call", json!({"name": name, "arguments": arguments}));
+    bridge.no_notification();
+    bridge.send(
+        json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                       "params": {"requestId": id}}),
+    );
+    bridge.no_notification();
+    loomd("CONT");
+    bridge.no_notification();
+}
+
+#[test]
+fn mcp_tells_of_labels_refused_to_a_take_the_client_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+    let _holder = hold_exclusively(dir.path(), "other", &["colour=red"]);
+
+    let take = json!({"labels": ["colour=red"]});
+    cancelled(&mut bridge, &daemon, "labels_take", take);
+    let told = blocks(&mut bridge, "tasks_list");
+    let after = blocks(&mut bridge, "tasks_list");
+
+    assert_eq!(holders(dir.path(), &[]), ["other"]);
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told[1].contains(NO_LABELS), "{told:?}");
+    assert!(
+        told[1].contains("other holds colour=red exclusively"),
+        "{told:?}"
+    );
+    assert_eq!(after, ["[]"]);
+}
+
+#[test]
+fn mcp_tells_of_labels_a_cancelled_take_or_release_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+
+    let take = json!({"labels": ["colour=red"]});
+    cancelled(&mut bridge, &daemon, "labels_take", take);
+    let red = holders(dir.path(), &["colour=red"]);
+    let taken = blocks(&mut bridge, "tasks_list");
+    cancelled(&mut bridge, &daemon, "labels_release", json!({}));
+    let none = holders(dir.path(), &[]);
+    let released = blocks(&mut bridge, "tasks_list");
+    let after = blocks(&mut bridge, "tasks_list");
+
+    assert_eq!(red.len(), 1);
+    assert_eq!(taken.len(), 2, "{taken:?}");
+    assert!(
+        taken[1].contains("now holds its loom labels: colour=red"),
+        "{taken:?}"
+    );
+    assert!(none.is_empty(), "{none:?}");
+    assert_eq!(released.len(), 2, "{released:?}");
+    assert!(
+        released[1].contains("released its loom labels"),
+        "{released:?}"
+    );
+    assert_eq!(after, ["[]"]);
+}
+
+#[test]
+fn mcp_keeps_untold_labels_through_a_cancelled_call_that_changes_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start_labelled(dir.path(), &shop, "colour");
+
+    cancelled(&mut bridge, &daemon, "labels_list", json!({}));
+    let told = blocks(&mut bridge, "tasks_list");
+
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told[1].contains(NO_LABELS), "{told:?}");
+}
+
+#[test]
+fn mcp_malformed_labels_take_changes_nothing_and_an_empty_one_points_to_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+
+    let empty = bridge.tool("labels_take", json!({"labels": []}));
+    let malformed = bridge.tool("labels_take", json!({"labels": ["colour"]}));
+
+    assert!(empty.unwrap_err().contains("release"));
+    assert!(malformed.unwrap_err().contains("key=value"));
+    assert_eq!(holders(dir.path(), &["colour=green"]).len(), 1);
+}
+
+#[test]
+fn mcp_takes_again_after_a_restart_what_its_tools_last_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut taking = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+    let mut releasing = Bridge::start_labelled(dir.path(), &shop, "colour=blue");
+    taking.ok("labels_take", json!({"labels": ["colour=red"]}));
+    releasing.ok("labels_release", json!({}));
+
+    drop(daemon);
+    let _daemon = Daemon::start(dir.path());
+    // Each answers only once it has connected again, and by then has taken what it takes.
+    taking.ok("tasks_list", json!({}));
+    releasing.ok("tasks_list", json!({}));
+
+    let red = holders(dir.path(), &["colour=red"]);
+    assert_eq!(red.len(), 1);
+    assert_eq!(holders(dir.path(), &[]), red);
+}
+
+#[test]
+fn mcp_labels_tools_end_a_take_still_being_tried() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let holder = hold_exclusively(dir.path(), "other", &["colour=green"]);
+    let mut taking = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+    let mut releasing = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+
+    taking.ok("labels_take", json!({"labels": ["colour=red"]}));
+    releasing.ok("labels_release", json!({}));
+    drop(holder);
+    std::thread::sleep(REFUSED);
+    let told = [&mut taking, &mut releasing].map(|bridge| blocks(bridge, "tasks_list"));
+
+    let red = holders(dir.path(), &["colour=red"]);
+    assert_eq!(red.len(), 1);
+    assert_eq!(holders(dir.path(), &[]), red);
+    assert_eq!(told, [["[]"], ["[]"]]);
+}
+
+#[test]
+fn mcp_labels_tools_without_loomd_decide_what_the_next_connection_takes() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = repo(dir.path(), "shop");
+    let mut taking = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+    let mut releasing = Bridge::start_labelled(dir.path(), &shop, "colour=blue");
+
+    let unreachable = taking.tool("labels_take", json!({"labels": ["colour=red"]}));
+    let released = releasing.ok("labels_release", json!({}));
+    let _daemon = Daemon::start(dir.path());
+    let told = blocks(&mut taking, "tasks_list");
+    releasing.ok("tasks_list", json!({}));
+
+    let error = unreachable.unwrap_err();
+    assert!(error.contains("loomd.sock"), "{error}");
+    assert!(error.contains("once loom reaches loomd"), "{error}");
+    assert_eq!(released, Value::Null);
+    let red = holders(dir.path(), &["colour=red"]);
+    assert_eq!(red.len(), 1);
+    assert_eq!(holders(dir.path(), &[]), red);
+    assert!(
+        told[1].contains("now holds its loom labels: colour=red"),
+        "{told:?}"
+    );
 }
 
 /// Suspends `bridge` while `change` happens, and wakes it after a loomd that was killed right after
@@ -1980,6 +2460,20 @@ fn mcp_instructions_without_loomd_name_only_the_session() {
 
     assert!(says.starts_with("This loom session is "), "{says}");
     assert_eq!(says.lines().count(), 3, "{says}");
+}
+
+#[test]
+fn mcp_instructions_say_which_labels_were_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = repo(dir.path(), "shop");
+    let vars = [("LOOM_LABELS", " colour=green\n exclusive ")];
+
+    let init = Bridge::spawn_with(dir.path(), &shop, &vars).initialize("2025-06-18");
+
+    let says = init["instructions"].as_str().unwrap();
+    let line = "Labels asked for in LOOM_LABELS: \"colour=green exclusive\". labels_list shows who \
+                holds which.\n";
+    assert!(says.contains(line), "{says}");
 }
 
 #[test]

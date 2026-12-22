@@ -1,7 +1,7 @@
 # The Claude Code plugin
 
 `.mcp.json` runs `loom mcp` as the server `loom`, `hooks/hooks.json` holds its Stop hook, and
-`skills/` holds the plugin's four skills.
+`skills/` holds the plugin's five skills.
 `.claude-plugin/marketplace.json` at the repo root lists the plugin, so the repo is its own
 marketplace.
 
@@ -50,6 +50,7 @@ forward to loomd:
   worktrees, so a session drafting a plan across repos can find and read their code.
 - Worktrees: `worktree_get {worktree?, archived?}`, the tasks and plan steps that point at the
   worktree of a directory, each step with its plan's slug, title and status.
+- Labels: `labels_take {labels, exclusive?}`, `labels_release`, `labels_list {labels?}`.
 
 ## Identity
 
@@ -60,6 +61,29 @@ at start. They also list the proposed and in-progress plans that name the sessio
 10, each with its slug, status, steps finished out of total and its title quoted as text to read,
 and they name the repos in `repos.toml`. Either part is left out when its list is empty, and both
 when loomd doesn't answer within half a second.
+
+## Labels
+
+A session can hold a set of [labels](../PROTOCOL.md#labels) it is addressed by. Whoever starts it
+asks for them in `LOOM_LABELS`, as `key=value` separated by whitespace and without quoting. The bare
+word `exclusive` among them asks that no other session hold the identical set:
+
+```sh
+LOOM_LABELS='colour=green fruit=pear exclusive' claude
+```
+
+`loom mcp` takes the labels when it connects, before the session's first turn, and again after every
+reconnect. When another session is in the way it goes on trying for 5 seconds, since that may be
+this session's old process, still ending. After that the session holds no labels, and nothing more
+is tried until the next reconnect or `labels_take`. It is told so once, with who holds them, and
+told again if a later reconnect gets them back. A value that is not a set of labels, and a loomd too
+old to know them, are told the same way. Everything else works without labels.
+
+`labels_take` answers at once, without the 5 seconds. What it or `labels_release` last asked for is
+what later reconnects take, in place of the variable. When the client cancels either call, the
+session is told once what the call did to its labels, as it is of a refusal.
+
+`loom labels` shows who holds which.
 
 ## Claims
 
@@ -121,12 +145,12 @@ one. An unfollow does not take back a push already waiting.
 
 ## When loomd goes away
 
-`loom mcp` reconnects to loomd by itself, trying again after 100 ms and then at growing intervals
-of up to 5 seconds, for as long as the session lasts. Its follows outlive the connection. What
-changes in between is not pushed later. The session is told once, on its next push or its next tool
-result, from when to when it may have missed changes: as a line before the push's id, or as a second
-text block after the tool's own JSON. A call in flight when the connection drops fails and is not
-repeated, since loomd may have done it.
+`loom mcp` reconnects to loomd by itself, trying again after 100 ms and then at growing intervals of
+up to 5 seconds, for as long as the session lasts. Its follows outlive the connection. What changes
+in between is not pushed later. The session is told once, on its next push or its next tool result,
+from when to when it may have missed changes: as a line before the push's id, or as a second text
+block after the tool's own JSON. News of its [labels](#labels) comes the same way. A call in flight
+when the connection drops fails and is not repeated, since loomd may have done it.
 
 ## Goals
 
@@ -164,9 +188,10 @@ any document.
 
 ## Skills
 
-`review-notes` teaches Claude the note tools and their three rules. `tasks` is the
-contract a session keeps while it works a task or plan; it leaves which session picks up what or
-answers a request, and whether a session commits, to the machine's own config. `todo`, invoked as
-`loom:todo`, adds one task from the conversation in the session's worktree, attached to a plan
-only when one is clearly in play. `plan`, invoked as `loom:plan`, makes loom the place a plan lives,
-and in plan mode the loom plan is the deliverable.
+`review-notes` teaches Claude the note tools and their three rules. `tasks` is the contract a
+session keeps while it works a task or plan; it leaves which session picks up what or answers a
+request, and whether a session commits, to the machine's own config. `todo`, invoked as `loom:todo`,
+adds one task from the conversation in the session's worktree, attached to a plan only when one is
+clearly in play. `labels` teaches a session to find, take and release its labels, and what to do
+when it is refused. `plan`, invoked as `loom:plan`, makes loom the place a plan lives, and in plan
+mode the loom plan is the deliverable.

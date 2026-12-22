@@ -1,11 +1,11 @@
 //! `loom mcp`: the stdio MCP server Claude spawns per session, bridging to loomd.
 //!
 //! It keeps no state beyond its loomd connection, the name it claims tasks as, where its cwd is,
-//! and what the session follows. Tools forward to protocol methods. The bridge subscribes to every
-//! event, and pushes each new note in the session's worktree, one it follows or one a followed plan
-//! is worked in, and each task event in a task stream it follows, all through [`crate::push`]. When
-//! loomd is down, tools fail naming the socket, and the
-//! bridge goes on trying to reconnect.
+//! what the session follows and the labels it asked for. Tools forward to protocol methods. The
+//! bridge subscribes to every event, and pushes each new note in the session's worktree, one it
+//! follows or one a followed plan is worked in, and each task event in a task stream it follows,
+//! all through [`crate::push`]. When loomd is down, tools fail naming the socket, and the bridge
+//! goes on trying to reconnect.
 
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -19,7 +19,7 @@ use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    ProtocolVersion, ServerCapabilities, ServerConfig,
+    ProtocolVersion, RequestId, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ErrorData, ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
@@ -29,10 +29,11 @@ use tokio::signal::unix::{SignalKind, signal};
 
 use crate::anchor;
 use crate::client::{self, Client};
-use crate::daemon::repo;
+use crate::daemon::{LABELS_HELD, repo};
+use crate::labels::{self, Labels};
 use crate::note::Anchor;
 use crate::paths;
-use crate::push::{self, Missed, Outbox, Push};
+use crate::push::{self, Outbox, Push, Untold};
 
 /// Serves MCP on stdin and stdout until the client goes away.
 pub fn run(socket: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
@@ -40,6 +41,8 @@ pub fn run(socket: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
     let cwd = std::env::current_dir()?;
     let place = Place::of(&cwd);
     let (pushes, queue) = push::outbox();
+    let untold = Untold::default();
+    let wanted = labels_asked(&untold);
     let bridge = Bridge {
         inner: Arc::new(Inner {
             socket: paths::socket(socket).map_err(|e| e.to_string()),
@@ -47,12 +50,15 @@ pub fn run(socket: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
             place,
             cwd,
             followed: Arc::new(Mutex::new(Follows::default())),
-            conn: Arc::default(),
+            conn: Arc::new(Mutex::new(Conn {
+                wanted,
+                ..Conn::default()
+            })),
             goal_blocked: Mutex::new(None),
             wakes: Arc::default(),
             engaged: Mutex::default(),
             pushes,
-            missed: Missed::default(),
+            untold,
         }),
         tool_router: Bridge::tool_router(),
     };
@@ -67,8 +73,8 @@ pub fn run(socket: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
         let service = bridge.clone().serve(rmcp::transport::stdio()).await?;
         let peer = service.peer().clone();
         let handle = runtime.handle().clone();
-        let missed = bridge.inner.missed.clone();
-        std::thread::spawn(move || queue.send_all(&missed, &peer, &handle));
+        let untold = bridge.inner.untold.clone();
+        std::thread::spawn(move || queue.send_all(&untold, &peer, &handle));
         let inner = Arc::clone(&bridge.inner);
         std::thread::spawn(move || stay_connected(&inner));
         tokio::select! {
@@ -101,6 +107,111 @@ fn stay_connected(inner: &Inner) {
             Ok(_) => RETRY_FIRST,
             Err(_) => (wait * 2).min(RETRY_MOST),
         };
+    }
+}
+
+/// The labels the session is started with, as `key=value` separated by whitespace, and with the
+/// word `exclusive` among them when no other session may hold the same set.
+const LABELS: &str = "LOOM_LABELS";
+/// How long the bridge goes on trying to take labels that another session holds, which may be this
+/// one's old process, still ending.
+const TAKE_FOR: Duration = Duration::from_secs(5);
+const TAKE_EVERY: Duration = Duration::from_millis(100);
+/// The most characters of loomd's message in what the session is told of its labels.
+const REASON_MAX: usize = 1_000;
+
+/// A set of labels the session asked for.
+#[derive(Clone)]
+struct Wanted {
+    labels: Labels,
+    exclusive: bool,
+}
+
+impl Wanted {
+    /// Reads the value of [`LABELS`], where a blank one asks for nothing.
+    fn read(value: &str) -> Result<Option<Wanted>, labels::Error> {
+        let (exclusive, given): (Vec<&str>, Vec<&str>) = value
+            .split_whitespace()
+            .partition(|word| *word == "exclusive");
+        let exclusive = !exclusive.is_empty();
+        if given.is_empty() && !exclusive {
+            return Ok(None);
+        }
+        let labels = Labels::parse_to_take(&given)?;
+        Ok(Some(Wanted { labels, exclusive }))
+    }
+
+    fn take(&self, client: &Client, by: &str) -> client::Result<Value> {
+        client.call(
+            "labels.take",
+            json!({"labels": self.labels, "exclusive": self.exclusive, "by": by}),
+        )
+    }
+}
+
+/// The labels [`LABELS`] asks for. The session is told of a value that is none.
+fn labels_asked(untold: &Untold) -> Option<Wanted> {
+    let value = std::env::var_os(LABELS)?;
+    let wanted = match value.to_str() {
+        Some(value) => Wanted::read(value).map_err(|e| e.to_string()),
+        None => Err("it is not UTF-8".to_owned()),
+    };
+    wanted.unwrap_or_else(|reason| {
+        untold.labels(true, no_labels(&format!("{LABELS}: {reason}")));
+        None
+    })
+}
+
+/// What [`LABELS`] asks for, for the session to read at start, or nothing when it is blank.
+fn labels_context() -> String {
+    let value = std::env::var_os(LABELS).unwrap_or_default();
+    let value = flat(value.to_string_lossy().trim(), REASON_MAX);
+    if value.is_empty() {
+        return String::new();
+    }
+    format!("Labels asked for in {LABELS}: {value:?}. labels_list shows who holds which.\n")
+}
+
+fn held_labels(wanted: &Wanted) -> String {
+    let labels = flat(&wanted.labels.to_string(), REASON_MAX);
+    format!("This session now holds its loom labels: {labels}.")
+}
+
+fn no_labels(reason: &str) -> String {
+    format!(
+        "This session holds no loom labels: {}. labels_list shows who holds which.",
+        flat(reason, REASON_MAX)
+    )
+}
+
+/// Goes on trying to take what `conn` wants, until it is held, [`TAKE_FOR`] has passed, or
+/// something newer than `ask` decides what is held.
+fn keep_taking(conn: &Mutex<Conn>, ask: u64, by: &str, untold: &Untold) {
+    let deadline = Instant::now() + TAKE_FOR;
+    loop {
+        std::thread::sleep(TAKE_EVERY);
+        let conn = lock(conn);
+        let (Some(link), Some(wanted)) = (conn.open(), &conn.wanted) else {
+            return;
+        };
+        if conn.asks != ask {
+            return;
+        }
+        match wanted.take(&link.client, by) {
+            Err(client::Error::Rpc { code, .. })
+                if code == LABELS_HELD && Instant::now() < deadline => {}
+            taken => return tell_taken(untold, wanted, taken),
+        }
+    }
+}
+
+/// Has the session told how a take it did not make itself ended, as far as it has to know. One cut
+/// off by a lost connection is made again with the next.
+fn tell_taken(untold: &Untold, wanted: &Wanted, taken: client::Result<Value>) {
+    match taken {
+        Ok(_) => untold.labels(false, held_labels(wanted)),
+        Err(client::Error::Rpc { message, .. }) => untold.labels(true, no_labels(&message)),
+        Err(_) => {}
     }
 }
 
@@ -191,7 +302,7 @@ struct Inner {
     engaged: Mutex<Engaged>,
     /// Outlives any connection to loomd, and takes pushes from before the MCP handshake is done.
     pushes: Outbox,
-    missed: Missed,
+    untold: Untold,
 }
 
 /// The plans a session has engaged with without claiming in them.
@@ -202,12 +313,16 @@ struct Engaged {
     repo: bool,
 }
 
-/// The bridge's connection to loomd, or since when it has none.
+/// The bridge's connection to loomd, or since when it has none, and the labels to hold on it.
 #[derive(Default)]
 struct Conn {
     link: Option<Link>,
     /// When the connection was lost, or first could not be made, until there is one again.
     lost: Option<SystemTime>,
+    /// The labels the session last asked for, which each new connection takes.
+    wanted: Option<Wanted>,
+    /// Counts what decides which labels are held, so that trying for an earlier set ends.
+    asks: u64,
 }
 
 impl Conn {
@@ -217,9 +332,9 @@ impl Conn {
 
     /// Has the session told of changes since `from`: at once when connected again, else as part of
     /// the gap that is still open.
-    fn miss_since(&mut self, from: SystemTime, missed: &Missed) {
+    fn miss_since(&mut self, from: SystemTime, untold: &Untold) {
         if self.open().is_some() {
-            missed.add(from, SystemTime::now());
+            untold.missed(from, SystemTime::now());
         } else {
             self.lost = Some(self.lost.map_or(from, |lost| lost.min(from)));
         }
@@ -337,12 +452,20 @@ impl Follows {
 }
 
 impl Inner {
-    /// The open connection to loomd, subscribed to every note, connecting if there is none.
+    /// The open connection to loomd, subscribed to every note, connecting if there is none. A new
+    /// one takes the labels the session wants.
     fn link(&self) -> Result<Link, String> {
         let mut conn = lock(&self.conn);
         if let Some(link) = conn.open() {
             return Ok(link.clone());
         }
+        let link = self.reconnect(&mut conn)?;
+        self.take_wanted(&mut conn, &link);
+        Ok(link)
+    }
+
+    /// Puts a new connection, which holds no labels yet, in place of a closed one or none.
+    fn reconnect(&self, conn: &mut Conn) -> Result<Link, String> {
         if let Some(closed) = conn.link.take().and_then(|link| link.client.closed_at()) {
             conn.lost.get_or_insert(closed);
         }
@@ -350,13 +473,79 @@ impl Inner {
             conn.lost.get_or_insert_with(SystemTime::now);
         })?;
         if let Some(lost) = conn.lost.take() {
-            self.missed.add(lost, SystemTime::now());
+            self.untold.missed(lost, SystemTime::now());
         }
         self.forward(&link);
         conn.link = Some(link.clone());
         // What tasks_wait waits for may have happened while nobody listened.
         self.wake();
         Ok(link)
+    }
+
+    /// Takes the labels the session wants on `link`, trying on in the background while another
+    /// session holds them. A failure is told, and leaves the connection in use.
+    fn take_wanted(&self, conn: &mut Conn, link: &Link) {
+        conn.asks += 1;
+        let Some(wanted) = &conn.wanted else { return };
+        match wanted.take(&link.client, &self.session) {
+            Err(client::Error::Rpc { code, .. }) if code == LABELS_HELD => {
+                let (by, untold) = (self.session.clone(), self.untold.clone());
+                let (conn, ask) = (Arc::clone(&self.conn), conn.asks);
+                std::thread::spawn(move || keep_taking(&conn, ask, &by, &untold));
+            }
+            taken => tell_taken(&self.untold, wanted, taken),
+        }
+    }
+
+    /// Takes `wanted` in place of the labels held, once, and has every later connection take it.
+    /// The lock is held throughout, so that no reconnect takes the earlier ones in between.
+    fn take_labels(&self, wanted: Wanted, call: &RequestId) -> Result<Value, String> {
+        let mut conn = lock(&self.conn);
+        conn.asks += 1;
+        conn.wanted = Some(wanted.clone());
+        let taken = self.take_once(&mut conn, &wanted);
+        let line = match &taken {
+            Ok(_) => held_labels(&wanted),
+            Err(reason) => reason.clone(),
+        };
+        self.untold.labels_called(call, taken.is_err(), line);
+        taken
+    }
+
+    fn take_once(&self, conn: &mut Conn, wanted: &Wanted) -> Result<Value, String> {
+        let link = match conn.open().cloned() {
+            Some(link) => Ok(link),
+            None => self.reconnect(conn),
+        };
+        let unreachable = match link.map(|link| wanted.take(&link.client, &self.session)) {
+            Ok(Ok(holder)) => return Ok(holder),
+            Ok(Err(client::Error::Rpc { message, .. })) => {
+                let freed = "Any it held before the take are freed.";
+                return Err(format!("{} {freed}", no_labels(&message)));
+            }
+            Ok(Err(e)) => e.to_string(),
+            Err(e) => e,
+        };
+        Err(format!(
+            "{unreachable}. The labels are taken once loom reaches loomd."
+        ))
+    }
+
+    /// Gives up the labels held, and has no later connection take any. Without a connection there
+    /// are none to give up.
+    fn release_labels(&self, call: &RequestId) -> Result<Value, String> {
+        let mut conn = lock(&self.conn);
+        conn.asks += 1;
+        conn.wanted = None;
+        let released = conn
+            .open()
+            .map(|link| link.client.call("labels.release", json!({})));
+        let line = "This session released its loom labels.".to_owned();
+        self.untold.labels_called(call, false, line);
+        match released {
+            Some(Err(client::Error::Rpc { message, .. })) => Err(message),
+            _ => Ok(Value::Null),
+        }
     }
 
     /// A new connection to loomd, subscribed to every event.
@@ -419,7 +608,7 @@ impl Inner {
         let session = self.session.clone();
         let wakes = Arc::clone(&self.wakes);
         let conn = Arc::clone(&self.conn);
-        let missed = self.missed.clone();
+        let untold = self.untold.clone();
         let loomd = Lookups {
             client: Arc::downgrade(&link.client),
             failed: Cell::new(false),
@@ -450,7 +639,7 @@ impl Inner {
                 }
                 // Before the push goes, so one sent incomplete says so itself where it can.
                 if loomd.failed.take() {
-                    lock(&conn).miss_since(sent_at(&event), &missed);
+                    lock(&conn).miss_since(sent_at(&event), &untold);
                 }
                 for pushed in pushed {
                     pushes.leave(at, pushed);
@@ -460,8 +649,10 @@ impl Inner {
         });
     }
 
-    /// Releases every task this session holds, as it ends.
+    /// Releases every task this session holds, as it ends. Should that reconnect, it takes no
+    /// labels, which a new process may be waiting for.
     fn release_claims(&self) {
+        lock(&self.conn).wanted = None;
         let Ok(held) = self.call("task.list", json!({"claimed_by": self.session})) else {
             return;
         };
@@ -1087,6 +1278,23 @@ struct WorktreeArgs {
     archived: bool,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+struct LabelsTakeArgs {
+    /// Each `key=value`, together the whole set this session is to hold. A key is from a-z, 0-9,
+    /// `-`, `_` and `.`, and given once; a value has no whitespace
+    labels: Vec<String>,
+    /// Hold the set only if no other session holds the identical one, and keep others from it
+    #[serde(default)]
+    exclusive: bool,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+struct LabelsListArgs {
+    /// Only sessions holding all of these, each `key=value` [default: every session with labels]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    labels: Option<Vec<String>>,
+}
+
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
 struct TasksListArgs {
     /// Statuses to list: open, doing, done, dropped [default: open and doing]
@@ -1509,6 +1717,41 @@ impl Bridge {
     }
 
     #[tool(
+        description = "Have this session hold a set of labels it is addressed by, in place of \
+                       the set it holds. Fails naming who is in the way when another session \
+                       holds the identical set and either wants it exclusively; this session \
+                       then holds no labels."
+    )]
+    async fn labels_take(
+        &self,
+        Parameters(args): Parameters<LabelsTakeArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> ToolResult {
+        self.blocking(move |inner| {
+            let labels = Labels::parse_to_take(&args.labels).map_err(|e| e.to_string())?;
+            let exclusive = args.exclusive;
+            inner.take_labels(Wanted { labels, exclusive }, &context.id)
+        })
+        .await
+    }
+
+    #[tool(description = "Give up the labels this session holds.")]
+    async fn labels_release(&self, context: RequestContext<RoleServer>) -> ToolResult {
+        self.blocking(move |inner| inner.release_labels(&context.id))
+            .await
+    }
+
+    #[tool(
+        description = "List the sessions that hold all the given labels, or any labels when none \
+                       are given: who in `by`, their whole set, whether they hold it \
+                       exclusively, and since when."
+    )]
+    async fn labels_list(&self, Parameters(args): Parameters<LabelsListArgs>) -> ToolResult {
+        self.blocking(move |inner| inner.call("labels.list", params(args)))
+            .await
+    }
+
+    #[tool(
         description = "List tasks, oldest first: open and doing unless `status` says otherwise. \
                        Each filter left out matches everything."
     )]
@@ -1914,6 +2157,7 @@ impl Bridge {
             };
             out += &format!("Worktree: {}, {which}.\n", worktree.display());
         }
+        out += &labels_context();
         out + &known_context(&self.inner)
     }
 
@@ -2167,23 +2411,28 @@ fn plans_context(repo: &str, plans: &[Value]) -> String {
 /// Text somebody else wrote, as one JSON-quoted line: whitespace runs flattened to a space and
 /// cut at 120 characters, so it cannot pose as context.
 fn quote(text: &str) -> String {
+    serde_json::to_string(&flat(text, 120)).expect("a string serializes")
+}
+
+/// `text` on one line, its whitespace runs flattened to a space, cut at `most` characters.
+fn flat(text: &str, most: usize) -> String {
     let mut flat = String::new();
     for c in text.chars() {
         if !(c.is_whitespace() && flat.ends_with(' ')) {
             flat.push(if c.is_whitespace() { ' ' } else { c });
         }
     }
-    if flat.chars().count() > 120 {
-        flat = flat.chars().take(120).collect::<String>() + "…";
+    if flat.chars().count() > most {
+        flat = flat.chars().take(most).collect::<String>() + "…";
     }
-    serde_json::to_string(&flat).expect("a string serializes")
+    flat
 }
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Bridge {
-    /// Runs a tool, and tells the session what it missed, when it has not been told, in a second
-    /// text block, which leaves the first one JSON. A result the session does not read tells
-    /// nothing: one of a cancelled call, or the goal check's, which the Stop hook reads.
+    /// Runs a tool, and tells the session what it has not been told yet in a second text block,
+    /// which leaves the first one JSON. A result the session does not read tells nothing: one of a
+    /// cancelled call, or the goal check's, which the Stop hook reads.
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
@@ -2191,14 +2440,15 @@ impl ServerHandler for Bridge {
     ) -> Result<CallToolResponse, ErrorData> {
         let cancelled = context.ct.clone();
         let for_session = request.name != "plan_goal_check";
+        let id = context.id.clone();
         let call = ToolCallContext::new(self, request, context);
-        let mut response = self.tool_router.call(call).await?;
-        if for_session
-            && !cancelled.is_cancelled()
-            && let CallToolResponse::Complete(result) = &mut response
-        {
-            let missed = self.inner.missed.take().map(ContentBlock::text);
-            result.content.extend(missed);
+        let response = self.tool_router.call(call).await;
+        let delivered = for_session && !cancelled.is_cancelled();
+        self.inner.untold.answered(&id, delivered);
+        let mut response = response?;
+        if delivered && let CallToolResponse::Complete(result) = &mut response {
+            let untold = self.inner.untold.take().map(ContentBlock::text);
+            result.content.extend(untold);
         }
         Ok(response)
     }

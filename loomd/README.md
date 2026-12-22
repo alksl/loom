@@ -18,6 +18,8 @@ The subcommands are thin wrappers over loomd's methods, and `--json` prints a me
   description or `(missing)` when the path is not there
 - `loom worktree [path]`, the tasks and plan steps that point at the worktree of a directory, the
   cwd by default; `--archived` adds the archived ones
+- `loom labels [key=value]...`, the sessions holding all the labels given, or every one that holds
+  any. It only lists, since a command's own connection ends with it
 - `loom reindex`
 
 `loom note add lib/cart.rb:39-40 -m <body>` anchors a note to those lines, and `--rev` pins it to a
@@ -101,6 +103,7 @@ A variable already set keeps its value. `loom init` writes no files and starts n
 | `bin/` | the two binaries' entry points; `bin/loom.rs` is the CLI |
 | `daemon/` | loomd itself: `tasks.rs` and `plans.rs` serve `task.*` and `plan.*` |
 | `daemon/documents.rs` | the named documents of tasks and plans, and `document.*` |
+| `daemon/labels.rs` | which connection holds which labels, and `labels.*` |
 | `daemon/watch.rs` | announces files saved outside loomd |
 | `daemon/worktree.rs` | `worktree.get`, from a directory to its tasks and plan steps |
 | `daemon/repo.rs` | what loomd reads from git: a worktree's remote and branch, a repo's worktrees |
@@ -109,6 +112,7 @@ A variable already set keeps its value. `loom init` writes no files and starts n
 | `push.rs` | how `loom mcp` sends its session a push, the one place that knows the mechanism |
 | `web.rs`, `web/` | `loom web`; its templates are in `loomd/templates/`, htmx in `loomd/assets/` |
 | `note.rs` | the note files |
+| `labels.rs` | a set of labels: its format, and how two sets compare |
 | `anchor.rs` | anchor refresh, which relocates a note's anchor against its worktree's git history |
 | `task.rs`, `plan.rs`, `categories.rs` | the v2 task and plan files and `categories.toml` |
 | `repos.rs` | `repos.toml`, the repos loom knows |

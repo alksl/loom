@@ -7,10 +7,10 @@
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use rmcp::model::{CustomNotification, ServerNotification};
+use rmcp::model::{CustomNotification, RequestId, ServerNotification};
 use rmcp::service::{Peer, RoleServer, ServiceError};
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
@@ -38,31 +38,117 @@ struct Held {
     push: Push,
 }
 
-/// When changes went unheard that the session has not been told of, since loomd could not be
-/// reached. Whoever takes it tells the session, so it is told once.
+/// What the session has yet to be told, on its next push or tool result. Whoever takes it tells the
+/// session, so it is told once.
 #[derive(Clone, Default)]
-pub struct Missed(Arc<Mutex<Option<(SystemTime, SystemTime)>>>);
+pub struct Untold(Arc<Mutex<News>>);
 
-impl Missed {
+#[derive(Default)]
+struct News {
+    /// When changes went unheard, since loomd could not be reached.
+    missed: Option<(SystemTime, SystemTime)>,
+    labels: Option<LabelNews>,
+    /// The labels call whose answer is on its way to the session.
+    call: Option<LabelsCall>,
+    /// Whether the session last heard that it holds none of the labels it asked for.
+    knows_refused: bool,
+    /// Whether a call it cancelled may have changed its labels since it last heard of them.
+    unheard: bool,
+}
+
+/// How the last take or release of labels ended.
+struct LabelNews {
+    refused: bool,
+    line: String,
+}
+
+struct LabelsCall {
+    id: RequestId,
+    refused: bool,
+    /// Whether the labels were taken or refused again since, which the answer does not say.
+    outdated: bool,
+}
+
+impl Untold {
     /// Adds a gap, widening one not yet told. Gaps can come out of order.
-    pub fn add(&self, from: SystemTime, to: SystemTime) {
-        let mut gap = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let (first, last) = gap.unwrap_or((from, to));
-        *gap = Some((first.min(from), last.max(to)));
+    pub fn missed(&self, from: SystemTime, to: SystemTime) {
+        let mut news = self.lock();
+        let (first, last) = news.missed.unwrap_or((from, to));
+        news.missed = Some((first.min(from), last.max(to)));
     }
 
-    /// The line to tell the session, or `None` when it missed nothing or knows.
-    pub fn take(&self) -> Option<String> {
-        let mut gap = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let (from, to) = gap.take()?;
-        Some(format!(
-            "Loom could not reach loomd from {} to {}: changes and review notes in between may \
-             have been missed and are not pushed later. Look with tasks_list, plan_get and \
-             notes_list.",
-            humantime::format_rfc3339_seconds(from),
-            humantime::format_rfc3339_seconds(to),
-        ))
+    /// Puts `line`, on a take no tool call made, in place of one about labels not yet told. That
+    /// they are held is told only to a session that would think otherwise.
+    pub fn labels(&self, refused: bool, line: String) {
+        let mut news = self.lock();
+        news.labels = Some(LabelNews { refused, line });
+        if let Some(call) = &mut news.call {
+            call.outdated = true;
+        }
     }
+
+    /// As [`Untold::labels`], for the outcome of the tool call `id`. It waits for
+    /// [`Untold::answered`], since the call's own answer tells it if that is delivered.
+    pub fn labels_called(&self, id: &RequestId, refused: bool, line: String) {
+        let mut news = self.lock();
+        news.labels = Some(LabelNews { refused, line });
+        news.call = Some(LabelsCall {
+            id: id.clone(),
+            refused,
+            outdated: false,
+        });
+    }
+
+    /// Settles what the tool call `id` did to the labels, if anything: told when its answer is
+    /// `delivered`, and otherwise still to be told.
+    pub fn answered(&self, id: &RequestId, delivered: bool) {
+        let mut news = self.lock();
+        let Some(call) = news.call.take_if(|call| call.id == *id) else {
+            return;
+        };
+        news.unheard = !delivered;
+        if delivered {
+            news.knows_refused = call.refused;
+            news.labels.take_if(|_| !call.outdated);
+        }
+    }
+
+    /// The lines to tell the session, or `None` when there is nothing it does not know.
+    pub fn take(&self) -> Option<String> {
+        let mut news = self.lock();
+        let missed = news.missed.take().map(missed_line);
+        let labels = news.take_labels();
+        let lines: Vec<String> = missed.into_iter().chain(labels).collect();
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, News> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl News {
+    fn take_labels(&mut self) -> Option<String> {
+        if self.call.is_some() {
+            return None;
+        }
+        let labels = self.labels.take()?;
+        if !(labels.refused || self.knows_refused || self.unheard) {
+            return None;
+        }
+        self.knows_refused = labels.refused;
+        self.unheard = false;
+        Some(labels.line)
+    }
+}
+
+fn missed_line((from, to): (SystemTime, SystemTime)) -> String {
+    format!(
+        "Loom could not reach loomd from {} to {}: changes and review notes in between may have \
+         been missed and are not pushed later. Look with tasks_list, plan_get and notes_list.",
+        humantime::format_rfc3339_seconds(from),
+        humantime::format_rfc3339_seconds(to),
+    )
 }
 
 /// Where the bridge leaves the pushes for its session.
@@ -86,8 +172,8 @@ impl Outbox {
 
 impl Queue {
     /// Sends the session what is left in the outbox, merged and paced, until either is gone. A push
-    /// also tells what was `missed`.
-    pub fn send_all(&self, missed: &Missed, peer: &Peer<RoleServer>, runtime: &Handle) {
+    /// also tells what is `untold`.
+    pub fn send_all(&self, untold: &Untold, peer: &Peer<RoleServer>, runtime: &Handle) {
         let (hold, interval) = pace();
         let mut held = VecDeque::new();
         let mut free_at = Instant::now();
@@ -98,7 +184,7 @@ impl Queue {
             }
             let due = free_at.max(held[0].at + hold);
             self.gather(&mut held, due);
-            if send(peer, runtime, next(&mut held, missed.take())).is_err() {
+            if send(peer, runtime, next(&mut held, untold.take())).is_err() {
                 return;
             }
             free_at = Instant::now() + interval;
@@ -136,13 +222,14 @@ fn pace() -> (Duration, Duration) {
 }
 
 /// Takes from the front of `held`, which is not empty, what goes in the next push, and ends it with
-/// the `missed` line, if any. Its last line is an id of its own, so two pushes that say the same
-/// are never dropped as one.
-fn next(held: &mut VecDeque<Held>, missed: Option<String>) -> Push {
+/// what is `untold`, if anything. Its last line is an id of its own, so two pushes that say the
+/// same are never dropped as one.
+fn next(held: &mut VecDeque<Held>, untold: Option<String>) -> Push {
     let id = ulid::Ulid::generate().to_string();
-    let missed = missed.map_or(String::new(), |line| format!("\n{line}\n"));
-    let ending = format!("{missed}\n(loom push {id})\n");
-    let count = fitting(held, &id, MERGED_MAX - ending.chars().count());
+    let untold = untold.map_or(String::new(), |lines| format!("\n{lines}\n"));
+    let ending = format!("{untold}\n(loom push {id})\n");
+    let room = MERGED_MAX.saturating_sub(ending.chars().count());
+    let count = fitting(held, &id, room);
     let mut taken: Vec<Push> = held.drain(..count).map(|held| held.push).collect();
     let mut push = if count == 1 {
         taken.remove(0)
@@ -262,17 +349,111 @@ mod tests {
     #[test]
     fn push_ends_with_what_was_missed_from_the_first_gap_to_the_last() {
         let at = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
-        let missed = Missed::default();
-        missed.add(at(60), at(65));
-        missed.add(at(0), at(5));
+        let untold = Untold::default();
+        untold.missed(at(60), at(65));
+        untold.missed(at(0), at(5));
 
-        let push = next(&mut held(&["Review note".to_owned()]), missed.take());
+        let push = next(&mut held(&["Review note".to_owned()]), untold.take());
 
         let (_, ending) = push.content.split_once("Review note\n\n").unwrap();
         assert!(ending.starts_with(
             "Loom could not reach loomd from 1970-01-01T00:00:00Z to 1970-01-01T00:01:05Z: \
              changes and review notes in between may have been missed"
         ));
-        assert_eq!(missed.take(), None);
+        assert_eq!(untold.take(), None);
+    }
+
+    #[test]
+    fn untold_labels_and_a_gap_are_told_together_and_once() {
+        let untold = Untold::default();
+        untold.missed(SystemTime::UNIX_EPOCH, SystemTime::UNIX_EPOCH);
+        untold.labels(true, "refused by one".to_owned());
+        untold.labels(true, "refused by two".to_owned());
+
+        let told = untold.take().unwrap();
+
+        let lines: Vec<&str> = told.lines().collect();
+        assert_eq!(lines.len(), 2, "{told}");
+        assert!(lines[0].starts_with("Loom could not reach loomd"), "{told}");
+        assert_eq!(lines[1], "refused by two");
+        assert_eq!(untold.take(), None);
+    }
+
+    #[test]
+    fn untold_labels_held_are_told_only_to_a_session_that_heard_of_a_refusal() {
+        let untold = Untold::default();
+        let held = || untold.labels(false, "held".to_owned());
+
+        held();
+        let never_refused = untold.take();
+        untold.labels(true, "refused".to_owned());
+        held();
+        let never_heard = untold.take();
+        untold.labels(true, "refused".to_owned());
+        untold.take();
+        held();
+        let heard = untold.take();
+        held();
+        let heard_since = untold.take();
+
+        assert_eq!(never_refused, None);
+        assert_eq!(never_heard, None);
+        assert_eq!(heard.as_deref(), Some("held"));
+        assert_eq!(heard_since, None);
+    }
+
+    #[test]
+    fn untold_outcome_of_a_call_waits_for_its_answer() {
+        let untold = Untold::default();
+        let (first, second) = (RequestId::Number(1), RequestId::Number(2));
+        untold.labels(true, "refused before".to_owned());
+
+        untold.labels_called(&first, false, "held by a call".to_owned());
+        let answering = untold.take();
+        untold.answered(&second, true);
+        untold.answered(&first, true);
+        let answered = untold.take();
+        untold.labels_called(&second, false, "released by a call".to_owned());
+        untold.answered(&second, false);
+        let cancelled = untold.take();
+
+        assert_eq!(answering, None);
+        assert_eq!(answered, None);
+        assert_eq!(cancelled.as_deref(), Some("released by a call"));
+        assert_eq!(untold.take(), None);
+    }
+
+    #[test]
+    fn untold_labels_replaced_while_their_call_is_answered_are_told_if_they_differ() {
+        let untold = Untold::default();
+        let call = RequestId::Number(1);
+        let held = || untold.labels(false, "held".to_owned());
+
+        untold.labels_called(&call, true, "refused".to_owned());
+        held();
+        untold.answered(&call, true);
+        let after_refusal = untold.take();
+        untold.labels_called(&call, false, "held by a call".to_owned());
+        held();
+        untold.answered(&call, true);
+        let after_hold = untold.take();
+        untold.labels_called(&call, false, "held by a call".to_owned());
+        untold.answered(&call, false);
+        held();
+        let after_cancel = untold.take();
+
+        assert_eq!(after_refusal.as_deref(), Some("held"));
+        assert_eq!(after_hold, None);
+        assert_eq!(after_cancel.as_deref(), Some("held"));
+    }
+
+    #[test]
+    fn push_ends_with_all_that_is_untold_however_long() {
+        let line = "x".repeat(MERGED_MAX);
+
+        let push = next(&mut held(&["Review note".to_owned()]), Some(line.clone()));
+
+        assert!(push.content.starts_with("Review note\n"));
+        assert!(push.content.contains(&line));
     }
 }

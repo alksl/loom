@@ -4,6 +4,7 @@
 //! thread and a writer thread; all state sits behind one lock, which the watcher takes too.
 
 mod documents;
+mod labels;
 mod plans;
 pub mod repo;
 mod tasks;
@@ -65,6 +66,7 @@ pub fn serve(listener: UnixListener, config: &Config) -> Result<(), Error> {
         seen_documents: HashMap::new(),
         ids: ulid::Generator::new(),
         subscribers: Vec::new(),
+        holders: Vec::new(),
     })));
     // Watch before syncing, so a save made during the sync is not missed.
     let _watcher = watch::spawn(Arc::clone(&shared), &vault)?;
@@ -113,6 +115,8 @@ struct State {
     /// Monotonic, so tasks created in one request sort in the order they were made.
     ids: ulid::Generator,
     subscribers: Vec<Subscriber>,
+    /// In the order they took their labels, at most one for a connection.
+    holders: Vec<labels::Holder>,
 }
 
 struct Subscriber {
@@ -217,6 +221,7 @@ impl State {
 /// Reads requests line by line and answers each in order. Events for this connection's
 /// subscription share the writer, so a client sees an event before the response that caused it.
 fn connection(shared: &Shared, stream: UnixStream, conn: usize) {
+    let open = Open { shared, conn };
     let (tx, rx) = mpsc::channel::<String>();
     let writer = match stream.try_clone() {
         Ok(mut out) => std::thread::spawn(move || {
@@ -239,9 +244,24 @@ fn connection(shared: &Shared, stream: UnixStream, conn: usize) {
             break;
         }
     }
-    shared.lock().subscribers.retain(|s| s.conn != conn);
+    // Before the join, since a subscription keeps the writer going.
+    drop(open);
     drop(tx);
     let _ = writer.join();
+}
+
+/// What loomd holds for a connection while it is open. Dropping it frees that, on a panic too.
+struct Open<'a> {
+    shared: &'a Shared,
+    conn: usize,
+}
+
+impl Drop for Open<'_> {
+    fn drop(&mut self) {
+        let mut state = self.shared.lock();
+        state.subscribers.retain(|s| s.conn != self.conn);
+        state.free_labels(self.conn);
+    }
 }
 
 /// The response line to one request line, or `None` for a notification (a request without an
@@ -295,6 +315,9 @@ fn call(
         "note.set_status" => set_status(&mut shared.lock(), parse(params)?),
         "note.refresh" => refresh(&mut shared.lock(), parse(params)?),
         "subscribe" => subscribe(&mut shared.lock(), conn, tx, parse(params)?),
+        "labels.take" => labels::take(&mut shared.lock(), conn, parse(params)?),
+        "labels.release" => Ok(labels::release(&mut shared.lock(), conn)),
+        "labels.list" => labels::list(&shared.lock(), parse(params)?),
         "index.rebuild" => rebuild(&mut shared.lock()),
         "task.add" => tasks::add(&mut shared.lock(), parse(params)?),
         "task.upsert" => tasks::upsert(&mut shared.lock(), parse(params)?),
@@ -620,6 +643,7 @@ const TASK_CLOSED: i64 = -32012;
 const ARCHIVED: i64 = -32013;
 const BLOCKED: i64 = -32014;
 const PLAN_REVISED: i64 = -32015;
+pub(crate) const LABELS_HELD: i64 = -32016;
 
 #[derive(Debug)]
 struct RpcError {
