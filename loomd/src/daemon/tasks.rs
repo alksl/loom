@@ -219,8 +219,8 @@ impl State {
     }
 
     fn emit_task_unblocked(&mut self, meta: &Frontmatter) {
-        let params = json!({"id": meta.id, "plan": meta.plan, "repo": meta.repo,
-                            "worktree": meta.worktree});
+        let params = json!({"id": meta.id, "title": meta.title, "claimed_by": meta.claimed_by,
+                            "plan": meta.plan, "repo": meta.repo, "worktree": meta.worktree});
         self.emit("task.unblocked", meta.worktree.as_deref(), params);
     }
 
@@ -489,6 +489,11 @@ impl State {
                 touch.mark("steps");
             }
         }
+        if let Some(plan) = &task.meta.plan
+            && before.is_none_or(|before| before.meta.plan != task.meta.plan)
+        {
+            batch.touch(self, plan)?.add_step(&task.meta);
+        }
         self.seen_tasks.insert(file.to_owned(), task.clone());
         self.index.upsert(file)?;
         let worktree = task.meta.worktree.as_deref();
@@ -497,11 +502,14 @@ impl State {
                 let value = self.task_json(task, file, categories)?;
                 self.emit("task.added", worktree, value);
             }
-            Some(_) => self.emit_task_changed(&task.meta, file, changed, None),
+            Some(_) => self.emit_task_changed(&task.meta, file, changed, None)?,
         }
         let needed = before.is_some_and(|before| active_needs(&before.meta, categories));
         if !needed && active_needs(&task.meta, categories) {
-            let value = self.task_json(task, file, categories)?;
+            let mut value = self.task_json(task, file, categories)?;
+            if before.is_none() {
+                value["added"] = json!(true);
+            }
             self.emit("task.needs_triage", worktree, value);
         }
         if before.is_some_and(|before| active(&before.meta)) && !active(&task.meta) {
@@ -519,22 +527,28 @@ impl State {
         Ok(())
     }
 
-    /// Sends `task.changed`, with `flag` (`deleted` or `archived`) set to true when given.
+    /// Sends `task.changed`, with `flag` (`deleted` or `archived`) set to true when given. It has
+    /// all that a client says of the change, since the task may be gone when the event is read.
     pub(super) fn emit_task_changed(
         &mut self,
         meta: &Frontmatter,
         file: &Path,
         changed: Vec<String>,
         flag: Option<&str>,
-    ) {
-        let mut params = json!({
-            "id": meta.id, "file": file, "worktree": meta.worktree, "repo": meta.repo,
-            "plan": meta.plan, "status": meta.status, "claimed_by": meta.claimed_by, "changed": changed,
-        });
+    ) -> Result<(), RpcError> {
+        let mut params = serde_json::to_value(meta).expect("a task serializes to JSON");
+        let fields = params.as_object_mut().expect("a task is an object");
+        fields.remove("replies");
+        fields.remove("comments");
+        params["body"] = json!(self.seen_tasks.get(file).map(|task| &task.body));
+        params["file"] = json!(file);
+        params["blocked"] = json!(self.blocked(meta)?);
+        params["changed"] = json!(changed);
         if let Some(flag) = flag {
             params[flag] = json!(true);
         }
         self.emit("task.changed", meta.worktree.as_deref(), params);
+        Ok(())
     }
 
     /// The task an upsert writes to: the one its `(source, external_id)` points at, else the live

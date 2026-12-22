@@ -62,7 +62,8 @@ Without the channel nothing arrives on its own. When asked to go through the not
 Following a plan with `tasks_follow {plan}` also pushes you the notes added in the worktrees its
 open and doing steps point at. When you dispatch an agent into a worktree no step of a followed plan
 points at, call `notes_follow` with that worktree's path instead. `notes_unfollow` ends only what
-`notes_follow` started, and `tasks_unfollow {plan}` ends a plan's.
+`notes_follow` started, and `tasks_unfollow {plan}` ends a plan's. Sessions holding the same loom
+labels share both, so an unfollow is for all of them; `loom:labels` has the rest.
 
 A note from another worktree carries a `worktree` attribute that the text names too; one from your
 own never does. When a followed plan's steps point at the note's worktree, `step` and `plan` hold

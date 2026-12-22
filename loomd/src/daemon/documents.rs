@@ -416,7 +416,9 @@ impl State {
     ) -> Result<(), RpcError> {
         let changed = changed_name(name);
         match owner {
-            Owner::Task(row) => self.emit_task_changed(&row.meta, &row.file, vec![changed], None),
+            Owner::Task(row) => {
+                self.emit_task_changed(&row.meta, &row.file, vec![changed], None)?;
+            }
             Owner::Plan(row) => {
                 let mut batch = Batch::default();
                 batch.touch(self, &row.meta.slug)?.mark(&changed);

@@ -203,6 +203,11 @@ impl Client {
         event
     }
 
+    /// Forgets the events of `method` that came before the last response.
+    pub fn skip(&mut self, method: &str) {
+        self.events.retain(|event| event["method"] != method);
+    }
+
     pub fn no_event(&mut self) {
         if let Some(event) = self.events.pop_front() {
             panic!("unexpected event: {event}");

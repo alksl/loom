@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::tasks::{categories, invalid};
+use super::tasks::{active, categories, invalid};
 use super::{RpcError, Shared, State, canonical, repo};
 use crate::index::TaskRow;
 
@@ -61,6 +61,19 @@ impl State {
             worktree.is_some_and(|worktree| worktree == top || resolved(worktree) == top)
         });
         Ok(rows)
+    }
+
+    /// The open and doing plan steps whose worktree is `top`, each as `{id, title, plan}`.
+    pub(super) fn steps_at(&self, top: &Path) -> Result<Value, RpcError> {
+        let rows = self.tasks_pointing_at(top, false)?;
+        let steps = rows
+            .iter()
+            .filter(|row| row.meta.plan.is_some() && active(&row.meta))
+            .map(|row| {
+                let meta = &row.meta;
+                json!({"id": meta.id, "title": meta.title, "plan": meta.plan})
+            });
+        Ok(steps.collect())
     }
 
     /// The slug, title and status of the plan the task at `row` is a step of, or null.

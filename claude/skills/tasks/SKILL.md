@@ -73,8 +73,13 @@ there with `tasks_list` or `plan_get`.
 
 Claiming a step of a plan also follows that plan's revisions and the unblocks of its unclaimed
 steps for the rest of the session, listed as `{revisions: "<slug>"}`. An `event="revised"` push
-means the plan changed: re-read it with `plan_get` before your next step. An `event="unblocked"`
-push means that step's last blocker closed and it can be claimed now.
+means the plan changed, and names the steps added to it if any: re-read it with `plan_get` before
+your next step. An `event="unblocked"` push means that step's last blocker closed and it can be
+claimed now.
+
+If this session holds loom labels, its follows are stored for them, and an unfollow ends one for
+every session holding the same set; `loom:labels` has the rest. Without labels a follow ends with
+this session, and nothing missed is handed over.
 
 Each push arrives as a `<channel source="plugin:loom:loom" kind="task" …>` tag whose `event` and
 `id` attributes say what happened to which task, or a `kind="plan"` tag naming the plan by `slug`.

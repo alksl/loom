@@ -1,6 +1,6 @@
 ---
 name: labels
-description: Use when this session's loom labels matter — finding out which labels it holds or who else holds a set, taking or releasing labels mid-session, starting a session with or without labels, or when a push or tool result says this session holds no loom labels or now holds them. Covers `LOOM_LABELS`, `labels_list`, `labels_take`, `labels_release`, sharing a set, taking one exclusively, and what to do about a refusal. Trigger on "loom labels", "which labels", "who holds".
+description: Use when this session's loom labels matter — finding out which labels it holds or who else holds a set, taking or releasing labels mid-session, starting a session with or without labels, or when a push or tool result says this session holds no loom labels or now holds them. Covers `LOOM_LABELS`, `labels_list`, `labels_take`, `labels_release`, sharing a set, what a set follows and missed, taking one exclusively, and what to do about a refusal. Trigger on "loom labels", "which labels", "who holds".
 ---
 
 # A session's loom labels
@@ -36,6 +36,19 @@ Labels end with the session, and a new session starts from the variable again.
 
 A `labels_take` that fails because loomd cannot be reached still counts: loom takes that set once it
 reconnects, and tells you how that went. Call `labels_release` if you no longer want it.
+
+## What a set follows
+
+What you follow while you hold a set, with `tasks_follow` or `notes_follow`, is stored for the set
+and not for you:
+
+- Every session holding the identical set follows it too, and one's unfollow ends it for all.
+- A later session that takes the set follows it from the start. It is told what that is once, and is
+  pushed what happened while nobody held the set, after its unread messages. That is the newest 200
+  changes, each cut to a line: read the task, plan or note before you act on one.
+- Follow after you take labels. A follow from before that, or while you are refused, is yours alone
+  and ends with the session.
+- A set nobody holds for 30 days loses its follows, and a session that takes it later is not told.
 
 ## When you are refused
 

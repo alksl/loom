@@ -151,8 +151,8 @@ fn handle_task(state: &mut State, file: &Path, archived: bool) -> Result<(), Rpc
                 batch.touch(state, plan)?.mark("steps");
             }
             state.index.remove(file)?;
+            state.emit_task_changed(&row.meta, file, vec![], Some("deleted"))?;
             state.seen_tasks.remove(file);
-            state.emit_task_changed(&row.meta, file, vec![], Some("deleted"));
             if active(&row.meta) {
                 state.emit_unblocked(&row.meta.id)?;
             }

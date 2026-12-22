@@ -5,14 +5,13 @@
 //! delivering carry. Pushes that come close together are merged into one, because each costs the
 //! session a turn and Claude Code drops messages that come too fast.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use rmcp::model::{CustomNotification, RequestId, ServerNotification};
 use rmcp::service::{Peer, RoleServer, ServiceError};
-use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
 
@@ -40,11 +39,22 @@ struct Held {
     receipt: Option<Receipt>,
 }
 
-/// Says that a message was pushed to a session for the label set it reached.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+/// Says that what loomd keeps until then was pushed to a session, for the label set it was for.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Receipt {
     pub id: String,
     pub labels: Vec<String>,
+    pub what: Receipted,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Receipted {
+    Message,
+    /// A change the set missed, in a push that also said how many more were `dropped`. The `id` is
+    /// empty when they all were.
+    Missed {
+        dropped: u64,
+    },
 }
 
 /// The receipts of the pushes that went out together, and when.
@@ -58,11 +68,57 @@ pub struct Sent {
 #[derive(Clone, Default)]
 pub struct Untold(Arc<Mutex<News>>);
 
+/// From when to when.
+type Span = (SystemTime, SystemTime);
+
+/// A time without a connection to loomd.
+#[derive(Clone, Copy)]
+pub struct Gap {
+    pub from: SystemTime,
+    pub to: SystemTime,
+    pub restart: Restart,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Restart {
+    /// loomd ran on.
+    No,
+    /// loomd ended, and started again then.
+    At(SystemTime),
+    /// loomd is too old to say.
+    Unknown,
+}
+
+/// How much of what a session missed in a gap loomd kept for it.
+#[derive(Clone, Copy)]
+pub enum Kept {
+    All,
+    /// What came from then on.
+    From(SystemTime),
+    Nothing,
+}
+
+impl Gap {
+    /// The gap from when loomd ended, which the bridge may have noticed only after it started again.
+    fn from(&self) -> SystemTime {
+        match self.restart {
+            Restart::At(started) => self.from.min(started),
+            _ => self.from,
+        }
+    }
+}
+
 #[derive(Default)]
 struct News {
     /// When changes went unheard, since loomd could not be reached.
-    missed: Option<(SystemTime, SystemTime)>,
+    missed: Option<Span>,
+    /// When changes went unheard by loomd itself, since it was not running.
+    down: Option<Span>,
     labels: Option<LabelNews>,
+    /// What labels already followed when the session took them, and which labels.
+    restored: Option<(String, String)>,
+    /// The label sets the session knows the follows of.
+    restored_told: BTreeSet<String>,
     /// The labels call whose answer is on its way to the session.
     call: Option<LabelsCall>,
     /// Whether the session last heard that it holds none of the labels it asked for.
@@ -85,11 +141,49 @@ struct LabelsCall {
 }
 
 impl Untold {
-    /// Adds a gap, widening one not yet told. Gaps can come out of order.
-    pub fn missed(&self, from: SystemTime, to: SystemTime) {
+    /// Adds a gap of which loomd kept only what `kept` says.
+    pub fn gap(&self, gap: Gap, kept: Kept) {
+        match kept {
+            Kept::Nothing => self.missed(gap),
+            Kept::From(from) if from > gap.from() => self.missed(Gap { to: from, ..gap }),
+            Kept::From(_) | Kept::All => self.missed_with_labels(gap),
+        }
+    }
+
+    /// Adds a gap that nothing made up for.
+    fn missed(&self, gap: Gap) {
+        widen(&mut self.lock().missed, (gap.from(), gap.to));
+    }
+
+    /// Adds a gap in which loomd kept what the session's labels missed, but for the time loomd was
+    /// not running itself.
+    fn missed_with_labels(&self, gap: Gap) {
+        match gap.restart {
+            Restart::No => {}
+            Restart::At(started) => widen(&mut self.lock().down, (gap.from(), started)),
+            Restart::Unknown => self.missed(gap),
+        }
+    }
+
+    /// Puts what the `labels` held follow, for a session that does not know it yet, in place of what
+    /// is untold of any set. Without a `line` they follow nothing, and there is nothing to tell.
+    pub fn restored(&self, labels: String, line: Option<String>) {
         let mut news = self.lock();
-        let (first, last) = news.missed.unwrap_or((from, to));
-        news.missed = Some((first.min(from), last.max(to)));
+        news.restored = None;
+        if news.restored_told.contains(&labels) {
+            return;
+        }
+        match line {
+            Some(line) => news.restored = Some((labels, line)),
+            None => {
+                news.restored_told.insert(labels);
+            }
+        }
+    }
+
+    /// Drops what is untold of the follows of labels, which the session no longer holds.
+    pub fn restored_no_longer(&self) {
+        self.lock().restored = None;
     }
 
     /// Puts `line`, on a take no tool call made, in place of one about labels not yet told. That
@@ -132,8 +226,16 @@ impl Untold {
     pub fn take(&self) -> Option<String> {
         let mut news = self.lock();
         let missed = news.missed.take().map(missed_line);
+        let down = news.down.take().map(down_line);
         let labels = news.take_labels();
-        let lines: Vec<String> = missed.into_iter().chain(labels).collect();
+        let restored = news.restored.take().map(|(labels, line)| {
+            news.restored_told.insert(labels);
+            line
+        });
+        let lines: Vec<String> = [missed, down, labels, restored]
+            .into_iter()
+            .flatten()
+            .collect();
         (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
@@ -157,11 +259,26 @@ impl News {
     }
 }
 
-fn missed_line((from, to): (SystemTime, SystemTime)) -> String {
+/// Widens a span not yet told to take in another. They can come out of order.
+fn widen(untold: &mut Option<Span>, (from, to): Span) {
+    let (first, last) = untold.unwrap_or((from, to));
+    *untold = Some((first.min(from), last.max(to)));
+}
+
+fn down_line((from, to): Span) -> String {
+    format!(
+        "loomd was not running from {} to {}: edits made to loom's files in between may have been \
+         missed and are not pushed later. Look with tasks_list, plan_get and notes_list.",
+        humantime::format_rfc3339_seconds(from),
+        humantime::format_rfc3339_seconds(to),
+    )
+}
+
+fn missed_line((from, to): Span) -> String {
     format!(
         "Loom could not reach loomd from {} to {}: changes and review notes in between may have \
-         been missed and are not pushed later. Look with tasks_list, plan_get and notes_list. \
-         Unread messages are pushed later.",
+         been missed, and are pushed only if they were kept for the loom labels this session \
+         holds. Look with tasks_list, plan_get and notes_list. Unread messages are pushed later.",
         humantime::format_rfc3339_seconds(from),
         humantime::format_rfc3339_seconds(to),
     )
@@ -335,9 +452,57 @@ mod tests {
             receipt: Some(Receipt {
                 id: i.to_string(),
                 labels: vec!["colour=green".to_owned()],
+                what: Receipted::Message,
             }),
         };
         contents.iter().enumerate().map(hold).collect()
+    }
+
+    fn gap(from: SystemTime, to: SystemTime) -> Gap {
+        let restart = Restart::No;
+        Gap { from, to, restart }
+    }
+
+    #[test]
+    fn untold_gap_is_the_time_nothing_was_kept_for() {
+        let at = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+        let ran_on = gap(at(10), at(30));
+        let restarted = |started| Gap {
+            restart: Restart::At(at(started)),
+            ..ran_on
+        };
+        let told = |gap, kept| {
+            let untold = Untold::default();
+            untold.gap(gap, kept);
+            untold.take().unwrap_or_default()
+        };
+
+        let held = told(restarted(20), Kept::All);
+        let noticed_late = told(restarted(5), Kept::Nothing);
+        let old_loomd = Gap {
+            restart: Restart::Unknown,
+            ..ran_on
+        };
+        let kept_late = told(restarted(20), Kept::From(at(25)));
+        let kept_before = told(restarted(20), Kept::From(at(9)));
+
+        assert_eq!(told(ran_on, Kept::All), "");
+        assert!(
+            held.starts_with(
+                "loomd was not running from 1970-01-01T00:00:10Z to 1970-01-01T00:00:20Z"
+            ),
+            "{held}"
+        );
+        assert!(
+            noticed_late.contains("from 1970-01-01T00:00:05Z to 1970-01-01T00:00:30Z"),
+            "{noticed_late}"
+        );
+        assert_eq!(told(old_loomd, Kept::All), told(old_loomd, Kept::Nothing));
+        assert!(
+            kept_late.contains("from 1970-01-01T00:00:10Z to 1970-01-01T00:00:25Z"),
+            "{kept_late}"
+        );
+        assert_eq!(kept_before, held);
     }
 
     #[test]
@@ -396,15 +561,16 @@ mod tests {
     fn push_ends_with_what_was_missed_from_the_first_gap_to_the_last() {
         let at = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
         let untold = Untold::default();
-        untold.missed(at(60), at(65));
-        untold.missed(at(0), at(5));
+        untold.missed(gap(at(60), at(65)));
+        untold.missed(gap(at(0), at(5)));
 
         let (push, _) = next(&mut held(&["Review note".to_owned()]), untold.take());
 
         let (_, ending) = push.content.split_once("Review note\n\n").unwrap();
         assert!(ending.starts_with(
             "Loom could not reach loomd from 1970-01-01T00:00:00Z to 1970-01-01T00:01:05Z: \
-             changes and review notes in between may have been missed"
+             changes and review notes in between may have been missed, and are pushed only if they \
+             were kept for the loom labels this session holds."
         ));
         assert_eq!(untold.take(), None);
     }
@@ -412,7 +578,7 @@ mod tests {
     #[test]
     fn untold_labels_and_a_gap_are_told_together_and_once() {
         let untold = Untold::default();
-        untold.missed(SystemTime::UNIX_EPOCH, SystemTime::UNIX_EPOCH);
+        untold.missed(gap(SystemTime::UNIX_EPOCH, SystemTime::UNIX_EPOCH));
         untold.labels(true, "refused by one".to_owned());
         untold.labels(true, "refused by two".to_owned());
 

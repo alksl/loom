@@ -54,6 +54,8 @@ pub(super) struct Touch {
     slug: String,
     progress: Progress,
     changed: Vec<String>,
+    /// Each step that came to the plan, as `{id, title}`.
+    new_steps: Vec<Value>,
     /// `added` or `archived`, set to true in the event.
     flag: Option<&'static str>,
 }
@@ -64,6 +66,11 @@ impl Touch {
         if !self.changed.iter().any(|f| f == field) {
             self.changed.push(field.to_owned());
         }
+    }
+
+    pub(super) fn add_step(&mut self, step: &task::Frontmatter) {
+        self.new_steps
+            .push(json!({"id": step.id, "title": step.title}));
     }
 }
 
@@ -78,6 +85,7 @@ impl Batch {
                     slug: slug.to_owned(),
                     progress: state.progress(slug)?,
                     changed: vec![],
+                    new_steps: vec![],
                     flag: None,
                 });
                 self.plans.len() - 1
@@ -295,7 +303,7 @@ impl State {
         let params = json!({
             "slug": row.meta.slug, "file": row.file, "status": row.meta.status,
             "progress": progress, "completable": completable(row.meta.status, progress),
-            "changed": [], "deleted": true, "revision": row.meta.revision,
+            "changed": [], "new_steps": [], "deleted": true, "revision": row.meta.revision,
         });
         self.emit("plan.changed", None, params);
         Ok(())
@@ -333,6 +341,7 @@ impl State {
         if touch.flag.is_some() {
             // A plan added or archived with its steps is one change, not a revision.
             touch.changed.retain(|field| field != "steps");
+            touch.new_steps.clear();
         }
         if progress != touch.progress && touch.flag != Some("added") {
             touch.changed.push("progress".to_owned());
@@ -353,7 +362,7 @@ impl State {
         let mut params = json!({
             "slug": row.meta.slug, "file": row.file, "status": row.meta.status,
             "progress": progress, "completable": completable(row.meta.status, progress),
-            "changed": touch.changed, "revision": revision,
+            "changed": touch.changed, "new_steps": touch.new_steps, "revision": revision,
         });
         if let Some(flag) = touch.flag {
             params[flag] = json!(true);
@@ -782,7 +791,7 @@ pub(super) fn archive(state: &mut State, params: ArchiveParams) -> Result<Value,
         if let Some(seen) = state.seen_tasks.remove(&task.file) {
             state.seen_tasks.insert(dest.clone(), seen);
         }
-        state.emit_task_changed(&task.meta, &dest, vec![], Some("archived"));
+        state.emit_task_changed(&task.meta, &dest, vec![], Some("archived"))?;
     }
 
     state.archive_documents(&owner)?;
@@ -801,5 +810,6 @@ pub(super) fn archive(state: &mut State, params: ArchiveParams) -> Result<Value,
     state.plan_written(&mut batch, &dest, &updated.plan, updated.changed)?;
     batch.touch(state, &params.slug)?.flag = Some("archived");
     state.finish(batch);
+    state.end_plan_follows(&params.slug);
     state.whole_plan_json(&params.slug)
 }

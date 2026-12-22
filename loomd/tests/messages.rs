@@ -179,6 +179,7 @@ fn session(daemon: &Daemon, by: &str, labels: &[&str]) -> Client {
 
 fn take(client: &mut Client, by: &str, labels: &[&str]) {
     client.ok("labels.take", json!({"labels": labels, "by": by}));
+    client.skip("follows.changed");
 }
 
 fn send(client: &mut Client, by: &str, to: &[&str], body: &str) -> Value {

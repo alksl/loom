@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -629,9 +629,14 @@ fn restart(dir: &Path, bridge: &mut Bridge, shop: &Path) -> (Daemon, Value) {
     (daemon, first)
 }
 
-/// The text blocks of a tool's result.
+/// The text blocks of the result of a tool called without arguments.
 fn blocks(bridge: &mut Bridge, name: &str) -> Vec<String> {
-    let response = bridge.request("tools/call", json!({"name": name, "arguments": {}}));
+    blocks_of(bridge, name, json!({}))
+}
+
+/// The text blocks of a tool's result: its JSON, then what the session is told beside it.
+fn blocks_of(bridge: &mut Bridge, name: &str, arguments: Value) -> Vec<String> {
+    let response = bridge.request("tools/call", json!({"name": name, "arguments": arguments}));
     let content = response["result"]["content"].as_array().unwrap();
     let text = |block: &Value| block["text"].as_str().unwrap().to_owned();
     content.iter().map(text).collect()
@@ -740,6 +745,21 @@ fn mcp_tells_of_a_lost_connection_after_a_tool_call_the_client_cancelled() {
 
     assert_eq!(told.len(), 2, "{told:?}");
     assert!(told[1].contains(MISSED), "{told:?}");
+}
+
+/// Waits until every thread of `pid` has stopped, which is some time after the signal is sent.
+fn wait_until_stopped(pid: u32) {
+    let deadline = Instant::now() + WAIT;
+    let is_stopped = |task: std::fs::DirEntry| {
+        let stat = std::fs::read_to_string(task.path().join("stat")).unwrap();
+        // The state follows the name, which is in parentheses.
+        stat.rsplit_once(") ").unwrap().1.starts_with('T')
+    };
+    let tasks = || std::fs::read_dir(format!("/proc/{pid}/task")).unwrap();
+    while !tasks().all(|task| is_stopped(task.unwrap())) {
+        assert!(Instant::now() < deadline, "{pid} did not stop");
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// How long a bridge goes on trying to take labels another session holds, and some more.
@@ -903,7 +923,10 @@ fn mcp_tells_of_refused_labels_beside_a_lost_connection_and_then_of_getting_them
     let after = blocks(&mut bridge, "tasks_list");
 
     assert_eq!(refused.len(), 2, "{refused:?}");
-    assert!(refused[1].contains(MISSED), "{refused:?}");
+    assert!(
+        refused[1].contains("Loom could not reach loomd"),
+        "{refused:?}"
+    );
     assert!(refused[1].contains(NO_LABELS), "{refused:?}");
     assert!(
         refused[1].contains("other holds colour=green exclusively"),
@@ -1036,6 +1059,7 @@ fn cancelled(bridge: &mut Bridge, daemon: &Daemon, name: &str, arguments: Value)
         assert!(sent.unwrap().success(), "kill -s {signal} {pid}");
     };
     loomd("STOP");
+    wait_until_stopped(daemon.child.id());
     let id = bridge.send_request("tools/call", json!({"name": name, "arguments": arguments}));
     bridge.no_notification();
     bridge.send(
@@ -1198,65 +1222,39 @@ fn mcp_labels_tools_without_loomd_decide_what_the_next_connection_takes() {
     );
 }
 
-/// Suspends `bridge` while `change` happens, and wakes it after a loomd that was killed right after
-/// the change is back. Long enough goes by that whole seconds cannot hide a late start.
-fn change_unhandled(dir: &Path, bridge: &mut Bridge, daemon: Daemon, change: Value) -> Daemon {
+/// Suspends `bridge` while `change` happens, and wakes it once loomd is killed right after that.
+fn change_unhandled(dir: &Path, bridge: &mut Bridge, daemon: Daemon, change: Value) {
     bridge.signal("STOP");
     loomd_call(dir, "task.set", change);
     drop(daemon);
-    std::thread::sleep(Duration::from_secs(2));
-    let daemon = Daemon::start(dir);
     bridge.signal("CONT");
-    daemon
-}
-
-/// All the session is told until the bridge is quiet and then in one tool result: the pushes, and
-/// the start of each window in which changes may have been missed.
-fn told(bridge: &mut Bridge) -> (Vec<Value>, Vec<String>) {
-    let mut pushes = Vec::new();
-    while let Ok(message) = bridge.lines.recv_timeout(QUIET) {
-        pushes.push(message["params"].clone());
-    }
-    let mut texts = blocks(bridge, "tasks_list").split_off(1);
-    texts.extend(
-        pushes
-            .iter()
-            .map(|push| push["content"].as_str().unwrap().to_owned()),
-    );
-    let start = |text: &String| {
-        let (_, window) = text.split_once("could not reach loomd from ")?;
-        Some(window.split_once(' ')?.0.to_owned())
-    };
-    (pushes, texts.iter().filter_map(start).collect())
-}
-
-fn now() -> String {
-    humantime::format_rfc3339_seconds(std::time::SystemTime::now()).to_string()
 }
 
 #[test]
-fn mcp_tells_of_an_event_it_could_not_look_up_once_loomd_was_gone() {
+fn mcp_pushes_a_task_whole_that_was_triaged_just_before_loomd_went() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(dir.path());
     let shop = repo(dir.path(), "shop");
-    let task = task_add(dir.path(), json!({"title": "Slow", "category": "ci"}));
+    let task = task_add(
+        dir.path(),
+        json!({"title": "Slow", "body": "Since Monday.\n", "category": "ci"}),
+    );
     let mut bridge = Bridge::start(dir.path(), &shop);
     bridge.ok("tasks_follow", json!({"category": "bug"}));
 
-    let before = now();
     let triage = json!({"id": task["id"], "category": "bug"});
-    let _daemon = change_unhandled(dir.path(), &mut bridge, daemon, triage);
-    let (pushes, starts) = told(&mut bridge);
+    change_unhandled(dir.path(), &mut bridge, daemon, triage);
+    let pushes = bridge.pushes(1);
 
-    assert_eq!(pushes, Vec::<Value>::new());
-    assert!(
-        starts.iter().any(|start| *start <= after(&before)),
-        "{starts:?} for {before}"
-    );
+    assert_eq!(pushes[0]["meta"]["id"], task["id"]);
+    let content = pushes[0]["content"].as_str().unwrap();
+    for part in ["triaged into category bug", "Slow", "Since Monday."] {
+        assert!(content.contains(part), "{part} missing from {content}");
+    }
 }
 
 #[test]
-fn mcp_tells_of_a_push_it_sent_without_the_title_once_loomd_was_gone() {
+fn mcp_pushes_a_step_with_its_title_that_changed_just_before_loomd_went() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(dir.path());
     let shop = repo(dir.path(), "shop");
@@ -1264,42 +1262,34 @@ fn mcp_tells_of_a_push_it_sent_without_the_title_once_loomd_was_gone() {
     let mut bridge = Bridge::start(dir.path(), &shop);
     bridge.ok("tasks_follow", json!({"plan": "cart-fix"}));
 
-    let before = now();
     let change = json!({"id": ids[0], "priority": "high"});
-    let _daemon = change_unhandled(dir.path(), &mut bridge, daemon, change);
-    let (pushes, starts) = told(&mut bridge);
+    change_unhandled(dir.path(), &mut bridge, daemon, change);
+    let pushes = bridge.pushes(1);
 
-    assert_eq!(pushes.len(), 1, "{pushes:?}");
     assert_eq!(pushes[0]["meta"]["id"], ids[0]);
-    assert!(
-        starts.iter().any(|start| *start <= after(&before)),
-        "{starts:?} for {before}"
-    );
+    let content = pushes[0]["content"].as_str().unwrap();
+    assert!(content.contains("\"Code\""), "{content}");
 }
 
 #[test]
-fn mcp_counts_a_task_gone_before_its_lookup_as_nothing_missed() {
+fn mcp_pushes_a_note_at_a_steps_worktree_that_came_just_before_loomd_went() {
     let dir = tempfile::tempdir().unwrap();
-    let _daemon = Daemon::start(dir.path());
+    let daemon = Daemon::start(dir.path());
     let shop = repo(dir.path(), "shop");
-    let task = task_add(dir.path(), json!({"title": "Slow", "category": "ci"}));
+    let other = repo(dir.path(), "other");
+    let steps = json!([{"title": "Code", "worktree": other}]);
+    let ids = started_plan(dir.path(), "cart-fix", steps);
     let mut bridge = Bridge::start(dir.path(), &shop);
-    bridge.ok("tasks_follow", json!({"category": "bug"}));
+    bridge.ok("tasks_follow", json!({"plan": "cart-fix"}));
 
     bridge.signal("STOP");
-    let triage = json!({"id": task["id"], "category": "bug"});
-    let triaged = loomd_call(dir.path(), "task.set", triage);
-    std::fs::remove_file(triaged["file"].as_str().unwrap()).unwrap();
-    std::thread::sleep(QUIET);
+    let note = add_cart_note(dir.path(), &other);
+    drop(daemon);
     bridge.signal("CONT");
+    let push = bridge.notification()["params"].clone();
 
-    assert_eq!(told(&mut bridge), (vec![], vec![]));
-}
-
-/// The second after `time`, since a write can come just before the second its event is sent in.
-fn after(time: &str) -> String {
-    let time = humantime::parse_rfc3339(time).unwrap() + Duration::from_secs(1);
-    humantime::format_rfc3339_seconds(time).to_string()
+    assert_eq!(push["meta"]["id"], note["id"], "{push}");
+    assert_eq!(push["meta"]["step"], ids[0], "{push}");
 }
 
 #[test]
@@ -1612,8 +1602,7 @@ fn mcp_a_follow_covers_only_what_happens_after_it() {
     let mut bridge = Bridge::start(dir.path(), &shop);
     let task = shop_task(dir.path());
 
-    // Suspended, the bridge still has every event to handle when it reads the follow. It looks each
-    // retriaged task up, so it lags well behind.
+    // Suspended, the bridge still has every event to handle when it reads the follow.
     bridge.signal("STOP");
     for category in ["ci", "bug"].iter().cycle().take(20) {
         let triage = json!({"id": task["id"], "category": category});
@@ -2031,6 +2020,53 @@ fn mcp_plan_revision_from_another_bridge_is_pushed_to_a_follower() {
         "{steps}"
     );
     follower.no_notification();
+}
+
+#[test]
+fn mcp_plan_expand_on_a_followed_plan_pushes_the_new_steps_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    started_plan(dir.path(), "cart-fix", json!([{"title": "Code"}]));
+    let mut follower = Bridge::start(dir.path(), &shop);
+    follower.ok("tasks_follow", json!({"plan": "cart-fix"}));
+
+    let steps = json!([{"title": "Docs"}, {"title": "Tests\nand more"}]);
+    let expanded = loomd_call(
+        dir.path(),
+        "plan.expand",
+        json!({"slug": "cart-fix", "steps": steps}),
+    );
+    let push = follower.notification()["params"].clone();
+
+    let [docs, tests] = [1, 2].map(|i| expanded["tree"][i]["id"].as_str().unwrap().to_owned());
+    assert_eq!(push["meta"]["event"], "revised", "{push}");
+    assert_eq!(push["meta"]["steps"], format!("{docs},{tests}"), "{push}");
+    let content = push["content"].as_str().unwrap();
+    for part in [
+        format!("New step {docs} \"Docs\"\n"),
+        format!("New step {tests} \"Tests and more\"\n"),
+    ] {
+        assert!(content.contains(&part), "{part} missing from {content}");
+    }
+    follower.no_notification();
+}
+
+#[test]
+fn mcp_revision_of_the_goal_alone_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    started_plan(dir.path(), "cart-fix", json!([]));
+    let mut follower = Bridge::start(dir.path(), &shop);
+    follower.ok("tasks_follow", json!({"plan": "cart-fix"}));
+
+    let goal = json!({"slug": "cart-fix", "goal": "Carts add up"});
+    loomd_call(dir.path(), "plan.set", goal);
+    let push = follower.notification()["params"].clone();
+
+    let content = push["content"].as_str().unwrap();
+    assert!(content.contains("is at revision 1: goal."), "{content}");
 }
 
 #[test]
@@ -3924,4 +3960,707 @@ fn mcp_instructions_say_when_unread_messages_wait() {
                 lists them.\n";
     assert!(with.contains(line), "{with}");
     assert!(!without.contains("Unread messages"), "{without}");
+}
+
+const FOLLOWING: &str = "already follow";
+
+#[test]
+fn mcp_new_process_with_the_same_labels_follows_what_the_old_one_did() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let other = repo(dir.path(), "other");
+    let ids = started_plan(dir.path(), "cart-fix", json!([{"title": "Code"}]));
+    let mut old = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+    old.ok("tasks_follow", json!({"plan": "cart-fix"}));
+    old.ok("notes_follow", json!({"worktree": other}));
+    old.crash();
+    wait_for_holders(dir.path(), &["colour=green"], 0);
+
+    let mut new = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+    let change = json!({"id": ids[0], "priority": "high"});
+    loomd_call(dir.path(), "task.set", change);
+    let note = add_cart_note(dir.path(), &other);
+    let pushed = new.pushes(2);
+
+    assert_eq!(pushed[0]["meta"]["id"], ids[0], "{pushed:?}");
+    assert_eq!(pushed[1]["meta"]["id"], note["id"], "{pushed:?}");
+}
+
+#[test]
+fn mcp_tells_once_what_the_labels_already_follow_and_not_after_a_reconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut old = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+    old.ok("tasks_follow", json!({"plan": "cart-fix"}));
+    let by_itself = blocks(&mut old, "tasks_list");
+    old.close();
+    wait_for_holders(dir.path(), &["colour=green"], 0);
+
+    let mut new = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+    new.no_notification();
+    let told = blocks(&mut new, "tasks_list");
+    let after = blocks(&mut new, "tasks_list");
+    drop(daemon);
+    let _daemon = Daemon::start(dir.path());
+    let reconnected = blocks(&mut new, "tasks_list");
+
+    assert_eq!(by_itself, ["[]"]);
+    assert_eq!(told.len(), 2, "{told:?}");
+    for part in [FOLLOWING, "colour=green", "plan cart-fix", "tasks_unfollow"] {
+        assert!(told[1].contains(part), "{part} missing from {told:?}");
+    }
+    assert_eq!(after, ["[]"]);
+    assert!(!reconnected.concat().contains(FOLLOWING), "{reconnected:?}");
+}
+
+#[test]
+fn mcp_sessions_sharing_labels_share_a_follow_and_an_unfollow() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let other = repo(dir.path(), "other");
+    let mut one = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+    let mut two = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+    let mut apart = Bridge::start_labelled(dir.path(), &shop, "colour=red");
+
+    one.ok("notes_follow", json!({"worktree": other}));
+    let note = add_cart_note(dir.path(), &other);
+    let heard = [&mut one, &mut two].map(|bridge| bridge.notification()["params"].clone());
+    let left = two.ok("notes_unfollow", json!({"worktree": other}));
+    add_cart_note(dir.path(), &other);
+
+    for push in heard {
+        assert_eq!(push["meta"]["id"], note["id"], "{push}");
+    }
+    assert_eq!(left, json!([]));
+    one.no_notification();
+    two.no_notification();
+    apart.no_notification();
+}
+
+#[test]
+fn mcp_follow_says_whether_it_is_stored_or_ends_with_the_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let _holder = hold_exclusively(dir.path(), "other", &["colour=red"]);
+    let mut labelled = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+    let mut refused = Bridge::start_labelled(dir.path(), &shop, "colour=red");
+    let mut without = Bridge::start(dir.path(), &shop);
+
+    let follow = || json!({"plan": "cart-fix"});
+    let stored = blocks_of(&mut labelled, "tasks_follow", follow());
+    let own =
+        [&mut refused, &mut without].map(|bridge| blocks_of(bridge, "tasks_follow", follow()));
+
+    let streams = r#"[{"plan":"cart-fix"}]"#;
+    assert_eq!(stored[0], streams);
+    assert!(stored[1].contains("Stored for"), "{stored:?}");
+    assert!(stored[1].contains("colour=green"), "{stored:?}");
+    for told in own {
+        assert_eq!(told[0], streams);
+        assert!(told[1].contains("Not stored"), "{told:?}");
+    }
+    let files = std::fs::read_dir(dir.path().join("vault/follows")).unwrap();
+    let records = files.map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap());
+    let following: Vec<String> = records.filter(|text| text.contains("cart-fix")).collect();
+    assert_eq!(following.len(), 1, "{following:?}");
+}
+
+#[test]
+fn mcp_follow_and_unfollow_for_labels_fail_while_loomd_is_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let ids = started_plan(dir.path(), "cart-fix", json!([{"title": "Code"}]));
+    let mut bridge = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+    bridge.ok("tasks_follow", json!({"plan": "cart-fix"}));
+
+    drop(daemon);
+    let follow = bridge.tool("tasks_follow", json!({"repo": true}));
+    let unfollow = bridge.tool("tasks_unfollow", json!({"plan": "cart-fix"}));
+    let _daemon = Daemon::start(dir.path());
+    let followed = bridge.ok("tasks_follow", json!({"plan": "cart-fix"}));
+    let change = json!({"id": ids[0], "priority": "high"});
+    loomd_call(dir.path(), "task.set", change);
+
+    assert!(follow.is_err());
+    assert!(unfollow.is_err());
+    assert_eq!(followed, json!([{"plan": "cart-fix"}]));
+    assert_eq!(bridge.pushes(1)[0]["meta"]["id"], ids[0]);
+}
+
+#[test]
+fn mcp_session_let_in_on_a_retry_gets_the_follows_and_a_refused_one_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let other = repo(dir.path(), "other");
+    let mut old = Bridge::start_labelled(dir.path(), &shop, "colour=green exclusive");
+    old.ok("notes_follow", json!({"worktree": other}));
+    let mut new = Bridge::start_labelled(dir.path(), &shop, "colour=green exclusive");
+
+    let first = add_cart_note(dir.path(), &other);
+    assert_eq!(old.pushes(1)[0]["meta"]["id"], first["id"]);
+    new.no_notification();
+    let old_name = holders(dir.path(), &[]);
+    old.crash();
+    let deadline = Instant::now() + WAIT;
+    while holders(dir.path(), &[]) == old_name || holders(dir.path(), &[]).is_empty() {
+        assert!(Instant::now() < deadline, "the new process holds nothing");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let second = add_cart_note(dir.path(), &other);
+    let pushed = new.notification()["params"].clone();
+
+    let last = parts(&pushed).pop().unwrap();
+    assert_eq!(last["meta"]["id"], second["id"], "{pushed}");
+}
+
+#[test]
+fn mcp_session_that_changes_its_labels_changes_what_it_follows() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let [green, red] = ["green", "red"].map(|name| repo(dir.path(), name));
+    let mut bridge = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+    bridge.ok("notes_follow", json!({"worktree": green}));
+    bridge.ok("labels_take", json!({"labels": ["colour=red"]}));
+    let only_red = bridge.ok("notes_follow", json!({"worktree": red}));
+
+    add_cart_note(dir.path(), &green);
+    let heard = add_cart_note(dir.path(), &red);
+    let pushed = bridge.pushes(1);
+    bridge.ok("labels_release", json!({}));
+    add_cart_note(dir.path(), &red);
+
+    assert_eq!(only_red, json!([red]));
+    assert_eq!(pushed[0]["meta"]["id"], heard["id"]);
+    bridge.no_notification();
+}
+
+#[test]
+fn mcp_follows_made_before_the_labels_stay_with_the_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let other = repo(dir.path(), "other");
+    let mut old = Bridge::start(dir.path(), &shop);
+    old.ok("notes_follow", json!({"worktree": other}));
+    old.ok("labels_take", json!({"labels": ["colour=green"]}));
+
+    let note = add_cart_note(dir.path(), &other);
+    let still = old.pushes(1);
+    old.crash();
+    wait_for_holders(dir.path(), &["colour=green"], 0);
+    let mut new = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+    add_cart_note(dir.path(), &other);
+
+    assert_eq!(still[0]["meta"]["id"], note["id"]);
+    new.no_notification();
+}
+
+#[test]
+fn mcp_goal_check_holds_a_new_process_to_a_restored_plan_and_names_the_way_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    goal_plan(dir.path(), "Carts add up", &["Code"]);
+    let mut old = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+    old.ok("tasks_follow", json!({"plan": "cart-fix"}));
+    old.close();
+    wait_for_holders(dir.path(), &["colour=green"], 0);
+
+    let mut new = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+    let held = new.ok("plan_goal_check", json!({}));
+    new.ok("tasks_unfollow", json!({"plan": "cart-fix"}));
+    let let_go = new.ok("plan_goal_check", json!({}));
+
+    assert_eq!(held["decision"], "block", "{held}");
+    let reason = held["reason"].as_str().unwrap();
+    for part in ["cart-fix", "tasks_unfollow"] {
+        assert!(reason.contains(part), "{part} missing from {reason}");
+    }
+    assert_eq!(let_go, json!({}));
+}
+
+#[test]
+fn mcp_follows_in_its_own_process_on_a_loomd_that_stores_none() {
+    let dir = tempfile::tempdir().unwrap();
+    old_loomd(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+
+    let followed = blocks_of(&mut bridge, "tasks_follow", json!({"plan": "cart-fix"}));
+    let left = bridge.ok("tasks_unfollow", json!({"plan": "cart-fix"}));
+
+    assert_eq!(followed[0], r#"[{"plan":"cart-fix"}]"#);
+    assert!(followed[1].contains("Not stored"), "{followed:?}");
+    assert_eq!(left, json!([]));
+}
+
+/// Has a session with the labels `colour=green` follow the repo acme/shop, and end.
+fn left_following_the_repo(dir: &Path, cwd: &Path) {
+    let mut bridge = Bridge::start_labelled(dir, cwd, "colour=green");
+    bridge.ok("tasks_follow", json!({"repo": "acme/shop"}));
+    bridge.close();
+    wait_for_holders(dir, &["colour=green"], 0);
+}
+
+fn add_shop_task(dir: &Path, title: &str) -> Value {
+    loomd_call(
+        dir,
+        "task.add",
+        json!({"title": title, "repo": "acme/shop"}),
+    )
+}
+
+/// Waits until `count` changes are kept for the one label set there is.
+fn wait_until_kept(dir: &Path, count: usize) {
+    let deadline = Instant::now() + WAIT;
+    let kept = || {
+        let files = std::fs::read_dir(dir.join("vault/follows")).unwrap();
+        let mut files = files.map(|file| file.unwrap().path());
+        let file = files.find(|file| file.extension().unwrap() == "jsonl");
+        // loomd may have just removed the file.
+        let text = file.map(|file| std::fs::read_to_string(file).unwrap_or_default());
+        text.unwrap_or_default().lines().count()
+    };
+    while kept() != count {
+        assert!(Instant::now() < deadline, "{} changes are kept", kept());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn mcp_changes_made_while_nobody_held_the_labels_arrive_in_one_push_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    left_following_the_repo(dir.path(), &shop);
+    let task = add_shop_task(dir.path(), "Round the total");
+    let note = add_cart_note(dir.path(), &shop);
+    std::fs::remove_file(task["file"].as_str().unwrap()).unwrap();
+    wait_until_kept(dir.path(), 3);
+
+    let mut bridge = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+    let push = bridge.notification()["params"].clone();
+    wait_until_kept(dir.path(), 0);
+    bridge.close();
+    wait_for_holders(dir.path(), &["colour=green"], 0);
+    let mut next = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+
+    let changes = parts(&push);
+    assert_eq!(changes.len(), 3, "{push}");
+    let first = changes[0]["content"].as_str().unwrap();
+    for part in [
+        "While no session held",
+        "colour=green",
+        "3 changes",
+        "Round the total",
+    ] {
+        assert!(first.contains(part), "{part} missing from {first}");
+    }
+    assert!(!first.contains("dropped"), "{first}");
+    assert_eq!(changes[0]["meta"]["id"], task["id"]);
+    assert!(changes[0]["meta"]["at"].is_string(), "{push}");
+    assert_eq!(changes[1]["meta"]["id"], note["id"]);
+    let last = changes[2]["content"].as_str().unwrap();
+    assert!(last.contains("was deleted"), "{last}");
+    next.no_notification();
+}
+
+#[test]
+fn mcp_hand_over_holds_the_newest_200_changes_and_says_one_was_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    left_following_the_repo(dir.path(), &shop);
+    let ids: Vec<Value> = (0..201)
+        .map(|n| add_shop_task(dir.path(), &format!("Task number {n}"))["id"].clone())
+        .collect();
+
+    let mut bridge = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+    let mut pushes = Vec::new();
+    let mut changes = Vec::new();
+    while changes.len() < 200 {
+        let push = bridge.notification()["params"].clone();
+        changes.extend(parts(&push));
+        pushes.push(push["content"].as_str().unwrap().to_owned());
+    }
+
+    let handed: Vec<&Value> = changes.iter().map(|change| &change["meta"]["id"]).collect();
+    assert_eq!(handed, ids[1..].iter().collect::<Vec<_>>());
+    assert!(pushes[0].contains("200 changes"), "{}", pushes[0]);
+    assert!(pushes[0].contains("1 older"), "{}", pushes[0]);
+    assert_eq!(pushes.concat().matches("While no session held").count(), 1);
+    assert!(pushes.len() > 1);
+    for push in &pushes {
+        assert!(push.chars().count() <= 15_000, "{}", push.chars().count());
+    }
+    bridge.no_notification();
+    wait_until_kept(dir.path(), 0);
+}
+
+#[test]
+fn mcp_same_process_is_handed_what_it_missed_once_when_loomd_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    left_following_the_repo(dir.path(), &shop);
+    let first = add_shop_task(dir.path(), "One");
+    drop(daemon);
+    let daemon = Daemon::start(dir.path());
+    let vars = [
+        ("LOOM_TEST_PUSH_PACE", "1500,100"),
+        ("LOOM_LABELS", "colour=green"),
+    ];
+    let mut bridge = Bridge::spawn_with(dir.path(), &shop, &vars);
+    bridge.initialize("2025-06-18");
+    wait_for_holders(dir.path(), &["colour=green"], 1);
+
+    drop(daemon);
+    let _daemon = Daemon::start(dir.path());
+    let second = add_shop_task(dir.path(), "Two");
+    let pushed = bridge.pushes(2);
+
+    let ids = [0, 1].map(|i| pushed[i]["meta"]["id"].clone());
+    assert_eq!(ids, [first["id"].clone(), second["id"].clone()]);
+    wait_until_kept(dir.path(), 0);
+    bridge.no_notification();
+}
+
+#[test]
+fn mcp_unread_messages_come_before_what_was_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    left_following_the_repo(dir.path(), &shop);
+    let task = add_shop_task(dir.path(), "One");
+    let hello = json!({"by": "two", "to": ["colour=green"], "body": "Hello"});
+    let message = loomd_call(dir.path(), "message.send", hello);
+
+    let mut bridge = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+    let pushed = bridge.pushes(2);
+
+    assert_eq!(pushed[0]["meta"]["id"], message["id"]);
+    assert_eq!(pushed[1]["meta"]["id"], task["id"]);
+}
+
+/// A way to loomd that can be cut while loomd goes on, at `<dir>/relay.sock`.
+struct Relay {
+    dir: PathBuf,
+    streams: Arc<Mutex<Vec<UnixStream>>>,
+}
+
+impl Relay {
+    fn start(dir: &Path) -> Relay {
+        let relay = Relay {
+            dir: dir.to_owned(),
+            streams: Arc::default(),
+        };
+        relay.mend();
+        relay
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.dir.join("relay.sock")
+    }
+
+    /// Lets connections through, from now on.
+    fn mend(&self) {
+        let listener = UnixListener::bind(self.socket()).unwrap();
+        let loomd = self.dir.join("loomd.sock");
+        let streams = Arc::clone(&self.streams);
+        std::thread::spawn(move || {
+            for client in listener.incoming().map_while(Result::ok) {
+                let Ok(server) = UnixStream::connect(&loomd) else {
+                    continue;
+                };
+                for (from, to) in [(&client, &server), (&server, &client)] {
+                    let mut from = from.try_clone().unwrap();
+                    let mut to = to.try_clone().unwrap();
+                    std::thread::spawn(move || std::io::copy(&mut from, &mut to));
+                }
+                streams.lock().unwrap().extend([client, server]);
+            }
+        });
+    }
+
+    /// Ends every connection, and lets none through until it is mended.
+    fn cut(&self) {
+        std::fs::remove_file(self.socket()).unwrap();
+        for stream in self.streams.lock().unwrap().drain(..) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// A bridge that reaches loomd this way, with `labels`.
+    fn bridge(&self, cwd: &Path, labels: &str) -> Bridge {
+        let socket = self.socket();
+        let vars = [
+            ("LOOM_TEST_PUSH_PACE", PACE),
+            ("LOOM_LABELS", labels),
+            ("LOOM_SOCKET", socket.to_str().unwrap()),
+        ];
+        let mut bridge = Bridge::spawn_with(&self.dir, cwd, &vars);
+        bridge.initialize("2025-06-18");
+        bridge
+    }
+}
+
+const UNREACHED: &str = "Loom could not reach loomd";
+const DOWN: &str = "loomd was not running";
+
+#[test]
+fn mcp_lost_connection_is_made_up_for_with_labels_and_told_of_without() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let relay = Relay::start(dir.path());
+    let mut labelled = relay.bridge(&shop, "colour=green");
+    let mut without = relay.bridge(&shop, "");
+    labelled.ok("tasks_follow", json!({"repo": "acme/shop"}));
+    without.ok("tasks_follow", json!({"repo": "acme/shop"}));
+
+    relay.cut();
+    wait_for_holders(dir.path(), &[], 0);
+    let task = add_shop_task(dir.path(), "Missed by one");
+    relay.mend();
+    let pushed = labelled.pushes(1).remove(0);
+    let held = blocks(&mut labelled, "tasks_list").concat();
+    let told = blocks(&mut without, "tasks_list").concat();
+
+    assert_eq!(pushed["meta"]["id"], task["id"]);
+    assert!(!pushed.to_string().contains(MISSED), "{pushed}");
+    assert!(!held.contains(MISSED), "{held}");
+    assert!(told.contains(UNREACHED), "{told}");
+}
+
+#[test]
+fn mcp_restart_of_loomd_is_told_with_labels_as_the_time_it_was_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut labelled = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+    let mut without = Bridge::start(dir.path(), &shop);
+
+    drop(daemon);
+    let _daemon = Daemon::start(dir.path());
+    let told = [&mut labelled, &mut without].map(|bridge| blocks(bridge, "tasks_list").concat());
+
+    assert!(told[0].contains(DOWN), "{told:?}");
+    assert!(told[0].contains(MISSED), "{told:?}");
+    assert!(!told[0].contains(UNREACHED), "{told:?}");
+    assert!(told[1].contains(UNREACHED), "{told:?}");
+    assert!(!told[1].contains(DOWN), "{told:?}");
+}
+
+#[test]
+fn mcp_goal_check_goes_on_past_a_followed_plan_that_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    goal_plan(dir.path(), "Carts add up", &["Code"]);
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    bridge.ok("tasks_follow", json!({"plan": "a-plan-that-is-gone"}));
+    bridge.ok("tasks_follow", json!({"plan": "cart-fix"}));
+
+    let check = bridge.ok("plan_goal_check", json!({}));
+
+    assert_eq!(check["decision"], "block", "{check}");
+}
+
+#[test]
+fn mcp_tells_what_the_labels_follow_also_when_loomd_restarts_before_it_could() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    left_following_the_repo(dir.path(), &shop);
+    let mut bridge = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+    wait_for_holders(dir.path(), &["colour=green"], 1);
+
+    drop(daemon);
+    let _daemon = Daemon::start(dir.path());
+    wait_for_holders(dir.path(), &["colour=green"], 1);
+    let told = blocks(&mut bridge, "tasks_list").concat();
+    let after = blocks(&mut bridge, "tasks_list");
+
+    assert!(told.contains(FOLLOWING), "{told}");
+    assert_eq!(after, ["[]"]);
+}
+
+#[test]
+fn mcp_lost_connection_is_told_when_another_session_held_the_labels() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let relay = Relay::start(dir.path());
+    let mut away = relay.bridge(&shop, "colour=green");
+    let mut there = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+    there.ok("tasks_follow", json!({"repo": "acme/shop"}));
+
+    relay.cut();
+    wait_for_holders(dir.path(), &["colour=green"], 1);
+    add_shop_task(dir.path(), "Missed by one");
+    relay.mend();
+    let told = blocks(&mut away, "tasks_list").concat();
+
+    assert!(told.contains(UNREACHED), "{told}");
+    away.no_notification();
+}
+
+#[test]
+fn mcp_restart_of_loomd_is_told_whole_when_another_session_was_back_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let _first = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+    let mut late = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+
+    late.signal("STOP");
+    drop(daemon);
+    let _daemon = Daemon::start(dir.path());
+    wait_for_holders(dir.path(), &["colour=green"], 1);
+    late.signal("CONT");
+    let told = blocks(&mut late, "tasks_list").concat();
+
+    assert!(told.contains(UNREACHED), "{told}");
+    assert!(!told.contains(DOWN), "{told}");
+}
+
+#[test]
+fn mcp_lost_connection_is_told_when_other_labels_were_taken_without_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let relay = Relay::start(dir.path());
+    let mut bridge = relay.bridge(&shop, "colour=green");
+
+    relay.cut();
+    wait_for_holders(dir.path(), &[], 0);
+    let taken = bridge.tool("labels_take", json!({"labels": ["colour=red"]}));
+    add_cart_note(dir.path(), &shop);
+    relay.mend();
+    let told = blocks(&mut bridge, "repos_list").concat();
+
+    assert!(taken.is_err(), "{taken:?}");
+    assert!(told.contains(UNREACHED), "{told}");
+    wait_for_holders(dir.path(), &["colour=red"], 1);
+}
+
+#[test]
+fn mcp_lost_connection_is_told_when_the_labels_were_refused_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let till = repo(dir.path(), "till");
+    let relay = Relay::start(dir.path());
+    let mut bridge = relay.bridge(&shop, "");
+    let mut other = Bridge::start(dir.path(), &till);
+    other.ok(
+        "labels_take",
+        json!({"labels": ["colour=green"], "exclusive": true}),
+    );
+
+    let refused = bridge.tool("labels_take", json!({"labels": ["colour=green"]}));
+    other.ok("labels_release", json!({}));
+    relay.cut();
+    add_cart_note(dir.path(), &shop);
+    relay.mend();
+    let told = blocks(&mut bridge, "repos_list").concat();
+
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(told.contains(UNREACHED), "{told}");
+    wait_for_holders(dir.path(), &["colour=green"], 1);
+}
+
+#[test]
+fn mcp_lost_connection_is_not_told_after_other_labels_were_taken_on_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let relay = Relay::start(dir.path());
+    let mut bridge = relay.bridge(&shop, "colour=green");
+    bridge.ok("labels_take", json!({"labels": ["colour=red"]}));
+
+    relay.cut();
+    wait_for_holders(dir.path(), &[], 0);
+    relay.mend();
+    let told = blocks(&mut bridge, "repos_list").concat();
+
+    assert!(!told.contains(UNREACHED), "{told}");
+    wait_for_holders(dir.path(), &["colour=red"], 1);
+}
+
+#[test]
+fn mcp_lost_connection_is_told_to_a_session_whose_claim_follows_a_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let steps = goal_plan(dir.path(), "Carts add up", &["Code"]);
+    let relay = Relay::start(dir.path());
+    let mut bridge = relay.bridge(&shop, "colour=green");
+    bridge.ok("task_claim", json!({"id": steps[0], "confirmed": true}));
+
+    relay.cut();
+    wait_for_holders(dir.path(), &[], 0);
+    relay.mend();
+    let told = blocks(&mut bridge, "repos_list").concat();
+
+    assert!(told.contains(UNREACHED), "{told}");
+}
+
+#[test]
+fn mcp_tells_once_of_changes_that_could_not_be_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    left_following_the_repo(dir.path(), &shop);
+    let mut files = std::fs::read_dir(dir.path().join("vault/follows")).unwrap();
+    let kept = files
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .with_extension("jsonl");
+    std::fs::create_dir(&kept).unwrap();
+    add_shop_task(dir.path(), "Lost");
+    std::fs::remove_dir(&kept).unwrap();
+
+    let mut bridge = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+    let push = bridge.notification()["params"].clone();
+    bridge.no_notification();
+    bridge.close();
+    wait_for_holders(dir.path(), &["colour=green"], 0);
+    let mut next = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+
+    let content = push["content"].as_str().unwrap();
+    assert!(content.contains("1 change"), "{content}");
+    assert!(content.contains("not kept"), "{content}");
+    next.no_notification();
+}
+
+#[test]
+fn mcp_note_pushed_while_the_labels_were_released_is_not_handed_over_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start_labelled(dir.path(), &shop, "colour=green");
+    bridge.ok("tasks_follow", json!({"repo": "acme/shop"}));
+
+    bridge.ok("labels_release", json!({}));
+    let note = add_cart_note(dir.path(), &shop);
+    let live = bridge.pushes(1).remove(0);
+    let task = add_shop_task(dir.path(), "Missed");
+    wait_until_kept(dir.path(), 2);
+    bridge.ok("labels_take", json!({"labels": ["colour=green"]}));
+    let handed = bridge.pushes(1).remove(0);
+
+    assert_eq!(live["meta"]["id"], note["id"]);
+    assert_eq!(handed["meta"]["id"], task["id"]);
+    assert!(handed["content"].as_str().unwrap().contains("1 change"));
+    wait_until_kept(dir.path(), 0);
 }

@@ -365,7 +365,7 @@ fn is_trivia(line: &str) -> bool {
 
 /// Writes to a temp file beside `path` and renames it into place, so a reader never sees a
 /// partial note.
-fn replace_file(path: &Path, contents: &str) -> Result<()> {
+pub(crate) fn replace_file(path: &Path, contents: &str) -> Result<()> {
     stage(path, contents)?.persist(path).map_err(|e| e.error)?;
     Ok(())
 }

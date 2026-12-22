@@ -235,7 +235,9 @@ fn daemon_events_reach_only_subscribers_whose_cwd_is_in_the_worktree() {
     for subscriber in [&mut in_shop, &mut everywhere] {
         let event = subscriber.event();
         assert_eq!(event["method"], "note.added");
-        assert_eq!(event["params"], note);
+        let mut added = note.clone();
+        added["steps"] = json!([]);
+        assert_eq!(event["params"], added);
     }
     in_blog.no_event();
 
@@ -442,4 +444,21 @@ fn daemon_accepts_a_socket_passed_by_systemd() {
     let _ = child.wait();
     assert_eq!(listed, Ok(json!([])));
     assert!(!dir.path().join("unused.sock").exists());
+}
+
+#[test]
+fn daemon_says_to_a_subscriber_when_it_started() {
+    let mut daemon = Daemon::start();
+    let started = |daemon: &Daemon| {
+        let answer = daemon.client().ok("subscribe", json!({}));
+        humantime::parse_rfc3339(answer["started"].as_str().unwrap()).unwrap()
+    };
+
+    let first = started(&daemon);
+    let again = started(&daemon);
+    daemon.restart();
+    let restarted = started(&daemon);
+
+    assert_eq!(first, again);
+    assert!(first < restarted);
 }

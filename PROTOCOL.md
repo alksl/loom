@@ -22,6 +22,8 @@ or `repos.toml`) are loom v2, and the `loom` CLI and `loom mcp` reach them as we
 ├── documents/plans/<slug>/<name>.md  the plan <slug>'s documents
 ├── plans/<slug>.md              plans that are proposed, in progress or completed
 ├── messages/<id>.md             messages that are held, or that a receiver has yet to read
+├── follows/<ulid>.md            what a label set follows
+├── follows/<ulid>.jsonl         what it missed while no session held it
 ├── docs/<slug>.md               docs written by plan.archive
 ├── archive/plans/<slug>.md      archived plans
 ├── archive/tasks/<id>.md        the tasks of archived plans
@@ -33,11 +35,12 @@ or `repos.toml`) are loom v2, and the `loom` CLI and `loom mcp` reach them as we
 └── index.db                     the index, unless --db puts it elsewhere
 ```
 
-loomd creates the directories it writes to, watches all of them, and indexes `notes/`, `tasks/`,
-`plans/`, `messages/`, `archive/tasks/`, `archive/plans/` and `archive/messages/`. It writes `docs/`
-and never reads it back. It never writes `categories.toml` or `repos.toml`, and reads each afresh
-for each request that needs it. A missing `categories.toml` means no categories and the default
-threshold; a missing `repos.toml` means no repos, and any repo name is accepted.
+loomd creates the directories it writes to, watches all of them but `follows/`, and indexes
+`notes/`, `tasks/`, `plans/`, `messages/`, `archive/tasks/`, `archive/plans/` and
+`archive/messages/`. It writes `docs/` and never reads it back. It never writes `categories.toml` or
+`repos.toml`, and reads each afresh for each request that needs it. A missing `categories.toml`
+means no categories and the default threshold; a missing `repos.toml` means no repos, and any repo
+name is accepted.
 
 Every file loomd indexes is YAML front matter between `---` lines, then a markdown body, as a note
 is. A method writes only the fields it changes, and leaves the body and every other field
@@ -298,6 +301,47 @@ Which tax applies to an empty cart?
 
 A file that breaks one of these rules is logged and left alone, as one that does not parse is.
 
+### The follows file
+
+```markdown
+---
+labels: [colour=green]
+worktrees: [/src/shop-feat]
+tasks: [{ plan: cart-fix }, { repo: acme/shop }]
+dirs: [/src/shop]
+free_since: 2026-12-22T10:41:09.512Z
+---
+```
+
+- `labels`, the set it belongs to, of which there is one file.
+- `worktrees`, the git worktrees whose new notes the set is pushed.
+- `tasks`, the task streams, each one of `{needs_triage: true}`, `{category}`, `{plan}` and
+  `{repo}`, a lowercase `<owner>/<name>`.
+- `dirs`, where the sessions ran that held the set since it was last free. The notes of those
+  worktrees are the set's own.
+- `free_since`, when the last session holding the set left, and null while one holds it. loomd
+  sets a null one to the time it starts.
+
+A set gets its file with the first take of it. Beside it, `<ulid>.jsonl` has what the set missed
+while no session held it, a JSON object a line, oldest first:
+
+- `{id, at, content, meta}`, a change that a session with the set would have been pushed, as one
+  line of at most about 300 characters and the push's attributes. Messages are not among them, as
+  they are kept already.
+- `{dropped}`, how many more are gone: loomd keeps the newest 200, and counts one it could not
+  write.
+
+loomd appends to that file without syncing it, so a crash of the machine may lose the last lines. A
+line that does not parse is skipped.
+
+A set nobody has held for 30 days is let go: loomd deletes both files, looking for such sets when it
+starts and every hour. A session that takes the labels later follows nothing, and is not told.
+Archiving a plan ends every set's follow of it, while the follow of a worktree that is gone stays.
+
+loomd reads these files when it starts and does not watch them, so an edit by hand counts from the
+next start and is lost if loomd writes the file before that. One that does not parse is logged and
+left alone.
+
 ### categories.toml
 
 ```toml
@@ -487,7 +531,9 @@ path that gives no name fails with `-32003`. A relative path that is `.` or `..`
 - **`index.rebuild {}`** → `{indexed, skipped}`. Drops the index and reindexes every note, task,
   plan and message file, returning how many it indexed and how many failed to parse. loomd logs
   each skipped file.
-- **`subscribe {cwd?}`** → `null`. Starts sending this connection events: for notes and tasks
+- **`subscribe {cwd?}`** → `{started}`, from when on this loomd has known of every change to the
+  vault, as UTC RFC 3339 to the millisecond. A client that lost its connection tells by it whether
+  loomd ran on. Starts sending this connection events: for notes and tasks
   whose worktree contains `cwd`, or for everything when `cwd` is left out. Subscribing again
   replaces the filter, and the subscription ends with the connection. [Events](#events) says
   which subscribers each event reaches.
@@ -674,15 +720,46 @@ at most 16 labels, each key once, in any order. Anything else fails with `-32602
 **Holder** is `{by, labels, exclusive, since}`: the name the connection gave, its labels as a list
 of `key=value` strings sorted by key, whether it holds the set exclusively, and when it took it.
 
-- **`labels.take {labels, exclusive?, by}`** → Holder. Replaces the set this connection holds, whose
-  own hold is never in the way. `labels` is a list of labels and cannot be empty. It fails with
-  `-32016` while another connection holds the identical set exclusively, and with `exclusive: true`
-  while another holds the identical set at all. A connection that is refused so holds no labels
-  afterwards, whatever it held before; one that sent something invalid keeps what it held. `by` is
-  who the connection says it is, as in `task.claim`.
+- **`labels.take {labels, exclusive?, by, dir?}`** → Holder. Replaces the set this connection holds,
+  whose own hold is never in the way. `labels` is a list of labels and cannot be empty. It fails
+  with `-32016` while another connection holds the identical set exclusively, and with `exclusive:
+  true` while another holds the identical set at all. A connection that is refused so holds no
+  labels afterwards, whatever it held before; one that sent something invalid keeps what it held.
+  `by` is who the connection says it is, as in `task.claim`, and `dir` where its session runs. The
+  answer also has `unkept_until`, as UTC RFC 3339 to the millisecond, when another session held the
+  set after this `by` last did: what the set missed is kept only [from then on](#follows), and it is
+  the present while another still holds it.
 - **`labels.release {}`** → `null`, also when the connection held none.
 - **`labels.list {labels?}`** → [Holder], in the order they took their sets: every connection whose
   set holds all of `labels`, or every one that holds any when `labels` is empty or left out.
+
+### Follows
+
+What a label set follows is kept in [a file](#the-follows-file), so it holds for every session with
+that set, now or later. loomd stores it, and which events are worth telling a session of is the
+client's to decide. While no session holds the set, loomd decides by the rules `loom mcp` has, and
+keeps what a session would have been pushed. That leaves out a push still waiting in the process of
+a session that dies, and an edit made to the vault while loomd is not running.
+
+- **`follow.add {worktrees?, tasks?}`** and **`follow.remove {worktrees?, tasks?}`** →
+  `{labels, worktrees, tasks}`: what the set this connection holds follows after the change, which
+  is on disk by then. `worktrees` are the tops of git worktrees as absolute paths, and `tasks` are
+  streams as in the file. Naming neither fails with `-32602`, and a connection without labels gets
+  `-32017`.
+
+A connection learns what its set follows from `follows.changed`: after each `labels.take` that
+succeeds, before the messages waiting for the set, and whenever a session holding the set changes
+it.
+
+What the set missed follows the messages, in one `follows.missed`. Of the sessions sharing a set the
+first to subscribe and take it gets that, and the next one only if that session loses the set before
+it has said that all of it was pushed. loomd forgets a change when told that, so one whose push a
+crash hides from loomd is sent twice, and none is lost. A client has to remember what it already
+showed, as with messages.
+
+- **`follow.pushed {labels, ids, dropped?}`** → `null`. Says that a client handed its session the
+  missed changes with `ids`, and told it of `dropped` more. `labels` is the set they were kept for,
+  which the connection may hold no longer. Ids that are gone are skipped.
 
 ### Messages
 
@@ -754,42 +831,43 @@ matched again when it is edited. An edit to a message that has receivers is sent
 
 ## Events
 
-Events are JSON-RPC notifications. `message.unread` goes only to the sessions a message is for, and
-the rest of this paragraph is about the others. A note or task event goes to every subscriber whose
-`cwd` is
-inside its worktree, and to every subscriber without a `cwd`. A task without a worktree, and every
-plan event, reaches only the subscribers without a `cwd`. Filtering by category, plan or triage is
-the client's: `loom mcp` subscribes to everything and decides what to push. Beside `method`, each
-has `at`, when loomd sent it, as UTC RFC 3339 to the second.
+Events are JSON-RPC notifications. `message.unread`, `follows.changed` and `follows.missed` go only
+to the sessions they are for, and the rest of this paragraph is about the others. A note or task
+event goes to every subscriber whose `cwd` is inside its worktree, and to every subscriber without a
+`cwd`. A task without a worktree, and every plan event, reaches only the subscribers without a
+`cwd`. Filtering by category, plan or triage is the client's: `loom mcp` subscribes to everything
+and decides what to push. Beside `method`, each has `at`, when loomd sent it, as UTC RFC 3339 to the
+second.
 
-- **`note.added`**, params Note. Sent for `note.add`, and for a note file that appears in the vault
-  from outside loomd. A client following a plan calls `worktree.get` with the note's worktree when
-  this arrives, to see whether an open or doing step of the plan points there; the result lists
-  finished ones too.
+The events a client shows people, all but `note.changed`, say what there is to show, so that it
+needs no further request: loomd may be gone, or the task deleted, by the time an event is read.
+
+- **`note.added`**, params Note plus `steps`, `[{id, title, plan}]`: the open and doing plan steps
+  that point at the note's worktree, for a client that follows their plan. Sent for `note.add`, and
+  for a note file that appears in the vault from outside loomd.
 - **`note.changed`**, params `{id, file, worktree}`, plus `"deleted": true` when the file is gone.
   Sent once for each write loomd makes (reply, set_status, refresh, rm) and for each save or delete
   made outside loomd, such as nvim writing the file. A client showing the note should reload it.
 - **`task.added`**, params Task. Sent for each task `task.add`, `task.upsert`, `plan.add` and
   `plan.expand` create, and for a task file that appears in `tasks/` from outside loomd.
-- **`task.changed`**, params `{id, file, worktree, repo, plan, status, claimed_by, changed}`, where
-  `changed` names the fields that changed, plus `"deleted": true` when the file is gone or
-  `"archived": true` when `plan.archive` moved it (`file` is then the new path); `changed` is `[]`
-  for those two. Every field is still there then, so a client can match a change by `repo` or `plan`
-  without looking up a task that is gone. Sent once for each write loomd makes and for each save or
-  delete made outside loomd. `changed` is `["research"]` when the task's research file changed and
-  the task file did not, and `["document:<name>"]` when another of its documents did: for each write
-  loomd makes to it, and for a save or delete of the file made outside loomd. A session following
-  a plan watches these for its plan's claims and status. A change that only flips a computed field,
-  such as another task's `blocked`, sends no `task.changed`; `task.unblocked` covers a `blocked`
-  that clears.
-- **`task.needs_triage`**, params Task. Sent when a task comes to be open or doing and in need of
-  triage: a new one that needs it, a write that clears its category or lowers its confidence below
-  the threshold, or a reopen of a task that was never triaged. It follows the `task.added` or
-  `task.changed` of the same write. A Claude triager
-  follows this event and answers with `task.set`.
-- **`task.unblocked`**, params `{id, plan, repo, worktree}`. Sent for each open or doing task
-  whose last open blocker just became done or dropped, or was deleted, or was taken out of its
-  `blocked_by` by a write to the task itself, after the `task.changed` of that write.
+- **`task.changed`**, params `changed`, which names the fields that changed, and the task as it now
+  is: a Task without `replies`, `comments`, `needs_triage` and `archived`. A task that is gone is as
+  it last was, with `"deleted": true` when its file was removed or `"archived": true` when
+  `plan.archive` moved it (`file` is then the new path); `changed` is `[]` for those two. Sent once
+  for each write loomd makes and for each save or delete made outside loomd. `changed` is
+  `["research"]` when the task's research file changed and the task file did not, and
+  `["document:<name>"]` when another of its documents did: for each write loomd makes to it, and for
+  a save or delete of the file made outside loomd. A session following a plan watches these for its
+  plan's claims and status. A change that only flips a computed field, such as another task's
+  `blocked`, sends no `task.changed`; `task.unblocked` covers a `blocked` that clears.
+- **`task.needs_triage`**, params Task, plus `"added": true` for a new one. Sent when a task comes
+  to be open or doing and in need of triage: a new one that needs it, a write that clears its
+  category or lowers its confidence below the threshold, or a reopen of a task that was never
+  triaged. It follows the `task.added` or `task.changed` of the same write. A Claude triager follows
+  this event and answers with `task.set`.
+- **`task.unblocked`**, params `{id, title, claimed_by, plan, repo, worktree}`. Sent for each open
+  or doing task whose last open blocker just became done or dropped, or was deleted, or was taken
+  out of its `blocked_by` by a write to the task itself, after the `task.changed` of that write.
 - **`task.requested`**, params Task. Sent for each `task.request`, after the `task.changed` of the
   same write. A session that answers requests follows this event, and clears the request with
   `task.set {request: null}` when it is done.
@@ -799,18 +877,29 @@ has `at`, when loomd sent it, as UTC RFC 3339 to the second.
   the document, and clears the comment with `document.comment_done`.
 - **`plan.commented`**, params Plan plus `comment`, as in `task.commented`. Sent for each comment
   made on a document of a plan, after the `plan.changed` of the same write.
-- **`plan.changed`**, params `{slug, file, status, progress, completable, changed, revision}`, plus
-  `"added": true` for a new plan, `"deleted": true` when the file is gone, or `"archived": true`
-  when it moved to `archive/plans/`, and `by` when the request named one. `changed` names the
-  plan-file fields written, with `"steps"` when a step was added, dropped, deleted or moved,
-  `"research"` or `"document:<name>"` when that document of the plan changed and the plan file did
-  not, `"progress"` when the tree's counts moved, and `"revision"` when the request made a new
-  revision; it is `[]` for an added or deleted plan. `revision` is the plan's revision after the
-  request. Sent once for each request that writes the plan file or one of its documents, or changes
-  its `progress`, after that request's task events, and for each save or delete made outside loomd.
+- **`plan.changed`**, params `{slug, file, status, progress, completable, changed, new_steps,
+  revision}`, plus `"added": true` for a new plan, `"deleted": true` when the file is gone, or
+  `"archived": true` when it moved to `archive/plans/`, and `by` when the request named one.
+  `changed` names the plan-file fields written, with `"steps"` when a step was added, dropped,
+  deleted or moved, `"research"` or `"document:<name>"` when that document of the plan changed and
+  the plan file did not, `"progress"` when the tree's counts moved, and `"revision"` when the
+  request made a new revision; it is `[]` for an added or deleted plan. `new_steps` is `{id, title}`
+  for each step that came to a plan that was there already, new or moved in from elsewhere.
+  `revision` is the plan's revision after the request. Sent once for each request that writes the
+  plan file or one of its documents, or changes its `progress`, after that request's task events,
+  and for each save or delete made outside loomd.
 
 - **`message.unread`**, params Message plus `receiver`, the label set it is for. Sent only to
   subscribed connections that hold that set, whatever their `cwd`, as [Messages](#messages) says.
+
+- **`follows.changed`**, params `{labels, worktrees, tasks}`, as `follow.add` answers. Sent to a
+  subscribed connection that takes the set, and to all holding it after a change, the one that made
+  it included. A connection that held labels and lost them, by a release or a refused take, is sent
+  it with all three empty.
+
+- **`follows.missed`**, params `{labels, dropped, changes}`: the lines of the set's
+  [`<ulid>.jsonl`](#the-follows-file), oldest first, and how many more were dropped. Sent as
+  [Follows](#follows) says, and not when there is nothing.
 
 ## Errors
 
@@ -851,5 +940,5 @@ The error object is `{code, message}`. The message is for people; clients branch
   each one, its title and who holds it.
 - `-32016` labels held: `labels.take` on a set another connection holds, when either wants it
   exclusively. The message names the first holder and says how many more there are.
-- `-32017` not a receiver: this connection holds no labels, or a message it named did not reach the
-  set it holds or was sent by it.
+- `-32017` not a receiver: this connection holds no labels, which messages and follows need, or a
+  message it named did not reach the set it holds or was sent by it.

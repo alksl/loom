@@ -109,12 +109,16 @@ A variable already set keeps its value. `loom init` writes no files and starts n
 | `bin/` | the two binaries' entry points; `bin/loom.rs` is the CLI |
 | `daemon/` | loomd itself: `tasks.rs` and `plans.rs` serve `task.*` and `plan.*` |
 | `daemon/documents.rs` | the named documents of tasks and plans, and `document.*` |
+| `daemon/follows.rs` | what label sets follow, and `follow.*` |
 | `daemon/labels.rs` | which connection holds which labels, and `labels.*` |
 | `daemon/messages.rs` | messages between sessions, and `message.*` |
 | `daemon/watch.rs` | announces files saved outside loomd |
 | `daemon/worktree.rs` | `worktree.get`, from a directory to its tasks and plan steps |
 | `daemon/repo.rs` | what loomd reads from git: a worktree's remote and branch, a repo's worktrees |
 | `client.rs` | the CLI's and `loom mcp`'s socket client; responses and events share a connection |
+| `follow.rs` | what a session follows, and what it is pushed for each event |
+| `follow_set.rs` | the files of what label sets follow |
+| `kept.rs` | the files of what label sets missed while no session held them |
 | `mcp.rs` | `loom mcp` |
 | `push.rs` | how `loom mcp` sends its session a push, the one place that knows the mechanism |
 | `web.rs`, `web/` | `loom web`; its templates are in `loomd/templates/`, htmx in `loomd/assets/` |

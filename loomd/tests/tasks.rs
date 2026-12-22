@@ -2183,10 +2183,11 @@ fn task_events_announce_adds_and_changes_with_the_fields_that_changed() {
         subscriber.no_event();
     }
 
-    client.ok("task.claim", json!({"id": task["id"], "by": "me"}));
-    let changed = json!({"id": task["id"], "file": task["file"], "worktree": shop.worktree(),
-                         "repo": "acme/shop", "plan": null, "status": "doing", "claimed_by": "me",
-                         "changed": ["status", "claimed_by", "claimed_at", "locked"]});
+    let mut changed = client.ok("task.claim", json!({"id": task["id"], "by": "me"}));
+    for left_out in ["replies", "comments", "needs_triage", "archived"] {
+        changed.as_object_mut().unwrap().remove(left_out);
+    }
+    changed["changed"] = json!(["status", "claimed_by", "claimed_at", "locked"]);
     for subscriber in [&mut in_shop, &mut everywhere] {
         let event = subscriber.event();
         assert_eq!(event["method"], "task.changed");
@@ -2205,6 +2206,33 @@ fn task_events_announce_adds_and_changes_with_the_fields_that_changed() {
 }
 
 #[test]
+fn task_changed_says_whether_the_task_is_blocked_and_what_its_body_is() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let blocker = add(&mut client, json!({"title": "First", "category": "ci"}));
+    let task = add(
+        &mut client,
+        json!({"title": "Second", "body": "Why.\n", "category": "ci",
+               "blocked_by": [blocker["id"]]}),
+    );
+    client.ok("subscribe", json!({}));
+
+    client.ok("task.set", json!({"id": task["id"], "priority": "high"}));
+    client.ok(
+        "task.research",
+        json!({"id": task["id"], "author": "me", "body": "Found."}),
+    );
+
+    for changed in ["priority", "research"] {
+        let event = client.event();
+        assert_eq!(event["params"]["changed"], json!([changed]));
+        assert_eq!(event["params"]["blocked"], true);
+        assert_eq!(event["params"]["blocked_by"], json!([blocker["id"]]));
+        assert_eq!(event["params"]["body"], "Why.\n");
+    }
+}
+
+#[test]
 fn task_needs_triage_follows_the_add_or_change_that_caused_it() {
     let daemon = Daemon::start();
     let mut events = daemon.client();
@@ -2215,7 +2243,9 @@ fn task_needs_triage_follows_the_add_or_change_that_caused_it() {
     assert_eq!(events.event()["method"], "task.added");
     let event = events.event();
     assert_eq!(event["method"], "task.needs_triage");
-    assert_eq!(event["params"], task);
+    let mut added = task.clone();
+    added["added"] = json!(true);
+    assert_eq!(event["params"], added);
     events.no_event();
 
     client.ok(
@@ -2230,7 +2260,9 @@ fn task_needs_triage_follows_the_add_or_change_that_caused_it() {
         json!({"id": task["id"], "triage": {"by": "model", "confidence": 0.2}}),
     );
     assert_eq!(events.event()["method"], "task.changed");
-    assert_eq!(events.event()["method"], "task.needs_triage");
+    let event = events.event();
+    assert_eq!(event["method"], "task.needs_triage");
+    assert!(event["params"].get("added").is_none(), "{event}");
     events.no_event();
 
     add(
@@ -2273,6 +2305,7 @@ fn task_watcher_announces_hand_edits_and_locks_a_status_changed_by_hand() {
     assert_eq!(event["method"], "task.changed");
     assert_eq!(event["params"]["deleted"], true);
     assert_eq!(event["params"]["repo"], "ACME/shop");
+    assert_eq!(event["params"]["title"], task["title"]);
     assert_eq!(event["params"]["changed"], json!([]));
     client.no_event();
     assert_eq!(

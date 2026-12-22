@@ -1000,7 +1000,7 @@ fn plan_events_follow_the_task_events_of_the_same_request() {
         params,
         json!({"slug": "ev", "file": plan["file"], "status": "proposed",
                "progress": {"open": 1, "doing": 0, "done": 0, "dropped": 0},
-               "completable": false, "changed": [], "added": true, "revision": 0})
+               "completable": false, "changed": [], "new_steps": [], "added": true, "revision": 0})
     );
     events.no_event();
 
@@ -1088,7 +1088,7 @@ fn plan_step_is_unblocked_when_task_set_drops_its_last_open_blocker() {
 }
 
 #[test]
-fn plan_unblocked_event_names_the_task_its_plan_repo_and_worktree() {
+fn plan_unblocked_event_says_which_task_where_it_belongs_and_who_claims_it() {
     let daemon = Daemon::start();
     let mut client = daemon.client();
     let plan = add_plan(
@@ -1110,7 +1110,8 @@ fn plan_unblocked_event_names_the_task_its_plan_repo_and_worktree() {
     assert_eq!(
         unblocked,
         json!({"jsonrpc": "2.0", "method": "task.unblocked", "at": unblocked["at"],
-               "params": {"id": two, "plan": "deps", "repo": "acme/shop", "worktree": null}})
+               "params": {"id": two, "title": "Two", "claimed_by": null, "plan": "deps",
+                          "repo": "acme/shop", "worktree": null}})
     );
 }
 
@@ -1367,4 +1368,72 @@ fn plan_archive_leaves_two_different_plans_with_one_slug_alone() {
         .map(|f| std::fs::read_to_string(vault.join(f)).unwrap())
         .collect();
     assert_eq!(after, before);
+}
+
+#[test]
+fn plan_note_added_names_the_open_and_doing_steps_at_its_worktree() {
+    let daemon = Daemon::start();
+    let shop = Repo::new("shop");
+    let mut client = daemon.client();
+    let steps = json!([{"title": "One", "worktree": shop.path},
+                       {"title": "Two", "worktree": shop.path},
+                       {"title": "Three", "worktree": shop.path},
+                       {"title": "Elsewhere"}]);
+    let plan = add_plan(&mut client, "cart-fix", steps);
+    let [one, two, three] = [0, 1, 2].map(|i| plan["tree"][i]["id"].clone());
+    client.ok("plan.start", json!({"slug": "cart-fix"}));
+    client.ok("task.claim", json!({"id": two, "by": "me"}));
+    client.ok("task.set", json!({"id": three, "status": "done"}));
+    client.ok(
+        "task.add",
+        json!({"title": "In no plan", "worktree": shop.path}),
+    );
+    client.ok("subscribe", json!({"cwd": shop.path}));
+
+    let anchor = json!({"type": "range", "path": "lib/tax.rb", "start": 1, "end": 1,
+                        "snippet": "TAX = 0.25\n"});
+    client.ok(
+        "note.add",
+        json!({"worktree": shop.path, "anchor": anchor, "body": "Which?\n"}),
+    );
+
+    assert_eq!(
+        client.event()["params"]["steps"],
+        json!([{"id": one, "title": "One", "plan": "cart-fix"},
+               {"id": two, "title": "Two", "plan": "cart-fix"}])
+    );
+}
+
+/// The `new_steps` of the next `plan.changed`.
+fn new_steps(events: &mut Client) -> Value {
+    methods_until_plan_changed(events).1["new_steps"].clone()
+}
+
+#[test]
+fn plan_changed_names_the_steps_added_by_whatever_route() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    add_plan(&mut client, "cart-fix", json!([{"title": "One"}]));
+    let loose = client.ok("task.add", json!({"title": "Loose"}));
+    let mut events = daemon.client();
+    events.ok("subscribe", json!({}));
+
+    let steps = json!([{"title": "Two"}, {"title": "Three"}]);
+    let expanded = client.ok("plan.expand", json!({"slug": "cart-fix", "steps": steps}));
+    let by_expand = new_steps(&mut events);
+    let added = client.ok("task.add", json!({"title": "Four", "plan": "cart-fix"}));
+    let by_add = new_steps(&mut events);
+    client.ok("task.set", json!({"id": loose["id"], "plan": "cart-fix"}));
+    let by_set = new_steps(&mut events);
+    client.ok("task.set", json!({"id": loose["id"], "status": "dropped"}));
+    let by_drop = new_steps(&mut events);
+
+    let tree = &expanded["tree"];
+    assert_eq!(
+        by_expand,
+        json!([{"id": tree[1]["id"], "title": "Two"}, {"id": tree[2]["id"], "title": "Three"}])
+    );
+    assert_eq!(by_add, json!([{"id": added["id"], "title": "Four"}]));
+    assert_eq!(by_set, json!([{"id": loose["id"], "title": "Loose"}]));
+    assert_eq!(by_drop, json!([]));
 }

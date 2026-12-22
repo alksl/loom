@@ -292,8 +292,8 @@ impl State {
     }
 
     /// The set `conn` holds, which is what it receives by.
-    fn receiver(&self, conn: usize) -> Result<&Holder, RpcError> {
-        let none = "this session holds no labels, so no message reaches it";
+    pub(super) fn receiver(&self, conn: usize) -> Result<&Holder, RpcError> {
+        let none = "this session holds no labels, so nothing is sent to it or kept for it";
         self.holder(conn)
             .ok_or_else(|| RpcError::new(NOT_A_RECEIVER, none))
     }

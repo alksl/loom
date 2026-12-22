@@ -398,12 +398,32 @@ local function markdown_highlights(lines)
   return marks
 end
 
---- Renders `plan`, a Plan with `tree` and `replies` as `plan.get` returns it, `opts.width`
---- columns wide with times relative to `opts.now`, a Unix time. `opts.blockers` has the
---- `{title, status}` of blockers outside the tree, by id. Returns `{lines, highlights, steps}`:
---- each highlight a `{row, start_col, end_col, group}` counted from zero, and `steps` the step
---- shown on each line, by line number.
-function M.plan(plan, opts)
+--- Moves `marks`, highlights as `markdown_highlights` gives them, `rows` down.
+local function move_down(marks, rows)
+  for _, mark in ipairs(marks) do
+    mark[1] = mark[1] + rows
+  end
+  return marks
+end
+
+--- Adds the plan's `body`, if it has any text, to `lines` as a section, and returns its highlights
+--- where it landed.
+local function add_overview(lines, body, width)
+  local overview = task_render.text_lines(body)
+  if not overview[1] then
+    return {}
+  end
+  open_section(lines, "Overview", width)
+  local first_row = #lines
+  for _, text in ipairs(overview) do
+    table.insert(lines, { { text } })
+  end
+  return move_down(markdown_highlights(overview), first_row)
+end
+
+--- Adds the steps of `plan` to `lines` as a section, and returns the step on each line, by line
+--- number. `opts` is as `M.plan` takes it.
+local function add_steps_section(lines, plan, opts)
   local tree = plan.tree or {}
   local steps = index(tree)
   local context = {
@@ -411,29 +431,26 @@ function M.plan(plan, opts)
     blockers = opts.blockers or {},
     status_width = status_width(steps),
   }
-  local lines = head_lines(plan, count_ready(plan, tree))
-  local overview = task_render.text_lines(present(plan.body))
-  local overview_row
-  if overview[1] then
-    open_section(lines, "Overview", opts.width)
-    overview_row = #lines
-    for _, text in ipairs(overview) do
-      table.insert(lines, { { text } })
-    end
-  end
   open_section(lines, "Steps", opts.width)
   local steps_by_row = {}
   add_steps(lines, steps_by_row, plan, tree, 0, context)
+  return steps_by_row
+end
+
+--- Renders `plan`, a Plan with `tree` and `replies` as `plan.get` returns it, `opts.width`
+--- columns wide with times relative to `opts.now`, a Unix time. `opts.blockers` has the
+--- `{title, status}` of blockers outside the tree, by id. Returns `{lines, highlights, steps}`:
+--- each highlight a `{row, start_col, end_col, group}` counted from zero, and `steps` the step
+--- shown on each line, by line number.
+function M.plan(plan, opts)
+  local lines = head_lines(plan, count_ready(plan, plan.tree or {}))
+  local overview_highlights = add_overview(lines, present(plan.body), opts.width)
+  local steps_by_row = add_steps_section(lines, plan, opts)
   if plan.replies and plan.replies[1] then
     add_decisions(lines, plan.replies, opts)
   end
   local view = task_render.section(lines)
-  if overview_row then
-    for _, mark in ipairs(markdown_highlights(overview)) do
-      mark[1] = mark[1] + overview_row
-      table.insert(view.highlights, mark)
-    end
-  end
+  vim.list_extend(view.highlights, overview_highlights)
   view.steps = steps_by_row
   return view
 end

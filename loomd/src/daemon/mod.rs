@@ -4,6 +4,7 @@
 //! thread and a writer thread; all state sits behind one lock, which the watcher takes too.
 
 mod documents;
+mod follows;
 mod labels;
 mod messages;
 mod plans;
@@ -41,7 +42,8 @@ pub enum Error {
 }
 
 pub struct Config {
-    /// The vault: the directory holding `notes/`, `tasks/`, `plans/`, `messages/` and `archive/`.
+    /// The vault: the directory holding `notes/`, `tasks/`, `plans/`, `messages/`, `follows/` and
+    /// `archive/`.
     pub vault: PathBuf,
     pub db: PathBuf,
 }
@@ -50,6 +52,7 @@ pub struct Config {
 pub fn serve(listener: UnixListener, config: &Config) -> Result<(), Error> {
     let vault = std::path::absolute(&config.vault)?;
     for dir in watch::DIRS.iter().chain(&[
+        "follows",
         "documents/tasks",
         "documents/plans",
         "archive/tasks",
@@ -63,6 +66,7 @@ pub fn serve(listener: UnixListener, config: &Config) -> Result<(), Error> {
     let shared = Arc::new(Shared(Mutex::new(State {
         index: Index::open(&vault, &config.db)?,
         vault: vault.clone(),
+        started: SystemTime::now(),
         seen: HashMap::new(),
         seen_tasks: HashMap::new(),
         seen_plans: HashMap::new(),
@@ -71,6 +75,7 @@ pub fn serve(listener: UnixListener, config: &Config) -> Result<(), Error> {
         ids: ulid::Generator::new(),
         subscribers: Vec::new(),
         holders: Vec::new(),
+        follows: follows::load(&vault)?,
     })));
     // Watch before syncing, so a save made during the sync is not missed.
     let _watcher = watch::spawn(Arc::clone(&shared), &vault)?;
@@ -81,8 +86,9 @@ pub fn serve(listener: UnixListener, config: &Config) -> Result<(), Error> {
             eprintln!("loomd: skipped {skipped}");
         }
         state.load_seen()?;
+        state.started = SystemTime::now();
         state.finish_archiving()?;
-        state.delete_expired(SystemTime::now());
+        state.sweep(SystemTime::now());
     }
     let sweeping = Arc::clone(&shared);
     std::thread::spawn(move || sweep(&sweeping));
@@ -99,13 +105,13 @@ pub fn serve(listener: UnixListener, config: &Config) -> Result<(), Error> {
     Ok(())
 }
 
-/// How often loomd looks for archived messages to delete.
+/// How often loomd looks for what is kept for 30 days and no longer.
 const SWEEP_EVERY: Duration = Duration::from_secs(60 * 60);
 
 fn sweep(shared: &Shared) {
     loop {
         std::thread::sleep(SWEEP_EVERY);
-        shared.lock().delete_expired(SystemTime::now());
+        shared.lock().sweep(SystemTime::now());
     }
 }
 
@@ -121,6 +127,8 @@ impl Shared {
 
 struct State {
     vault: PathBuf,
+    /// From when on loomd knows of every change to the vault, to the millisecond.
+    started: SystemTime,
     index: Index,
     /// The note each file held when loomd last wrote or announced it. A watcher event for a file
     /// that still parses to the same note is loomd's own write, or a repeat, and stays quiet.
@@ -136,6 +144,16 @@ struct State {
     subscribers: Vec<Subscriber>,
     /// In the order they took their labels, at most one for a connection.
     holders: Vec<labels::Holder>,
+    /// What label sets follow and missed, each set once, as its files have it.
+    follows: Vec<follows::Stored>,
+}
+
+fn next_id(ids: &mut ulid::Generator) -> String {
+    match ids.generate() {
+        Ok(id) => id,
+        Err(overflow) => overflow.commit_overflow_increment(),
+    }
+    .to_string()
 }
 
 struct Subscriber {
@@ -146,9 +164,17 @@ struct Subscriber {
 }
 
 impl State {
+    /// Deletes the archived messages and the free label sets that have expired by `now`.
+    fn sweep(&mut self, now: SystemTime) {
+        self.delete_expired(now);
+        self.let_go_of_expired(now);
+    }
+
     /// Sends an event to every subscriber whose cwd is inside `worktree`, and to every subscriber
     /// without a cwd. An event without a worktree reaches only the latter.
+    /// What it says to a label set that nobody holds is kept.
     fn emit(&mut self, method: &str, worktree: Option<&str>, params: Value) {
+        self.keep_for_absent(method, &params);
         let line = event_line(method, params);
         let worktree = worktree.map(Path::new);
         self.subscribers
@@ -167,9 +193,15 @@ impl State {
         });
     }
 
+    /// Sends `note.added` with the open and doing plan steps that point at the note's worktree.
     fn emit_added(&mut self, note: &Note, file: &Path) {
         let worktree = note.meta.repo.worktree.clone();
-        self.emit("note.added", Some(&worktree), note_json(note, file));
+        let mut params = note_json(note, file);
+        params["steps"] = self.steps_at(Path::new(&worktree)).unwrap_or_else(|e| {
+            eprintln!("loomd: {}: its steps: {}", file.display(), e.message);
+            json!([])
+        });
+        self.emit("note.added", Some(&worktree), params);
     }
 
     fn emit_changed(&mut self, id: &str, file: &Path, worktree: &str, deleted: bool) {
@@ -211,11 +243,7 @@ impl State {
     }
 
     fn next_id(&mut self) -> String {
-        match self.ids.generate() {
-            Ok(id) => id,
-            Err(overflow) => overflow.commit_overflow_increment(),
-        }
-        .to_string()
+        next_id(&mut self.ids)
     }
 
     /// Rewrites the owned fields of `file`, then indexes and announces the result.
@@ -355,6 +383,9 @@ fn call(
         "labels.take" => labels::take(&mut shared.lock(), conn, parse(params)?),
         "labels.release" => Ok(labels::release(&mut shared.lock(), conn)),
         "labels.list" => labels::list(&shared.lock(), parse(params)?),
+        "follow.add" => follows::add(&mut shared.lock(), conn, parse(params)?),
+        "follow.remove" => follows::remove(&mut shared.lock(), conn, parse(params)?),
+        "follow.pushed" => follows::pushed(&mut shared.lock(), parse(params)?),
         "message.get" => messages::get(&shared.lock(), parse(params)?),
         "message.list" => messages::list(&shared.lock(), conn, parse(params)?),
         "message.pushed" => messages::pushed(&mut shared.lock(), parse(params)?),
@@ -636,7 +667,8 @@ fn subscribe(
         cwd: params.cwd.as_deref().map(canonical),
         tx: tx.clone(),
     });
-    Ok(Value::Null)
+    let started = humantime::format_rfc3339_millis(state.started);
+    Ok(json!({"started": started.to_string()}))
 }
 
 fn rebuild(state: &mut State) -> Result<Value, RpcError> {
@@ -660,6 +692,11 @@ fn now() -> String {
     humantime::format_rfc3339_seconds(SystemTime::now()).to_string()
 }
 
+/// As [`now`], for a time that is compared with others.
+fn now_to_the_millisecond() -> String {
+    humantime::format_rfc3339_millis(SystemTime::now()).to_string()
+}
+
 /// `path` with symlinks resolved, so it compares equal to a worktree from git; as given if it
 /// does not exist.
 fn canonical(path: &Path) -> PathBuf {
@@ -668,10 +705,10 @@ fn canonical(path: &Path) -> PathBuf {
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
-const METHOD_NOT_FOUND: i64 = -32601;
+pub(crate) const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 const INTERNAL_ERROR: i64 = -32603;
-const NOT_FOUND: i64 = -32001;
+pub(crate) const NOT_FOUND: i64 = -32001;
 const DUPLICATE_ID: i64 = -32002;
 const GIT_ERROR: i64 = -32003;
 const NOTE_FILE_ERROR: i64 = -32004;
@@ -687,7 +724,7 @@ const ARCHIVED: i64 = -32013;
 const BLOCKED: i64 = -32014;
 const PLAN_REVISED: i64 = -32015;
 pub(crate) const LABELS_HELD: i64 = -32016;
-const NOT_A_RECEIVER: i64 = -32017;
+pub(crate) const NOT_A_RECEIVER: i64 = -32017;
 
 #[derive(Debug)]
 struct RpcError {

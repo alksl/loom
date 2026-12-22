@@ -106,10 +106,10 @@ follows with `notes_follow`, until `notes_unfollow`. Following a plan with `task
 does the same for the worktrees its open and doing steps point at, until `tasks_unfollow {plan}`. A
 claim's `revisions` stream brings no notes. `notes_list {all: true}` lists every worktree's notes.
 
-A note arrives once however many of these reach it, and names every matching step in `step` and
-its plan in `plan`, comma-separated, a note in the session's own worktree included. The bridge asks
-loomd for the steps when the note arrives, so steps added, moved or finished after the follow are
-taken into account.
+A note arrives once however many of these reach it, and names every matching step in `step` and its
+plan in `plan`, comma-separated, a note in the session's own worktree included. The steps are those
+there when the note was added, so ones added, moved or finished after the follow are taken into
+account.
 
 ## Pushed tasks
 
@@ -118,8 +118,8 @@ taken into account.
 - `category`: tasks added or triaged into that category.
 - `needs_triage`: tasks that need triage.
 - `plan`: each change to the plan's steps or documents, comments on those documents, a step becoming
-  unblocked, each new revision of the plan, the plan becoming completable, and the
-  [notes](#pushed-notes) of its steps' worktrees.
+  unblocked, each new revision of the plan with the steps it added, the plan becoming completable,
+  and the [notes](#pushed-notes) of its steps' worktrees.
 - `repo`: the repo's new tasks, requests on its tasks and comments on their documents, changes to
   their status, claim, worktree, category or documents, and a task becoming unblocked. `repo: true`
   is the session's own, a checkout's absolute path is that checkout's, and a name is matched
@@ -131,9 +131,27 @@ the unblocks of its unclaimed steps for the rest of the session; `tasks_follow` 
 `plan_set` and `plan_expand` take the `revision` the session read, and fail naming the current one
 when the plan has moved on since.
 
-An event matching several followed streams is pushed once. The followed set, notes and tasks alike,
-lives in the `loom mcp` process and ends with the session. `tasks_follow` and `notes_follow` cover
+An event matching several followed streams is pushed once. `tasks_follow` and `notes_follow` cover
 what happens after them, and fail, following nothing, when loomd cannot be reached.
+
+## Stored follows
+
+loomd [stores](../PROTOCOL.md#follows) what a session with [labels](#labels) follows for its label
+set. Every session holding the identical set shares those follows, so one's unfollow is for all of
+them, and a later session that takes the set has them from the start. It is told once what they are,
+on its next push or tool result.
+
+While no session holds the set, loomd keeps the newest 200 changes one would have been pushed, the
+notes of the worktrees its last sessions ran in included. The first session to take the set gets
+them after its unread messages, each as a line of about 300 characters with the attributes it would
+have had and `at`, the time it happened. The first of those pushes says how many there are and how
+many older ones were dropped.
+
+The follows of a session without labels, or refused them, live in its `loom mcp` process and end
+with it, as do those made before labels were taken and the `revisions` stream of a claim. Nothing is
+kept for them. A follow's result says whether it was stored.
+
+A set nobody has held for 30 days loses its follows and what it missed.
 
 ## Pushed messages
 
@@ -164,12 +182,18 @@ one. An unfollow does not take back a push already waiting.
 ## When loomd goes away
 
 `loom mcp` reconnects to loomd by itself, trying again after 100 ms and then at growing intervals of
-up to 5 seconds, for as long as the session lasts. Its follows outlive the connection. Changes and
-notes in between are not pushed later, but unread messages are. The session is told once, on its
-next push or its next tool result, from when to when it may have missed changes: as a line before
-the push's id, or as a second text block after the tool's own JSON. News of its [labels](#labels)
-comes the same way. A call in flight when the connection drops fails and is not repeated, since
-loomd may have done it.
+up to 5 seconds, for as long as the session lasts. Its follows outlive the connection.
+
+A session that gets its labels back is pushed what [its set missed](#stored-follows) in between, and
+is told only of the time loomd itself was not running, when an edit to a file goes unnoticed.
+
+Changes and notes that nothing was kept of are not pushed later, though unread messages are, and the
+session is told of the whole time. That is so without labels or refused them, with other labels than
+before the connection was lost, while another session held the same set, and with a follow that is
+not stored, a claim's `revisions` included. Either is told once, on its next push or its next tool
+result: as a line before the push's id, or as a second text block after the tool's own JSON. News of
+its [labels](#labels) comes the same way. A call in flight when the connection drops fails and is
+not repeated, since loomd may have done it.
 
 ## Goals
 
@@ -182,9 +206,10 @@ followed with `tasks_follow {plan}`, read with `plan_get` or waited on with `tas
 ends the engagement, but not a claim's, which lasts the session as its `revisions` stream does. The
 check blocks the stop while one has a step the session holds, a ready step in the session's repo, or
 a step for that repo still open or doing that the session must wait for, and its reason says to
-finish, claim, or call `tasks_wait`. Its reason quotes the goal and names the step. Otherwise, and
-when the hook already blocked on the same steps (`stop_hook_active`), it lets the session stop. A
-session that never touched a plan is never held for it.
+finish, claim, or call `tasks_wait`, or to unfollow the plan when that is all that holds the
+session, which may never have followed it itself. Its reason quotes the goal and names the step.
+Otherwise, and when the hook already blocked on the same steps (`stop_hook_active`), it lets the
+session stop. A session that never touched a plan is never held for it.
 
 The hook needs no channel flag. It leaves `onFailure` unset, so a loomd that is down or slow fails
 the hook and the session stops as usual.

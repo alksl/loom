@@ -8,10 +8,9 @@
 //! is down, tools fail naming the socket, and the bridge goes on trying to reconnect.
 
 use std::borrow::Cow;
-use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -29,11 +28,14 @@ use tokio::signal::unix::{SignalKind, signal};
 
 use crate::anchor;
 use crate::client::{self, Client};
-use crate::daemon::{LABELS_HELD, repo};
+use crate::daemon::{LABELS_HELD, METHOD_NOT_FOUND, NOT_A_RECEIVER, NOT_FOUND, repo};
+use crate::follow::{self, Follows, Reader, Stream, flat, quote};
+use crate::follow_set::FollowSet;
+use crate::kept::Change;
 use crate::labels::{self, Labels};
 use crate::note::Anchor;
 use crate::paths;
-use crate::push::{self, Outbox, Push, Receipt, Sent, Untold};
+use crate::push::{self, Gap, Kept, Outbox, Push, Receipt, Receipted, Restart, Sent, Untold};
 
 /// Serves MCP on stdin and stdout until the client goes away.
 pub fn run(socket: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
@@ -43,22 +45,26 @@ pub fn run(socket: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
     let (pushes, queue) = push::outbox();
     let untold = Untold::default();
     let wanted = labels_asked(&untold);
+    let followed: Arc<Mutex<Follows>> = Arc::default();
     let bridge = Bridge {
         inner: Arc::new(Inner {
             socket: paths::socket(socket).map_err(|e| e.to_string()),
             session: session(&cwd, &place),
             place,
             cwd,
-            followed: Arc::new(Mutex::new(Follows::default())),
             conn: Arc::new(Mutex::new(Conn {
+                held: wanted.as_ref().map(|wanted| wanted.labels.clone()),
                 wanted,
+                followed: Arc::clone(&followed),
                 ..Conn::default()
             })),
+            followed,
             goal_blocked: Mutex::new(None),
             wakes: Arc::default(),
             engaged: Mutex::default(),
             pushes,
             pushed: Arc::default(),
+            known: Arc::default(),
             untold,
         }),
         tool_router: Bridge::tool_router(),
@@ -114,17 +120,30 @@ fn stay_connected(inner: &Inner) {
     }
 }
 
-/// Tells loomd of each message that was pushed, on a thread of its own so that pushes go on while
-/// loomd is away.
+/// Tells loomd of each message and each missed change that was pushed, on a thread of its own so
+/// that pushes go on while loomd is away.
 fn report_pushed(inner: &Inner, receipts: &mpsc::Receiver<Sent>) {
     for sent in receipts {
         let at = humantime::format_rfc3339_seconds(sent.at).to_string();
-        let receipts: Vec<Value> = sent
-            .receipts
-            .iter()
-            .map(|receipt| json!({"id": receipt.id, "labels": receipt.labels, "at": at}))
-            .collect();
-        inner.call_until_answered("message.pushed", json!({"receipts": receipts}));
+        let mut messages = Vec::new();
+        let mut missed: BTreeMap<Vec<String>, (Vec<String>, u64)> = BTreeMap::new();
+        for Receipt { id, labels, what } in sent.receipts {
+            match what {
+                Receipted::Message => messages.push(json!({"id": id, "labels": labels, "at": at})),
+                Receipted::Missed { dropped } => {
+                    let of_set = missed.entry(labels).or_default();
+                    of_set.0.extend(Some(id).filter(|id| !id.is_empty()));
+                    of_set.1 += dropped;
+                }
+            }
+        }
+        if !messages.is_empty() {
+            inner.call_until_answered("message.pushed", json!({"receipts": messages}));
+        }
+        for (labels, (ids, dropped)) in missed {
+            let params = json!({"labels": labels, "ids": ids, "dropped": dropped});
+            inner.call_until_answered("follow.pushed", params);
+        }
     }
 }
 
@@ -159,10 +178,11 @@ impl Wanted {
         Ok(Some(Wanted { labels, exclusive }))
     }
 
-    fn take(&self, client: &Client, by: &str) -> client::Result<Value> {
+    /// Takes the labels as `by`, for a session in `dir`.
+    fn take(&self, client: &Client, by: &str, dir: &Path) -> client::Result<Value> {
         client.call(
             "labels.take",
-            json!({"labels": self.labels, "exclusive": self.exclusive, "by": by}),
+            json!({"labels": self.labels, "exclusive": self.exclusive, "by": by, "dir": dir}),
         )
     }
 }
@@ -195,6 +215,37 @@ fn held_labels(wanted: &Wanted) -> String {
     format!("This session now holds its loom labels: {labels}.")
 }
 
+/// What a session that takes labels is told of what they follow already, or `None` when that is
+/// nothing.
+fn restored_line(set: &FollowSet) -> Option<String> {
+    if set.follows.is_empty() {
+        return None;
+    }
+    let worktrees = set.follows.worktrees.iter();
+    let followed: Vec<String> = worktrees
+        .map(|top| format!("worktree {}", top.display()))
+        .chain(set.follows.tasks.iter().map(Stream::to_string))
+        .collect();
+    Some(format!(
+        "The loom labels this session holds, {}, already follow: {}. It is pushed what happens \
+         there. notes_unfollow and tasks_unfollow end a follow for every session with these \
+         labels.",
+        flat(&set.labels.to_string(), REASON_MAX),
+        flat(&followed.join(", "), REASON_MAX)
+    ))
+}
+
+fn stored_line(set: &FollowSet) -> String {
+    format!(
+        "Stored for the labels this session holds, {}: every session holding them follows the \
+         same, now and later.",
+        flat(&set.labels.to_string(), REASON_MAX)
+    )
+}
+
+const NOT_STORED: &str = "Not stored, since this session holds no labels to store it for: it ends \
+                          with this session's process.";
+
 fn no_labels(reason: &str) -> String {
     format!(
         "This session holds no loom labels: {}. labels_list shows who holds which.",
@@ -204,31 +255,38 @@ fn no_labels(reason: &str) -> String {
 
 /// Goes on trying to take what `conn` wants, until it is held, [`TAKE_FOR`] has passed, or
 /// something newer than `ask` decides what is held.
-fn keep_taking(conn: &Mutex<Conn>, ask: u64, by: &str, untold: &Untold) {
+fn keep_taking(conn: &Mutex<Conn>, ask: u64, (by, dir): (&str, &Path), untold: &Untold) {
     let deadline = Instant::now() + TAKE_FOR;
     loop {
         std::thread::sleep(TAKE_EVERY);
-        let conn = lock(conn);
-        let (Some(link), Some(wanted)) = (conn.open(), &conn.wanted) else {
+        let mut conn = lock(conn);
+        let (Some(link), Some(wanted)) = (conn.open().cloned(), conn.wanted.clone()) else {
             return;
         };
         if conn.asks != ask {
             return;
         }
-        match wanted.take(&link.client, by) {
+        match wanted.take(&link.client, by, dir) {
             Err(client::Error::Rpc { code, .. })
                 if code == LABELS_HELD && Instant::now() < deadline => {}
-            taken => return tell_taken(untold, wanted, taken),
+            taken => return tell_taken(&mut conn, untold, &wanted, taken),
         }
     }
 }
 
-/// Has the session told how a take it did not make itself ended, as far as it has to know. One cut
-/// off by a lost connection is made again with the next.
-fn tell_taken(untold: &Untold, wanted: &Wanted, taken: client::Result<Value>) {
+/// Has the session told how a take it did not make itself ended, as far as it has to know, and of
+/// the gap before it. One cut off by a lost connection is made again with the next.
+fn tell_taken(conn: &mut Conn, untold: &Untold, wanted: &Wanted, taken: client::Result<Value>) {
     match taken {
-        Ok(_) => untold.labels(false, held_labels(wanted)),
-        Err(client::Error::Rpc { message, .. }) => untold.labels(true, no_labels(&message)),
+        Ok(holder) => {
+            conn.tell_gaps(untold, Some(&holder));
+            untold.labels(false, held_labels(wanted));
+        }
+        Err(client::Error::Rpc { message, .. }) => {
+            conn.tell_gaps(untold, None);
+            untold.restored_no_longer();
+            untold.labels(true, no_labels(&message));
+        }
         Err(_) => {}
     }
 }
@@ -309,6 +367,7 @@ struct Inner {
     /// The `by` this session claims tasks as.
     session: String,
     place: Place,
+    /// What the session follows for as long as its process lives, besides what its labels follow.
     followed: Arc<Mutex<Follows>>,
     conn: Arc<Mutex<Conn>>,
     /// The claimed and ready steps `plan_goal_check` last blocked the session on.
@@ -323,6 +382,10 @@ struct Inner {
     /// The messages left in `pushes`, each with the set it reached. loomd sends an unread message
     /// again after every take, and this drops it for as long as the session's process lives.
     pushed: Arc<Mutex<BTreeSet<Receipt>>>,
+    /// The ids of the changes left in `pushes` that the labels had missed, which loomd sends again
+    /// until it hears that they were pushed, and of the notes pushed as they came, which loomd may
+    /// have kept for labels the session did not hold just then.
+    known: Arc<Mutex<BTreeSet<String>>>,
     untold: Untold,
 }
 
@@ -340,6 +403,15 @@ struct Conn {
     link: Option<Link>,
     /// When the connection was lost, or first could not be made, until there is one again.
     lost: Option<SystemTime>,
+    /// When the last connection was made, if there was one.
+    made: Option<SystemTime>,
+    /// The times without a connection that the session is yet to be told of, in the words that fit
+    /// how the take on the new one ends, each with the labels held before it.
+    gaps: Vec<(Gap, Option<Labels>)>,
+    /// The labels held on the last connection that got as far, or at first those asked for.
+    held: Option<Labels>,
+    /// What the process follows by itself, of which loomd keeps nothing.
+    followed: Arc<Mutex<Follows>>,
     /// The labels the session last asked for, which each new connection takes.
     wanted: Option<Wanted>,
     /// Counts what decides which labels are held, so that trying for an earlier set ends.
@@ -351,37 +423,17 @@ impl Conn {
         self.link.as_ref().filter(|link| !link.client.is_closed())
     }
 
-    /// Has the session told of changes since `from`: at once when connected again, else as part of
-    /// the gap that is still open.
-    fn miss_since(&mut self, from: SystemTime, untold: &Untold) {
-        if self.open().is_some() {
-            untold.missed(from, SystemTime::now());
-        } else {
-            self.lost = Some(self.lost.map_or(from, |lost| lost.min(from)));
-        }
-    }
-}
-
-/// What the bridge asks loomd while it handles an event.
-struct Lookups {
-    /// Weak, so a connection loomd has dropped is not kept open by its own reader.
-    client: Weak<Client>,
-    /// Whether one failed because the connection was gone.
-    failed: Cell<bool>,
-}
-
-impl Lookups {
-    /// loomd's answer, or `None` when it has none to give, as for a task that is gone, or cannot be
-    /// reached, which sets `failed`.
-    fn call(&self, method: &str, params: Value) -> Option<Value> {
-        let client = self.client.upgrade();
-        match client.map(|client| client.call(method, params)) {
-            Some(Ok(answer)) => Some(answer),
-            Some(Err(client::Error::Rpc { .. })) => None,
-            Some(Err(_)) | None => {
-                self.failed.set(true);
-                None
-            }
+    /// Has the session told of its gaps, now that its labels are `taken`, or that it holds none.
+    /// loomd kept what it missed only for labels it held before the gap too.
+    fn tell_gaps(&mut self, untold: &Untold, taken: Option<&Value>) {
+        self.held = taken.and_then(|holder| serde_json::from_value(holder["labels"].clone()).ok());
+        let kept = match taken {
+            Some(holder) if lock(&self.followed).is_empty() => kept(holder),
+            _ => Kept::Nothing,
+        };
+        for (gap, held) in self.gaps.drain(..) {
+            let is_same = held.is_some() && held == self.held;
+            untold.gap(gap, if is_same { kept } else { Kept::Nothing });
         }
     }
 }
@@ -391,6 +443,16 @@ impl Lookups {
 struct Link {
     client: Arc<Client>,
     handled: Arc<Handled>,
+    /// The labels held on this connection and what they follow, as of the last event handled.
+    stored: Arc<Mutex<Option<FollowSet>>>,
+}
+
+impl Link {
+    /// Waits until the bridge has handled every event from before loomd's last answer, and says
+    /// whether it did in time.
+    fn settled(&self) -> bool {
+        self.handled.reached(self.client.queued(), FOLLOW_WAIT)
+    }
 }
 
 /// How many of a connection's events the bridge has handled.
@@ -418,60 +480,6 @@ impl Handled {
 /// How long a follow waits for the events from before it to be handled.
 const FOLLOW_WAIT: Duration = Duration::from_secs(5);
 
-/// What the session is pushed besides its own worktree's new notes.
-#[derive(Default)]
-struct Follows {
-    /// The worktree tops, besides the cwd's, whose new notes this session is pushed.
-    worktrees: BTreeSet<PathBuf>,
-    tasks: BTreeSet<Stream>,
-}
-
-/// A task stream `tasks_follow` subscribes to.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum Stream {
-    NeedsTriage,
-    Category(String),
-    Plan(String),
-    /// A repo's name, lowercased since a remote's URL can hold capitals and matching ignores case.
-    Repo(String),
-    /// A plan's revisions and its steps' unblocks, followed from claiming one of its steps.
-    Revisions(String),
-}
-
-impl Stream {
-    fn repo(repo: &str) -> Stream {
-        Stream::Repo(repo.to_ascii_lowercase())
-    }
-
-    fn json(&self) -> Value {
-        match self {
-            Stream::NeedsTriage => json!({"needs_triage": true}),
-            Stream::Category(category) => json!({"category": category}),
-            Stream::Plan(plan) => json!({"plan": plan}),
-            Stream::Repo(repo) => json!({"repo": repo}),
-            Stream::Revisions(plan) => json!({"revisions": plan}),
-        }
-    }
-}
-
-impl Follows {
-    fn tasks_json(&self) -> Value {
-        Value::Array(self.tasks.iter().map(Stream::json).collect())
-    }
-
-    /// The slugs of the plans followed by name. A claim follows only a plan's revisions, and does
-    /// not count.
-    fn plans(&self) -> BTreeSet<String> {
-        self.tasks
-            .iter()
-            .filter_map(|stream| match stream {
-                Stream::Plan(plan) => Some(plan.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-}
-
 impl Inner {
     /// The open connection to loomd, subscribed to every note, connecting if there is none. A new
     /// one takes the labels the session wants.
@@ -490,11 +498,19 @@ impl Inner {
         if let Some(closed) = conn.link.take().and_then(|link| link.client.closed_at()) {
             conn.lost.get_or_insert(closed);
         }
-        let link = self.connect().inspect_err(|_| {
+        let (link, started) = self.connect().inspect_err(|_| {
             conn.lost.get_or_insert_with(SystemTime::now);
         })?;
-        if let Some(lost) = conn.lost.take() {
-            self.untold.missed(lost, SystemTime::now());
+        let to = SystemTime::now();
+        let made = conn.made.replace(to);
+        if let Some(from) = conn.lost.take() {
+            let restart = match started {
+                None => Restart::Unknown,
+                Some(started) if started > made.unwrap_or(from) => Restart::At(started),
+                Some(_) => Restart::No,
+            };
+            let held = conn.held.clone();
+            conn.gaps.push((Gap { from, to, restart }, held));
         }
         self.forward(&link);
         conn.link = Some(link.clone());
@@ -507,14 +523,19 @@ impl Inner {
     /// session holds them. A failure is told, and leaves the connection in use.
     fn take_wanted(&self, conn: &mut Conn, link: &Link) {
         conn.asks += 1;
-        let Some(wanted) = &conn.wanted else { return };
-        match wanted.take(&link.client, &self.session) {
+        let Some(wanted) = conn.wanted.clone() else {
+            conn.tell_gaps(&self.untold, None);
+            return;
+        };
+        match wanted.take(&link.client, &self.session, &self.cwd) {
             Err(client::Error::Rpc { code, .. }) if code == LABELS_HELD => {
-                let (by, untold) = (self.session.clone(), self.untold.clone());
+                conn.held = None;
+                let (by, dir) = (self.session.clone(), self.cwd.clone());
+                let untold = self.untold.clone();
                 let (conn, ask) = (Arc::clone(&self.conn), conn.asks);
-                std::thread::spawn(move || keep_taking(&conn, ask, &by, &untold));
+                std::thread::spawn(move || keep_taking(&conn, ask, (&by, &dir), &untold));
             }
-            taken => tell_taken(&self.untold, wanted, taken),
+            taken => tell_taken(conn, &self.untold, &wanted, taken),
         }
     }
 
@@ -529,6 +550,10 @@ impl Inner {
             Ok(_) => held_labels(&wanted),
             Err(reason) => reason.clone(),
         };
+        // Without a connection the labels are still to be taken.
+        if conn.open().is_some() {
+            conn.tell_gaps(&self.untold, taken.as_ref().ok());
+        }
         self.untold.labels_called(call, taken.is_err(), line);
         taken
     }
@@ -538,7 +563,8 @@ impl Inner {
             Some(link) => Ok(link),
             None => self.reconnect(conn),
         };
-        let unreachable = match link.map(|link| wanted.take(&link.client, &self.session)) {
+        let unreachable = match link.map(|link| wanted.take(&link.client, &self.session, &self.cwd))
+        {
             Ok(Ok(holder)) => return Ok(holder),
             Ok(Err(client::Error::Rpc { message, .. })) => {
                 let freed = "Any it held before the take are freed.";
@@ -558,6 +584,7 @@ impl Inner {
         let mut conn = lock(&self.conn);
         conn.asks += 1;
         conn.wanted = None;
+        conn.tell_gaps(&self.untold, None);
         let released = conn
             .open()
             .map(|link| link.client.call("labels.release", json!({})));
@@ -569,17 +596,22 @@ impl Inner {
         }
     }
 
-    /// A new connection to loomd, subscribed to every event.
-    fn connect(&self) -> Result<Link, String> {
+    /// A new connection to loomd, subscribed to every event, and when loomd started, unless it is
+    /// too old to say.
+    fn connect(&self) -> Result<(Link, Option<SystemTime>), String> {
         let socket = self.socket.as_ref().map_err(Clone::clone)?;
         let client = Arc::new(Client::connect(socket).map_err(|e| e.to_string())?);
-        client
+        let answer = client
             .call("subscribe", json!({}))
             .map_err(|e| e.to_string())?;
-        Ok(Link {
+        let started = answer["started"].as_str();
+        let started = started.and_then(|at| humantime::parse_rfc3339(at).ok());
+        let link = Link {
             client,
             handled: Arc::default(),
-        })
+            stored: Arc::default(),
+        };
+        Ok((link, started))
     }
 
     /// Waits until there is no open connection to loomd. Holds no lock while it waits.
@@ -619,42 +651,100 @@ impl Inner {
         }
     }
 
-    /// Records a follow once loomd has answered and every event from before that is handled, so
-    /// the follow covers only what happens after it. Fails, recording nothing, when loomd cannot
-    /// be reached.
-    fn follow(&self, record: impl FnOnce(&mut Follows) -> Value) -> Result<Value, String> {
+    /// Follows `more` and returns all that is followed now, with whether it is stored: for the
+    /// labels the session holds, or without any in this process. It covers only what happens
+    /// after it, so loomd has to have answered and every event from before that to be handled.
+    /// Fails, following nothing, when loomd cannot be reached.
+    fn follow(&self, more: Follows) -> Result<(Follows, String), String> {
         let link = self.link()?;
+        if let Some(set) = self.change_stored(&link, "follow.add", &more)? {
+            let line = stored_line(&set);
+            return Ok((self.with_own(set.follows), line));
+        }
         link.client
             .call("subscribe", json!({}))
             .map_err(|e| e.to_string())?;
-        if !link.handled.reached(link.client.queued(), FOLLOW_WAIT) {
+        if !link.settled() {
             return Err("Not followed: loomd is slow to answer. Try again.".to_owned());
         }
-        Ok(record(&mut lock(&self.followed)))
+        lock(&self.followed).add(more);
+        Ok((self.with_own(Follows::default()), NOT_STORED.to_owned()))
+    }
+
+    /// Ends the follow of `less`, for every session with the labels this one holds, and returns
+    /// all that is followed now. Only a session that wants labels needs loomd for it.
+    fn unfollow(&self, less: &Follows) -> Result<Follows, String> {
+        let mut stored = Follows::default();
+        if self.wants_labels() {
+            let link = self.link()?;
+            let left = self.change_stored(&link, "follow.remove", less)?;
+            stored = left.map(|set| set.follows).unwrap_or_default();
+        }
+        lock(&self.followed).remove(less);
+        Ok(self.with_own(stored))
+    }
+
+    /// Has loomd make a change to what the labels held on `link` follow, and returns the result, or
+    /// `None` when there are none or loomd is too old to store it.
+    fn change_stored(
+        &self,
+        link: &Link,
+        method: &str,
+        change: &Follows,
+    ) -> Result<Option<FollowSet>, String> {
+        if !self.wants_labels() {
+            return Ok(None);
+        }
+        match link.client.call(method, json!(change)) {
+            Ok(set) => serde_json::from_value(set).map_err(|e| e.to_string()),
+            Err(client::Error::Rpc { code, .. })
+                if code == NOT_A_RECEIVER || code == METHOD_NOT_FOUND =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn wants_labels(&self) -> bool {
+        lock(&self.conn).wanted.is_some()
+    }
+
+    /// `stored` and what this process follows by itself.
+    fn with_own(&self, mut stored: Follows) -> Follows {
+        stored.add(lock(&self.followed).clone());
+        stored
+    }
+
+    /// All the session follows, by itself and through the labels it holds.
+    fn followed(&self) -> Follows {
+        let link = lock(&self.conn).link.clone();
+        let stored = link.and_then(|link| {
+            link.settled();
+            lock(&link.stored).clone()
+        });
+        self.with_own(stored.map(|set| set.follows).unwrap_or_default())
     }
 
     /// Turns `link`'s events into pushes: new notes in the cwd's worktree, a followed one or a
-    /// followed plan's, events in a followed task stream, and messages not pushed before.
+    /// followed plan's, events in a followed task stream, and messages not pushed before. Keeps up
+    /// with what the labels held on it follow.
     fn forward(&self, link: &Link) {
         let Some(events) = link.client.events() else {
             return;
         };
         let pushes = self.pushes.clone();
         let messages_pushed = Arc::clone(&self.pushed);
+        let known = Arc::clone(&self.known);
+        let client = Arc::downgrade(&link.client);
         let cwd = self.cwd.clone();
         let followed = Arc::clone(&self.followed);
         let session = self.session.clone();
         let wakes = Arc::clone(&self.wakes);
-        let conn = Arc::clone(&self.conn);
-        let untold = self.untold.clone();
-        let loomd = Lookups {
-            client: Arc::downgrade(&link.client),
-            failed: Cell::new(false),
-        };
         let handled = Arc::clone(&link.handled);
+        let stored = Arc::clone(&link.stored);
+        let untold = self.untold.clone();
         std::thread::spawn(move || {
-            // The task the previous event pushed as added, whose own needs_triage follows it.
-            let mut announced: Option<Value> = None;
             for event in events {
                 let at = Instant::now();
                 *lock(&wakes.0) += 1;
@@ -668,27 +758,49 @@ impl Inner {
                     handled.one_more();
                     continue;
                 }
-                let previous = announced.take();
-                let pushed = match event["method"].as_str() {
-                    Some("note.added") => note_push(&event["params"], &cwd, &followed, &loomd)
-                        .into_iter()
-                        .collect(),
-                    Some("plan.changed") => plan_pushes(&event["params"], &followed, &session),
-                    Some("plan.commented") => plan_commented_push(&event["params"], &followed)
-                        .into_iter()
-                        .collect(),
-                    _ => task_push(&event, &followed, &loomd, previous.as_ref())
-                        .into_iter()
-                        .collect::<Vec<_>>(),
+                if event["method"] == "follows.changed" {
+                    let set = labels_follow(&event["params"]);
+                    match &set {
+                        Some(set) => untold.restored(set.labels.to_string(), restored_line(set)),
+                        None => untold.restored_no_longer(),
+                    }
+                    *lock(&stored) = set;
+                    handled.one_more();
+                    continue;
+                }
+                if event["method"] == "follows.missed" {
+                    let params = &event["params"];
+                    let missed = missed(params, &mut lock(&known));
+                    for (push, receipt) in missed.pushes {
+                        pushes.leave_for_receipt(at, push, receipt);
+                    }
+                    if !missed.seen.is_empty()
+                        && let Some(client) = client.upgrade()
+                    {
+                        let seen = json!({"labels": params["labels"], "ids": missed.seen});
+                        // Should this fail, loomd sends them again, and they are seen again.
+                        let _ = client.call("follow.pushed", seen);
+                    }
+                    handled.one_more();
+                    continue;
+                }
+                let mut follows = lock(&followed).clone();
+                if let Some(set) = &*lock(&stored) {
+                    follows.add(set.follows.clone());
+                }
+                let reader = Reader {
+                    follows: &follows,
+                    dirs: std::slice::from_ref(&cwd),
+                    session: Some(&session),
                 };
-                if !pushed.is_empty() && event["method"] == "task.added" {
-                    announced = Some(event["params"]["id"].clone());
-                }
-                // Before the push goes, so one sent incomplete says so itself where it can.
-                if loomd.failed.take() {
-                    lock(&conn).miss_since(sent_at(&event), &untold);
-                }
+                let method = event["method"].as_str().unwrap_or_default();
+                let pushed = follow::pushes(method, &event["params"], &reader);
                 for pushed in pushed {
+                    if method == "note.added"
+                        && let Some(id) = event["params"]["id"].as_str()
+                    {
+                        lock(&known).insert(id.to_owned());
+                    }
                     pushes.leave(at, pushed);
                 }
                 handled.one_more();
@@ -719,21 +831,130 @@ impl Inner {
     }
 }
 
-/// When loomd sent `event`, or now for one that does not say.
-fn sent_at(event: &Value) -> SystemTime {
-    let at = event["at"].as_str().unwrap_or_default();
-    humantime::parse_rfc3339(at).unwrap_or_else(|_| SystemTime::now())
+/// The labels a `follows.changed` is about and what they follow, or `None` when the session no
+/// longer holds any.
+fn labels_follow(params: &Value) -> Option<FollowSet> {
+    let set: FollowSet = serde_json::from_value(params.clone()).ok()?;
+    (!set.labels.is_empty()).then_some(set)
+}
+
+/// How much loomd kept, by its answer to a take, of what the labels missed since this session held
+/// them.
+fn kept(holder: &Value) -> Kept {
+    match holder["unkept_until"]
+        .as_str()
+        .map(humantime::parse_rfc3339)
+    {
+        None => Kept::All,
+        Some(Ok(until)) => Kept::From(until),
+        Some(Err(_)) => Kept::Nothing,
+    }
 }
 
 fn receipt(message: &Value) -> Receipt {
-    let labels = message["receiver"].as_array().into_iter().flatten();
     Receipt {
         id: message["id"].as_str().unwrap_or_default().to_owned(),
-        labels: labels
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect(),
+        labels: strings(&message["receiver"]),
+        what: Receipted::Message,
     }
+}
+
+fn strings(list: &Value) -> Vec<String> {
+    let strings = list.as_array().into_iter().flatten();
+    strings
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// What to do with a `follows.missed`.
+#[derive(Default)]
+struct Missed {
+    pushes: Vec<(Push, Receipt)>,
+    /// The changes to notes that were pushed as they came, which loomd can forget at once.
+    seen: Vec<String>,
+}
+
+/// The pushes for a `follows.missed`, one for each change that is not `known` yet, with their
+/// receipts. The first also says how many there are and how many more were dropped, and stands
+/// alone when all were.
+fn missed(params: &Value, known: &mut BTreeSet<String>) -> Missed {
+    let labels = strings(&params["labels"]);
+    let mut dropped = params["dropped"].as_u64().unwrap_or_default();
+    let mut missed = Missed::default();
+    let mut changes: Vec<Change> = Vec::new();
+    let mut is_queued = false;
+    for change in params["changes"].as_array().into_iter().flatten() {
+        let Ok(change) = serde_json::from_value::<Change>(change.clone()) else {
+            continue;
+        };
+        let is_note = change.meta["kind"].is_null();
+        if is_note
+            && change.meta["id"]
+                .as_str()
+                .is_some_and(|id| known.contains(id))
+        {
+            missed.seen.push(change.id);
+        } else if known.insert(change.id.clone()) {
+            changes.push(change);
+        } else {
+            is_queued = true;
+        }
+    }
+    let receipt = |id, dropped| Receipt {
+        id,
+        labels: labels.clone(),
+        what: Receipted::Missed { dropped },
+    };
+    if changes.is_empty() && dropped > 0 && !is_queued {
+        let content = all_dropped(&labels, dropped);
+        let meta = json!({"kind": "missed", "dropped": dropped.to_string()});
+        let push = Push { content, meta };
+        missed.pushes.push((push, receipt(String::new(), dropped)));
+    }
+    let mut opening = missed_opening(&labels, &changes, dropped);
+    for change in changes {
+        let mut meta = change.meta;
+        meta["at"] = json!(change.at);
+        let content = std::mem::take(&mut opening) + &change.content;
+        let receipt = receipt(change.id, std::mem::take(&mut dropped));
+        missed.pushes.push((Push { content, meta }, receipt));
+    }
+    missed
+}
+
+fn all_dropped(labels: &[String], dropped: u64) -> String {
+    let what = match dropped {
+        1 => "1 change to what they follow was".to_owned(),
+        count => format!("{count} changes to what they follow were"),
+    };
+    format!(
+        "While no session held the loom labels {}, {what} not kept: look with tasks_list, \
+         plan_get and notes_list.\n",
+        flat(&labels.join(" "), REASON_MAX)
+    )
+}
+
+/// The line ahead of the first of `changes`, which nobody holding `labels` was there for.
+fn missed_opening(labels: &[String], changes: &[Change], dropped: u64) -> String {
+    let (Some(first), Some(last)) = (changes.first(), changes.last()) else {
+        return String::new();
+    };
+    let kept = match changes.len() {
+        1 => "1 change to what they follow was".to_owned(),
+        count => format!("{count} changes to what they follow were"),
+    };
+    let mut opening = format!(
+        "While no session held the loom labels {}, {kept} kept, from {} to {}, oldest first.",
+        flat(&labels.join(" "), REASON_MAX),
+        first.at,
+        last.at
+    );
+    if dropped > 0 {
+        opening +=
+            &format!(" {dropped} older dropped: look with tasks_list, plan_get and notes_list.");
+    }
+    opening + "\n\n"
 }
 
 /// The most characters of a name, a label set or an id in the lines ahead of a message.
@@ -797,439 +1018,6 @@ fn reference_line(reference: &Value) -> String {
     }
     let name = reference["id"].as_str().or(reference["slug"].as_str());
     format!("{kind} {}", flat(name.unwrap_or_default(), HEADER_MAX))
-}
-
-/// The one push for a new note, when it is in the cwd's worktree, a followed one, or one that an
-/// open or doing step of a followed plan points at. It names every such step.
-fn note_push(note: &Value, cwd: &Path, followed: &Mutex<Follows>, loomd: &Lookups) -> Option<Push> {
-    let worktree = Path::new(note["repo"]["worktree"].as_str().unwrap_or_default());
-    let (follows_worktree, plans) = {
-        let followed = lock(followed);
-        (followed.worktrees.contains(worktree), followed.plans())
-    };
-    let steps = steps_at(worktree, &plans, loomd);
-    if cwd.starts_with(worktree) {
-        Some(noted_push(note, None, &steps))
-    } else if follows_worktree || !steps.is_empty() {
-        Some(noted_push(note, Some(worktree), &steps))
-    } else {
-        None
-    }
-}
-
-/// The open and doing steps of `plans` that point at `worktree`, as loomd has them now. None when
-/// loomd cannot say.
-fn steps_at(worktree: &Path, plans: &BTreeSet<String>, loomd: &Lookups) -> Vec<Value> {
-    if plans.is_empty() {
-        return vec![];
-    }
-    let found = loomd
-        .call("worktree.get", json!({"worktree": worktree}))
-        .unwrap_or_default();
-    found["tasks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|task| {
-            task["plan"]
-                .as_str()
-                .is_some_and(|plan| plans.contains(plan))
-        })
-        .filter(|task| matches!(task["status"].as_str(), Some("open" | "doing")))
-        .cloned()
-        .collect()
-}
-
-/// The push for a task or plan event in a stream the session follows: a task that needs triage, a
-/// task added or triaged into a followed category, a task added to a followed repo, a change to its
-/// claim or documents or a request on it, a change to a step of a followed plan, or a task becoming
-/// unblocked. An event matching several streams is pushed once, and a task's needs_triage is not
-/// pushed right after its `announced` add.
-fn task_push(
-    event: &Value,
-    followed: &Mutex<Follows>,
-    loomd: &Lookups,
-    announced: Option<&Value>,
-) -> Option<Push> {
-    let params = &event["params"];
-    let follows = |stream: Stream| lock(followed).tasks.contains(&stream);
-    let get = |id: &Value| loomd.call("task.get", json!({"id": id}));
-    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
-    match event["method"].as_str()? {
-        "task.needs_triage" if follows(Stream::NeedsTriage) && announced != Some(&params["id"]) => {
-            let content = format!(
-                "Task {} needs triage: {}",
-                text(&params["id"]),
-                describe(params)
-            );
-            let meta = json!({"kind": "task", "event": "needs_triage", "id": params["id"]});
-            Some(Push { content, meta })
-        }
-        "task.added" => {
-            if let Some(repo) = params["repo"].as_str()
-                && follows(Stream::repo(repo))
-            {
-                let mut meta = json!({"kind": "task", "event": "added", "id": params["id"],
-                                      "repo": repo});
-                if let Some(category) = params["category"].as_str() {
-                    meta["category"] = json!(category);
-                }
-                let mut heading = format!("New task {} in {repo}", text(&params["id"]));
-                if params["needs_triage"] == true {
-                    meta["needs_triage"] = json!("true");
-                    heading += ", which needs triage";
-                }
-                return Some(Push {
-                    content: format!("{heading}: {}", describe(params)),
-                    meta,
-                });
-            }
-            let category = params["category"].as_str()?;
-            if !follows(Stream::Category(category.to_owned())) {
-                return None;
-            }
-            let content = format!(
-                "New task {} in category {category}: {}",
-                text(&params["id"]),
-                describe(params)
-            );
-            let meta = json!({"kind": "task", "event": "added", "id": params["id"],
-                              "category": category});
-            Some(Push { content, meta })
-        }
-        "task.requested" => {
-            let repo = params["repo"].as_str()?;
-            follows(Stream::repo(repo)).then(|| requested_push(params, repo))
-        }
-        "task.commented" => {
-            let repo = params["repo"].as_str()?;
-            let id = text(&params["id"]);
-            follows(Stream::repo(repo)).then(|| {
-                commented_push(
-                    params,
-                    format!("Task {id} in {repo}"),
-                    json!({"kind": "task", "id": id, "repo": repo}),
-                )
-            })
-        }
-        "task.changed" => {
-            let changed: Vec<&str> = params["changed"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
-            let gone = params["deleted"] == true || params["archived"] == true;
-            let id = text(&params["id"]);
-            if let Some(plan) = params["plan"].as_str()
-                && follows(Stream::Plan(plan.to_owned()))
-                && (gone || !changed.is_empty())
-            {
-                return Some(change_push(
-                    params,
-                    format!("Step {id} of plan {plan}"),
-                    &changed,
-                    get(&params["id"]).as_ref(),
-                    json!({"plan": plan}),
-                ));
-            }
-            let heard = ["status", "claimed_by", "worktree", "category"]
-                .iter()
-                .any(|field| changed.contains(field))
-                || changed.iter().any(|field| document(field).is_some());
-            if let Some(repo) = params["repo"].as_str()
-                && follows(Stream::repo(repo))
-                && (gone || heard)
-            {
-                let task = get(&params["id"]);
-                let mut meta = json!({"repo": repo});
-                if changed.contains(&"category")
-                    && let Some(category) = task.as_ref().and_then(|t| t["category"].as_str())
-                {
-                    meta["category"] = json!(category);
-                }
-                return Some(change_push(
-                    params,
-                    format!("Task {id} in {repo}"),
-                    &changed,
-                    task.as_ref(),
-                    meta,
-                ));
-            }
-            if !changed.contains(&"category") {
-                return None;
-            }
-            let task = get(&params["id"])?;
-            let category = task["category"].as_str()?;
-            if !follows(Stream::Category(category.to_owned())) {
-                return None;
-            }
-            let content = format!(
-                "Task {} was triaged into category {category}: {}",
-                text(&task["id"]),
-                describe(&task)
-            );
-            let meta = json!({"kind": "task", "event": "changed", "id": task["id"],
-                              "category": category});
-            Some(Push { content, meta })
-        }
-        "task.unblocked" => {
-            let id = text(&params["id"]);
-            let task = get(&params["id"]);
-            // A claim follows only the revisions stream, which offers just the steps left to take.
-            let unclaimed = task.as_ref().is_none_or(|t| t["claimed_by"].is_null());
-            let (what, meta) = if let Some(plan) = params["plan"].as_str()
-                && (follows(Stream::Plan(plan.to_owned()))
-                    || (unclaimed && follows(Stream::Revisions(plan.to_owned()))))
-            {
-                (format!("Step {id} of plan {plan}"), json!({"plan": plan}))
-            } else {
-                let repo = params["repo"].as_str()?;
-                if !follows(Stream::repo(repo)) {
-                    return None;
-                }
-                (format!("Task {id} in {repo}"), json!({"repo": repo}))
-            };
-            Some(unblocked_push(&id, what, task.as_ref(), meta))
-        }
-        _ => None,
-    }
-}
-
-/// The pushes for a `plan.changed` of a plan whose stream or revisions are followed: its new
-/// revision, unless this `session` made it, and, on the plan stream only, a change to one of its
-/// documents and its becoming completable.
-fn plan_pushes(params: &Value, followed: &Mutex<Follows>, session: &str) -> Vec<Push> {
-    let Some(slug) = params["slug"].as_str() else {
-        return vec![];
-    };
-    let (plan, revisions) = {
-        let followed = lock(followed);
-        (
-            followed.tasks.contains(&Stream::Plan(slug.to_owned())),
-            followed.tasks.contains(&Stream::Revisions(slug.to_owned())),
-        )
-    };
-    if !plan && !revisions {
-        return vec![];
-    }
-    let changed: Vec<&str> = params["changed"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect();
-    let mut pushes = Vec::new();
-    if changed.contains(&"revision") && params["by"].as_str() != Some(session) {
-        pushes.push(revised_push(slug, &params["revision"], &changed));
-    }
-    if plan {
-        pushes.extend(
-            changed
-                .iter()
-                .filter_map(|field| Some(plan_document_push(slug, field, document(field)?))),
-        );
-    }
-    if plan && params["completable"] == true && changed.contains(&"progress") {
-        let content = format!(
-            "Plan {slug} is completable: every step is done or dropped. Confirm it with \
-             plan_complete, then archive it into a doc with plan_archive.\n"
-        );
-        let meta = json!({"kind": "plan", "event": "completable", "slug": slug});
-        pushes.push(Push { content, meta });
-    }
-    pushes
-}
-
-/// The push for a comment on a document of a plan whose stream is followed.
-fn plan_commented_push(params: &Value, followed: &Mutex<Follows>) -> Option<Push> {
-    let slug = params["slug"].as_str()?;
-    let stream = Stream::Plan(slug.to_owned());
-    lock(followed).tasks.contains(&stream).then(|| {
-        commented_push(
-            params,
-            format!("Plan {slug}"),
-            json!({"kind": "plan", "slug": slug}),
-        )
-    })
-}
-
-/// The document a `changed` entry names, or `None` for a field.
-fn document(changed: &str) -> Option<&str> {
-    match changed {
-        "research" => Some(changed),
-        _ => changed.strip_prefix("document:"),
-    }
-}
-
-/// A change to the document `name` of the plan `slug`, which its event names as `changed`.
-fn plan_document_push(slug: &str, changed: &str, name: &str) -> Push {
-    let content = format!("Plan {slug}: its document {name} changed. Read it with document_get.\n");
-    let meta = json!({"kind": "plan", "event": "changed", "slug": slug, "changed": changed});
-    Push { content, meta }
-}
-
-/// A new revision of the plan `slug`, naming what the `changed` fields amount to.
-fn revised_push(slug: &str, revision: &Value, changed: &[&str]) -> Push {
-    let mut what = Vec::new();
-    if ["title", "body", "repos", "doc"]
-        .iter()
-        .any(|field| changed.contains(field))
-    {
-        what.push("overview");
-    }
-    if changed.contains(&"steps") {
-        what.push("steps");
-    }
-    if changed.contains(&"replies") {
-        what.push("a decision");
-    }
-    let content = format!(
-        "Plan {slug} is at revision {revision}: {}. Re-read it with plan_get before your next \
-         step.\n",
-        what.join(", ")
-    );
-    let meta = json!({"kind": "plan", "event": "revised", "slug": slug,
-                      "revision": revision.to_string()});
-    Push { content, meta }
-}
-
-/// A change to a task in a followed stream, introduced by `what`: where it stands now, and what
-/// changed. `task` is the task as it is now, or `None` when it could not be read, as after a
-/// delete. `meta` names the stream it came by, and any category the task was just triaged into.
-fn change_push(
-    params: &Value,
-    what: String,
-    changed: &[&str],
-    task: Option<&Value>,
-    mut meta: Value,
-) -> Push {
-    let id = params["id"].as_str().unwrap_or_default();
-    let status = params["status"].as_str().unwrap_or_default();
-    let mut content = what;
-    if let Some(title) = task.and_then(|task| task["title"].as_str()) {
-        content += &format!(", \"{title}\",");
-    }
-    if params["deleted"] == true {
-        content += " was deleted.\n";
-    } else if params["archived"] == true {
-        content += " was archived.\n";
-    } else {
-        content += &format!(" is {status}");
-        if let Some(by) = params["claimed_by"].as_str() {
-            content += &format!(", claimed by {by}");
-        }
-        if let Some(category) = meta["category"].as_str() {
-            content += &format!(", triaged into category {category}");
-        }
-        if let Some(task) = task.filter(|task| task["blocked"] == true) {
-            let ids: Vec<&str> = task["blocked_by"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
-            content += &format!(", blocked by {}", ids.join(", "));
-        }
-        content += &format!(".\nChanged: {}\n", changed.join(", "));
-    }
-    meta["kind"] = json!("task");
-    meta["event"] = json!("changed");
-    meta["id"] = json!(id);
-    meta["status"] = json!(status);
-    meta["changed"] = json!(changed.join(","));
-    Push { content, meta }
-}
-
-/// A task whose last open blocker just closed, introduced by `what`, so the session can claim it.
-fn unblocked_push(id: &str, what: String, task: Option<&Value>, mut meta: Value) -> Push {
-    let mut content = what;
-    if let Some(title) = task.and_then(|task| task["title"].as_str()) {
-        content += &format!(", \"{title}\",");
-    }
-    content += " is unblocked: every task it waits on is done or dropped.";
-    match task.and_then(|task| task["claimed_by"].as_str()) {
-        Some(by) => content += &format!(" It is claimed by {by}.\n"),
-        None => content += " Take it with task_claim if it is yours to work.\n",
-    }
-    meta["kind"] = json!("task");
-    meta["event"] = json!("unblocked");
-    meta["id"] = json!(id);
-    Push { content, meta }
-}
-
-/// A request on `task`, a task of the followed `repo`: who asks and what, then the task.
-fn requested_push(task: &Value, repo: &str) -> Push {
-    let id = task["id"].as_str().unwrap_or_default();
-    let request = &task["request"];
-    let by = request["by"].as_str().unwrap_or("unknown");
-    let mut content = format!("Task {id} in {repo} has a request from {by}");
-    match request["body"].as_str().filter(|body| !body.is_empty()) {
-        Some(body) => content += &format!(": {body}\n"),
-        None => content += ".\n",
-    }
-    content += &format!("\n{}", describe(task));
-    let meta = json!({"kind": "task", "event": "requested", "id": id, "repo": repo});
-    Push { content, meta }
-}
-
-/// A comment on a document of `owner`, a Task or Plan introduced by `what`: who wrote it, the lines
-/// and their text, then the comment. `meta` names the owner and the stream it came by.
-fn commented_push(owner: &Value, what: String, mut meta: Value) -> Push {
-    let title = owner["title"].as_str().unwrap_or_default();
-    let comment = &owner["comment"];
-    let id = comment["id"].as_str().unwrap_or_default();
-    let by = comment["by"].as_str().unwrap_or("unknown");
-    let (start, end) = (&comment["start"], &comment["end"]);
-    let on = match comment["document"].as_str() {
-        Some(name) => format!("document {name}"),
-        None => "research".to_owned(),
-    };
-    let mut content = format!(
-        "{what}, \"{title}\", has a comment, {id}, from {by} on lines {start}-{end} of its \
-         {on}:\n\n"
-    );
-    for line in comment["snippet"].as_str().unwrap_or_default().lines() {
-        content += &format!("> {line}\n");
-    }
-    content += &format!("\n{}\n", comment["body"].as_str().unwrap_or_default());
-    meta["event"] = json!("commented");
-    meta["comment"] = comment["id"].clone();
-    if let Some(name) = comment["document"].as_str() {
-        meta["document"] = json!(name);
-    }
-    Push { content, meta }
-}
-
-/// A task's title, then where it came from and how it is triaged, then its body when known.
-fn describe(task: &Value) -> String {
-    let mut out = format!("{}\n", task["title"].as_str().unwrap_or_default());
-    for field in ["source", "url", "repo", "worktree", "plan", "priority"] {
-        if let Some(value) = task[field].as_str() {
-            out += &format!("{field}: {value}\n");
-        }
-    }
-    let tags: Vec<&str> = task["tags"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect();
-    if !tags.is_empty() {
-        out += &format!("tags: {}\n", tags.join(", "));
-    }
-    if let Some(category) = task["category"].as_str() {
-        let by = task["triage"]["by"].as_str().unwrap_or("unknown");
-        out += &format!("category: {category} (by {by}");
-        if let Some(confidence) = task["triage"]["confidence"].as_f64() {
-            out += &format!(", confidence {confidence}");
-        }
-        out += ")\n";
-    }
-    if let Some(body) = task["body"].as_str().filter(|body| !body.is_empty()) {
-        out += &format!("\n{body}");
-    }
-    out
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -1829,17 +1617,18 @@ impl Bridge {
                        worktrees of its open and doing steps. Returns the followed worktrees."
     )]
     async fn notes_follow(&self, Parameters(args): Parameters<FollowArgs>) -> ToolResult {
-        self.blocking(move |inner| {
+        self.blocking_told(move |inner| {
             let worktree = repo::info(&args.worktree)
                 .map_err(|e| {
                     let dir = args.worktree.display();
                     format!("{dir} is not in a git worktree: {e}")
                 })?
                 .worktree;
-            inner.follow(|followed| {
-                followed.worktrees.insert(worktree);
-                json!(followed.worktrees)
-            })
+            let (followed, stored) = inner.follow(Follows {
+                worktrees: BTreeSet::from([worktree]),
+                ..Follows::default()
+            })?;
+            Ok((json!(followed.worktrees), Some(stored)))
         })
         .await
     }
@@ -1847,7 +1636,8 @@ impl Bridge {
     #[tool(
         description = "Stop pushing this session the new notes of a followed worktree. Notes \
                        that come through a followed plan's step go on until tasks_unfollow \
-                       {plan}. Returns the followed worktrees."
+                       {plan}. It ends for every session holding the same labels. Returns the \
+                       followed worktrees."
     )]
     async fn notes_unfollow(&self, Parameters(args): Parameters<FollowArgs>) -> ToolResult {
         self.blocking(move |inner| {
@@ -1855,8 +1645,10 @@ impl Bridge {
             let worktree = repo::info(&args.worktree)
                 .map(|info| info.worktree)
                 .unwrap_or(args.worktree);
-            let mut followed = lock(&inner.followed);
-            followed.worktrees.remove(&worktree);
+            let followed = inner.unfollow(&Follows {
+                worktrees: BTreeSet::from([worktree]),
+                ..Follows::default()
+            })?;
             Ok(json!(followed.worktrees))
         })
         .await
@@ -2022,31 +1814,34 @@ impl Bridge {
                        followed streams."
     )]
     async fn tasks_follow(&self, Parameters(args): Parameters<TasksFollowArgs>) -> ToolResult {
-        self.blocking(move |inner| {
+        self.blocking_told(move |inner| {
             let streams = args.streams(inner.place.repo.as_deref())?;
-            inner.follow(|followed| {
-                followed.tasks.extend(streams);
-                followed.tasks_json()
-            })
+            let (followed, stored) = inner.follow(Follows {
+                tasks: streams.into_iter().collect(),
+                ..Follows::default()
+            })?;
+            Ok((json!(followed.tasks), Some(stored)))
         })
         .await
     }
 
     #[tool(
         description = "Stop pushing this session a task stream, a plan's with the review notes it \
-                       brings; notes_follow keeps a worktree's. Returns the followed streams."
+                       brings; notes_follow keeps a worktree's. It ends for every session holding \
+                       the same labels. Returns the followed streams."
     )]
     async fn tasks_unfollow(&self, Parameters(args): Parameters<TasksFollowArgs>) -> ToolResult {
         self.blocking(move |inner| {
             let streams = args.streams(inner.place.repo.as_deref())?;
-            let mut followed = lock(&inner.followed);
-            for stream in &streams {
-                followed.tasks.remove(stream);
-                if let Stream::Plan(plan) = stream {
-                    lock(&inner.engaged).plans.remove(plan);
-                }
+            let less = Follows {
+                tasks: streams.into_iter().collect(),
+                ..Follows::default()
+            };
+            let followed = inner.unfollow(&less)?;
+            for plan in less.plans() {
+                lock(&inner.engaged).plans.remove(&plan);
             }
-            Ok(followed.tasks_json())
+            Ok(json!(followed.tasks))
         })
         .await
     }
@@ -2420,12 +2215,25 @@ impl Bridge {
         &self,
         f: impl FnOnce(&Inner) -> Result<Value, String> + Send + 'static,
     ) -> ToolResult {
+        self.blocking_told(|inner| f(inner).map(|value| (value, None)))
+            .await
+    }
+
+    /// As [`Bridge::blocking`], for an `f` that may also have a line to tell the session. That goes
+    /// in a second text block, which leaves the first one JSON.
+    async fn blocking_told(
+        &self,
+        f: impl FnOnce(&Inner) -> Result<(Value, Option<String>), String> + Send + 'static,
+    ) -> ToolResult {
         let inner = Arc::clone(&self.inner);
         let result = tokio::task::spawn_blocking(move || f(&inner))
             .await
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
         Ok(match result {
-            Ok(value) => CallToolResult::success(vec![ContentBlock::text(value.to_string())]),
+            Ok((value, line)) => {
+                let blocks = std::iter::once(value.to_string()).chain(line);
+                CallToolResult::success(blocks.map(ContentBlock::text).collect())
+            }
             Err(message) => CallToolResult::error(vec![ContentBlock::text(message)]),
         })
     }
@@ -2435,21 +2243,17 @@ impl Bridge {
 /// with has a step it holds, a ready step in its repo, or one there to wait for, unless the hook
 /// already blocked on exactly these steps.
 fn goal_check(inner: &Inner, stop_hook_active: bool) -> Result<Value, String> {
-    let mut plans: BTreeSet<String> = lock(&inner.followed)
-        .tasks
-        .iter()
-        .filter_map(|stream| match stream {
-            Stream::Revisions(slug) | Stream::Plan(slug) => Some(slug.clone()),
-            _ => None,
-        })
-        .collect();
+    let followed = inner.followed();
+    let mut plans = followed.plans();
+    // An unfollow does not end these.
+    let mut bound = followed.claimed_plans();
     let engaged = lock(&inner.engaged);
     plans.extend(engaged.plans.iter().cloned());
     let whole_repo = engaged.repo;
     drop(engaged);
     if let Some(repo) = inner.place.repo.as_ref().filter(|_| whole_repo) {
         let named = inner.call("plan.list", json!({"repo": repo, "status": "in_progress"}))?;
-        plans.extend(
+        bound.extend(
             named
                 .as_array()
                 .into_iter()
@@ -2458,10 +2262,15 @@ fn goal_check(inner: &Inner, stop_hook_active: bool) -> Result<Value, String> {
                 .map(str::to_owned),
         );
     }
+    plans.extend(bound.iter().cloned());
     let mut reasons = Vec::new();
     let mut steps = Vec::new();
     for slug in plans {
-        let plan = inner.call("plan.get", json!({"slug": slug}))?;
+        let plan = match inner.link()?.client.call("plan.get", json!({"slug": slug})) {
+            Ok(plan) => plan,
+            Err(client::Error::Rpc { code, .. }) if code == NOT_FOUND => continue,
+            Err(e) => return Err(e.to_string()),
+        };
         let Some(goal) = plan["goal"].as_str().filter(|g| !g.trim().is_empty()) else {
             continue;
         };
@@ -2492,7 +2301,13 @@ fn goal_check(inner: &Inner, stop_hook_active: bool) -> Result<Value, String> {
                 .filter_map(|t| t["id"].as_str())
                 .map(str::to_owned),
         );
-        if let Some(reason) = goal_reason(&slug, goal, held, ready, left) {
+        if let Some(mut reason) = goal_reason(&slug, goal, held, ready, left) {
+            if !bound.contains(&slug) {
+                reason += &format!(
+                    " If this plan is not yours to work, tasks_unfollow {{\"plan\": \"{slug}\"}} \
+                     lets this session stop."
+                );
+            }
             reasons.push(reason);
         }
     }
@@ -2675,26 +2490,6 @@ fn plans_context(repo: &str, plans: &[Value]) -> String {
     out
 }
 
-/// Text somebody else wrote, as one JSON-quoted line: whitespace runs flattened to a space and
-/// cut at 120 characters, so it cannot pose as context.
-fn quote(text: &str) -> String {
-    serde_json::to_string(&flat(text, 120)).expect("a string serializes")
-}
-
-/// `text` on one line, its whitespace runs flattened to a space, cut at `most` characters.
-fn flat(text: &str, most: usize) -> String {
-    let mut flat = String::new();
-    for c in text.chars() {
-        if !(c.is_whitespace() && flat.ends_with(' ')) {
-            flat.push(if c.is_whitespace() { ' ' } else { c });
-        }
-    }
-    if flat.chars().count() > most {
-        flat = flat.chars().take(most).collect::<String>() + "…";
-    }
-    flat
-}
-
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Bridge {
     /// Runs a tool, and tells the session what it has not been told yet in a second text block,
@@ -2781,75 +2576,6 @@ fn repo_slug(entry: &Value) -> Option<&str> {
         .parent()?
         .file_name()?
         .to_str()
-}
-
-/// The push for a newly added note: the note as a reader wants it, with the fields a client needs
-/// to find it again in `meta`.
-/// `from` is the worktree the note is in, or `None` for the session's own, and `steps` are the
-/// steps of followed plans that point there.
-fn noted_push(note: &Value, from: Option<&Path>, steps: &[Value]) -> Push {
-    let anchor = &note["anchor"];
-    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
-    let mut meta = json!({"id": note["id"]});
-    let mut location = String::new();
-    if let Some(path) = anchor["path"].as_str() {
-        meta["path"] = json!(path);
-        location = path.to_owned();
-    }
-    if let (Some(start), Some(end)) = (anchor["start"].as_u64(), anchor["end"].as_u64()) {
-        meta["start"] = json!(start.to_string());
-        meta["end"] = json!(end.to_string());
-        location += &format!(":{start}-{end}");
-    }
-    if let Some(rev) = anchor["rev"].as_str() {
-        let what = if location.is_empty() {
-            "commit message of"
-        } else {
-            " at"
-        };
-        location += &format!("{what} {rev} \"{}\"", text(&anchor["subject"]));
-    }
-    let mut content = format!("Review note {} on {location}", text(&note["id"]));
-    if let Some(worktree) = from {
-        meta["worktree"] = json!(worktree);
-        // With steps, the session may follow only their plan.
-        let which = if steps.is_empty() {
-            "followed worktree"
-        } else {
-            "worktree"
-        };
-        content += &format!(" in the {which} {}", worktree.display());
-    }
-    content.push('\n');
-    if !steps.is_empty() {
-        let ids: Vec<&str> = steps
-            .iter()
-            .filter_map(|step| step["id"].as_str())
-            .collect();
-        let plans: BTreeSet<&str> = steps
-            .iter()
-            .filter_map(|step| step["plan"].as_str())
-            .collect();
-        meta["step"] = json!(ids.join(","));
-        meta["plan"] = json!(plans.into_iter().collect::<Vec<_>>().join(","));
-    }
-    for step in steps {
-        content += &format!(
-            "For step {} {} of the followed plan {}\n",
-            text(&step["id"]),
-            quote(&text(&step["title"])),
-            text(&step["plan"]),
-        );
-    }
-    if let Some(snippet) = anchor["snippet"].as_str() {
-        content += &format!("\n```\n{snippet}");
-        if !snippet.ends_with('\n') {
-            content.push('\n');
-        }
-        content += "```\n";
-    }
-    content += &format!("\n{}", text(&note["body"]));
-    Push { content, meta }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
