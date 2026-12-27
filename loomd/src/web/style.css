@@ -1,0 +1,973 @@
+/* The names every page shares. A state has one colour and one mark wherever it is shown. */
+:root {
+  color-scheme: light dark;
+  --page: #f7f7f5;
+  --panel: #ffffff;
+  --lane: #eeeeeb;
+  --text: #22252a;
+  --quiet: #5a616b;
+  --line: #dcdcd7;
+  --arrow: #565d68;
+  --met: #b3b6b9;
+  --accent: #1f6552;
+  --code: #eeeeea;
+  --alert: #a5312a;
+  --shadow: 0 1px 2px rgb(0 0 0 / 0.07);
+
+  --waiting: #5d6673;
+  --ready: #1d5fa8;
+  --doing: #8a5300;
+  --done: #23693f;
+  --dropped: #6b6f76;
+
+  --small: 0.8125rem;
+  --card: 0.9375rem;
+  --heading: 1.3rem;
+  --title: 1.7rem;
+
+  --tight: 0.25rem;
+  --near: 0.5rem;
+  --gap: 0.75rem;
+  --wide: 1.5rem;
+  --inset: 0.9rem;
+  --round: 6px;
+  --tabs: 3rem;
+  --bar: var(--tabs);
+  --side: 36rem;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #16181b;
+    --panel: #23262b;
+    --lane: #1c1f23;
+    --text: #e4e5e7;
+    --quiet: #a3a9b3;
+    --line: #353a41;
+    --arrow: #a9b0bb;
+    --met: #535a64;
+    --accent: #7fcab2;
+    --code: #2a2e34;
+    --alert: #f2938b;
+    --shadow: none;
+
+    --waiting: #a7afbb;
+    --ready: #7db4f0;
+    --doing: #eab464;
+    --done: #86cf9f;
+    --dropped: #9a9fa8;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--page);
+  color: var(--text);
+  font: 16px/1.55 system-ui, sans-serif;
+  overflow-wrap: anywhere;
+}
+
+a {
+  color: var(--accent);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+header.site {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  display: flex;
+  gap: var(--wide);
+  align-items: center;
+  height: var(--bar);
+  padding: 0 var(--wide);
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+
+header.site nav {
+  display: flex;
+  gap: 1rem;
+}
+
+header.site a {
+  text-decoration: none;
+}
+
+/* The page you are on. */
+header.site nav a {
+  line-height: var(--tabs);
+}
+
+header.site nav a[aria-current] {
+  box-shadow: inset 0 -2px var(--accent);
+  color: var(--text);
+  font-weight: 600;
+}
+
+header.site .home {
+  color: var(--text);
+  font-weight: 700;
+}
+
+/* What keeps the page from being up to date. */
+#news {
+  margin: 0 0 0 auto;
+  overflow: hidden;
+  color: var(--quiet);
+  font-size: var(--small);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Something is wrong, unlike when an update only waits. */
+#news.lost {
+  color: var(--alert);
+}
+
+/* Beside the navigation there is no room for it, so the bar grows by two lines. */
+@media (max-width: 48rem) {
+  :root:has(#news:not(:empty)) {
+    --bar: calc(var(--tabs) + 2.75rem);
+  }
+
+  header.site:has(#news:not(:empty)) {
+    flex-wrap: wrap;
+    gap: 0 var(--wide);
+    align-content: start;
+  }
+
+  #news:not(:empty) {
+    flex-basis: 100%;
+    white-space: normal;
+  }
+}
+
+.reading {
+  max-width: 62rem;
+  margin: 0 auto;
+  padding: var(--wide);
+}
+
+/* The board fills the window and scrolls within itself. */
+.wide {
+  display: flex;
+  flex-direction: column;
+  height: calc(100vh - var(--bar));
+}
+
+.unseen {
+  position: absolute;
+  overflow: hidden;
+  width: 1px;
+  height: 1px;
+  clip-path: inset(50%);
+}
+
+h1 {
+  margin: 0 0 0.6rem;
+  font-size: var(--title);
+  line-height: 1.25;
+}
+
+h2 {
+  margin: 2rem 0 0.6rem;
+  font-size: var(--heading);
+}
+
+.none,
+.meta,
+.progress {
+  color: var(--quiet);
+}
+
+.meta,
+.progress,
+.status {
+  font-size: var(--small);
+}
+
+.rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--line);
+  border-radius: var(--round);
+  background: var(--panel);
+}
+
+.rows > li {
+  display: grid;
+  grid-template-columns: 1fr 6.5rem 15rem 9rem;
+  gap: var(--tight) var(--inset);
+  align-items: baseline;
+  padding: 0.6rem var(--inset);
+}
+
+.rows > li + li {
+  border-top: 1px solid var(--line);
+}
+
+@media (max-width: 45rem) {
+  .rows > li {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* A state is a word with a mark: a dashed ring, a ring, half a disc, a disc, a struck ring. */
+.status {
+  color: var(--waiting);
+  white-space: nowrap;
+}
+
+.status::before {
+  content: "";
+  display: inline-block;
+  width: 0.75em;
+  height: 0.75em;
+  margin-right: 0.4em;
+  border: 2px dashed currentColor;
+  border-radius: 50%;
+  vertical-align: -0.05em;
+}
+
+.status:is(.ready, .open) {
+  color: var(--ready);
+}
+
+.status:is(.ready, .open)::before {
+  border-style: solid;
+}
+
+.status.doing,
+.status.in_progress {
+  color: var(--doing);
+}
+
+.status:is(.doing, .in_progress)::before {
+  border-style: solid;
+  background: linear-gradient(90deg, currentColor 50%, transparent 50%);
+}
+
+.status:is(.done, .completed, .addressed) {
+  color: var(--done);
+}
+
+.status:is(.done, .completed, .addressed)::before {
+  border-style: solid;
+  background: currentColor;
+}
+
+.status.dropped,
+.status.archived {
+  color: var(--dropped);
+}
+
+.status:is(.dropped, .archived)::before {
+  border-style: solid;
+  background: linear-gradient(135deg, transparent 40%, currentColor 40% 60%, transparent 60%);
+}
+
+progress {
+  margin-right: 0.3rem;
+  width: 6rem;
+  height: 0.5rem;
+  accent-color: var(--done);
+  vertical-align: middle;
+}
+
+.summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--tight) var(--inset);
+  align-items: baseline;
+  margin: 0 0 1rem;
+}
+
+.facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.2rem 1.2rem;
+  margin: 0;
+  font-size: var(--small);
+}
+
+.facts dt {
+  color: var(--quiet);
+}
+
+.facts dd {
+  margin: 0;
+}
+
+.goal {
+  margin: 0;
+  padding-left: var(--inset);
+  border-left: 3px solid var(--accent);
+}
+
+/* Tasks in a list, their states in a column of their own. */
+.steps {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.steps li {
+  padding: 0.2rem 0 0.2rem 5rem;
+}
+
+.steps .status {
+  display: inline-block;
+  width: 5rem;
+  margin-left: -5rem;
+}
+
+.blocked {
+  color: var(--alert);
+  font-size: var(--small);
+}
+
+.reply {
+  margin-bottom: 0.8rem;
+  padding: 0.6rem var(--inset);
+  border: 1px solid var(--line);
+  border-radius: var(--round);
+  background: var(--panel);
+}
+
+.reply time {
+  color: var(--quiet);
+  font-size: var(--small);
+}
+
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--near) var(--wide);
+  align-items: center;
+  padding: 0.6rem var(--wide);
+  color: var(--quiet);
+  font-size: var(--small);
+}
+
+.filters :is(select, button) {
+  max-width: 20rem;
+  margin-left: var(--tight);
+  padding: var(--tight) var(--near);
+  border: 1px solid var(--line);
+  border-radius: var(--round);
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+}
+
+.filters input {
+  margin: 0 var(--tight) 0 0;
+  accent-color: var(--accent);
+  vertical-align: -0.1em;
+}
+
+.notice {
+  margin: 4rem var(--wide);
+  color: var(--quiet);
+  text-align: center;
+}
+
+.scroller {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 0 var(--wide) var(--wide);
+}
+
+.scroller:focus-visible {
+  outline-offset: -2px;
+}
+
+/* On a plan's page the board or graph is as tall as its cards, up to the window. */
+.broad .reading {
+  padding-block: var(--gap);
+}
+
+.broad .scroller {
+  max-height: calc(100vh - var(--bar) - var(--wide));
+}
+
+.steps-head {
+  display: flex;
+  gap: var(--wide);
+  align-items: baseline;
+}
+
+.switch {
+  display: flex;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--round);
+  background: var(--panel);
+  font-size: var(--small);
+}
+
+.switch a {
+  padding: var(--tight) var(--gap);
+  text-decoration: none;
+}
+
+.switch a:focus-visible {
+  outline-offset: -2px;
+}
+
+.switch a[aria-current] {
+  background: var(--accent);
+  color: var(--panel);
+  font-weight: 600;
+}
+
+.board {
+  min-width: 64rem;
+}
+
+.columns,
+.cells {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--gap);
+}
+
+.columns {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: var(--near) 0;
+  border-bottom: 1px solid var(--line);
+  background: var(--page);
+}
+
+.columns .status {
+  padding-left: var(--near);
+  font-size: var(--card);
+  font-weight: 600;
+  text-transform: capitalize;
+}
+
+.count {
+  margin-left: var(--tight);
+  color: var(--quiet);
+  font-weight: 400;
+}
+
+.row {
+  margin-top: 1.25rem;
+}
+
+.row > header {
+  position: sticky;
+  left: 0;
+  display: flex;
+  gap: 1rem;
+  align-items: baseline;
+  width: fit-content;
+  margin-bottom: var(--near);
+  padding-left: var(--near);
+}
+
+.row h2 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.row h2 a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.row h2 a:hover {
+  text-decoration: underline;
+}
+
+.row .none {
+  margin: 0;
+  padding: 0 var(--near);
+  font-size: var(--small);
+}
+
+.cell {
+  padding: var(--near);
+  border-radius: var(--round);
+  background: var(--lane);
+}
+
+.cell ul {
+  display: grid;
+  gap: var(--near);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cell summary {
+  padding: var(--near) var(--tight) 0;
+  color: var(--quiet);
+  font-size: var(--small);
+  cursor: pointer;
+}
+
+.cell details[open] summary {
+  padding-bottom: var(--near);
+}
+
+.card {
+  position: relative;
+  display: block;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--line);
+  border-radius: var(--round);
+  background: var(--panel);
+  box-shadow: var(--shadow);
+  color: var(--text);
+  font-size: var(--card);
+  line-height: 1.4;
+  text-decoration: none;
+}
+
+.card:hover {
+  border-color: var(--accent);
+}
+
+.card.done {
+  padding-block: 0.35rem;
+  color: var(--quiet);
+}
+
+.card :is(.title, .parent) {
+  display: block;
+}
+
+.card .parent {
+  color: var(--quiet);
+  font-size: var(--small);
+}
+
+.card .meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 var(--gap);
+}
+
+.card .meta:not(:empty) {
+  margin-top: var(--tight);
+}
+
+.priority {
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* Below that width the panel lies over the graph, so let any box scroll out from under it. */
+@media (max-width: 99.99rem) {
+  .beside .scroller:has(> .graph) {
+    padding-right: min(var(--side), 92vw);
+    scroll-padding-right: min(var(--side), 92vw);
+  }
+}
+
+/* The graph: the board's cards in a drawing, with the state each column would tell. */
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--tight) var(--wide);
+  margin: 0;
+  padding: 0 var(--wide) var(--gap);
+  list-style: none;
+  color: var(--quiet);
+  font-size: var(--small);
+}
+
+.legend :is(svg, .swatch) {
+  display: inline-block;
+  margin-right: var(--tight);
+  vertical-align: middle;
+}
+
+.legend .swatch {
+  width: 1.75rem;
+  height: 1rem;
+  border-radius: 3px;
+}
+
+.graph {
+  display: block;
+}
+
+.graph foreignObject {
+  overflow: visible;
+}
+
+.graph .lane {
+  fill: var(--lane);
+}
+
+.graph header {
+  display: flex;
+  flex-wrap: wrap;
+  height: 100%;
+  align-content: end;
+  gap: 0 1rem;
+  align-items: baseline;
+}
+
+.graph h2 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.graph h2 a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.graph h2 a:hover {
+  text-decoration: underline;
+}
+
+.graph .none {
+  margin: 0;
+  font-size: var(--small);
+}
+
+.graph .card {
+  height: 100%;
+  scroll-margin: var(--wide);
+}
+
+.graph .card :is(.title, .parent) {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 6;
+}
+
+.graph .card .parent {
+  -webkit-line-clamp: 2;
+}
+
+.outside {
+  border: 2px dotted var(--quiet);
+  background: var(--page);
+  box-shadow: none;
+}
+
+.arrow {
+  color: var(--arrow);
+  transition: opacity 0.12s;
+}
+
+.arrow .line {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+}
+
+.arrow .head {
+  fill: currentColor;
+}
+
+.arrow.between .line {
+  stroke-dasharray: 7 4;
+}
+
+/* What still holds a task up stands out from what no longer does. */
+.arrow.met {
+  color: var(--met);
+}
+
+.arrow.closes {
+  color: var(--alert);
+}
+
+.arrow.closes .line {
+  stroke-width: 3;
+  stroke-dasharray: 3 3;
+}
+
+.arrow text {
+  fill: currentColor;
+  stroke: var(--lane);
+  stroke-width: 6;
+  paint-order: stroke;
+  font-size: var(--small);
+  font-weight: 600;
+  text-anchor: middle;
+}
+
+.arrow.blocker {
+  color: var(--alert);
+}
+
+.arrow.past {
+  color: var(--quiet);
+}
+
+.arrow.waits {
+  color: var(--ready);
+}
+
+.arrow:is(.blocker, .past, .waits) .line {
+  stroke-width: 3;
+}
+
+.has-pointed .arrow:not(.blocker, .past, .waits) {
+  opacity: 0.2;
+}
+
+.reading .filters {
+  padding-inline: 0;
+}
+
+.unreadable {
+  padding-left: 1.2rem;
+  color: var(--alert);
+  font-size: var(--small);
+}
+
+.note {
+  margin-top: var(--wide);
+  padding: var(--inset);
+  border: 1px solid var(--line);
+  border-radius: var(--round);
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+
+.note h2 {
+  margin: 0;
+  font: 600 var(--card) / 1.5 ui-monospace, monospace;
+}
+
+.note .summary {
+  margin: var(--tight) 0 0;
+}
+
+.note .doubt {
+  margin: var(--near) 0 0;
+  color: var(--doing);
+  font-size: var(--small);
+}
+
+.snippet {
+  max-height: 22rem;
+  margin: var(--gap) 0;
+  font-size: var(--small);
+}
+
+.note > .markdown {
+  margin-top: var(--gap);
+}
+
+.note .reply {
+  margin: var(--gap) 0 0;
+  background: var(--page);
+}
+
+.markdown > :first-child {
+  margin-top: 0;
+}
+
+.markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.markdown :is(h3, h4, h5, h6) {
+  margin: 1.2rem 0 0.4rem;
+  font-size: 1rem;
+}
+
+.markdown :is(h5, h6) {
+  color: var(--quiet);
+  font-size: 0.9rem;
+}
+
+.markdown code {
+  padding: 0.1em 0.3em;
+  border-radius: 3px;
+  background: var(--code);
+  font-size: 0.875em;
+}
+
+/* A box of code. */
+.markdown pre,
+.snippet {
+  overflow: auto;
+  padding: 0.7rem var(--inset);
+  border-radius: var(--round);
+  background: var(--code);
+  overflow-wrap: normal;
+}
+
+.markdown pre code {
+  padding: 0;
+  background: none;
+}
+
+.markdown table {
+  display: block;
+  overflow-x: auto;
+  border-collapse: collapse;
+}
+
+.markdown th,
+.markdown td {
+  padding: 0.3rem 0.7rem;
+  border: 1px solid var(--line);
+  text-align: left;
+  overflow-wrap: normal;
+}
+
+.markdown blockquote {
+  margin-left: 0;
+  padding-left: var(--inset);
+  border-left: 3px solid var(--line);
+  color: var(--quiet);
+}
+
+.markdown li:is(:has(> input[type="checkbox"]), :has(> p > input[type="checkbox"])) {
+  margin-left: -1.4rem;
+  list-style: none;
+}
+
+/* The panel is beside the board where there is room, and over its right edge where there is not. */
+.panel {
+  position: fixed;
+  top: var(--bar);
+  right: 0;
+  bottom: 0;
+  z-index: 3;
+  overflow: auto;
+  width: min(var(--side), 92vw);
+  padding: var(--gap) var(--wide) var(--wide);
+  border-left: 1px solid var(--line);
+  background: var(--panel);
+  box-shadow: -8px 0 24px rgb(0 0 0 / 0.18);
+}
+
+main:focus,
+.panel:focus {
+  outline: none;
+}
+
+.panel nav {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: var(--gap);
+  font-size: var(--small);
+}
+
+.panel h1 {
+  font-size: var(--heading);
+}
+
+.panel h2 {
+  margin-top: var(--wide);
+  font-size: 1.1rem;
+}
+
+@media (min-width: 100rem) {
+  .beside {
+    margin-right: var(--side);
+  }
+
+  .panel {
+    box-shadow: none;
+  }
+}
+
+.card[aria-current] {
+  border-color: var(--accent);
+  box-shadow: inset 3px 0 var(--accent);
+}
+
+/* While a card is pointed at, a label tells its blockers from the cards waiting for it, and the
+   rest step back. */
+.card,
+.cell summary {
+  scroll-margin: 4rem var(--wide);
+  transition: opacity 0.12s;
+}
+
+.has-pointed .card:not(.pointed, .blocker, .past, .waits),
+.has-pointed details:not(.holds) summary {
+  opacity: 0.4;
+}
+
+.card.blocker {
+  outline: 2px solid var(--alert);
+}
+
+/* A finished blocker, or a dropped one in the list below a plan's board. */
+a.past {
+  outline: 2px solid var(--quiet);
+}
+
+a.past:not(.card)::after {
+  color: var(--quiet);
+  font-size: var(--small);
+  content: " blocked this";
+}
+
+.card.waits {
+  outline: 2px dashed var(--ready);
+}
+
+.card:is(.blocker, .past, .waits)::after {
+  position: absolute;
+  top: -0.65rem;
+  right: var(--near);
+  padding: 0 0.4rem;
+  border-radius: var(--round);
+  background: var(--alert);
+  color: var(--panel);
+  font-size: 0.75rem;
+  line-height: 1.3rem;
+  content: "blocks this";
+}
+
+.card.past::after {
+  background: var(--quiet);
+  content: "blocked this";
+}
+
+.card.waits::after {
+  background: var(--ready);
+  content: "waits for this";
+}
+
+.holds summary {
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* What a fold hides counts most when it still blocks, and least when it no longer does. */
+.holds:has(.past) summary {
+  color: var(--quiet);
+}
+
+.holds:has(.waits) summary {
+  color: var(--text);
+}
+
+.holds:has(.blocker) summary {
+  color: var(--alert);
+}
+
+.holds:not([open]) summary::after {
+  content: ", with a linked card";
+}

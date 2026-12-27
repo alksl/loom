@@ -1,0 +1,27 @@
+{% let task = card.task %}
+<a class="card {{ state }}{% if outside %} outside{% endif %}" id="card-{{ task.id }}"
+  href="{{ address.task(task.id) }}"{{ address.in_place() }}
+  data-blocked-by="{{ task.blocked_by.join(" ") }}" data-blocks="{{ card.blocks.join(" ") }}"
+  {%- if address.is_open(task.id) %} aria-current="true"{% endif %}>
+  {% if *state != State::Done %}
+    {% if let Some(parent) = card.parent %}<span class="parent">{{ parent }}</span>{% endif %}
+    <span class="title"{% if cut %} title="{{ task.title }}"{% endif %}>{{ task.title }}</span>
+    <span class="meta">
+      {% if labelled %}<span class="status {{ state }}">{{ state }}</span>{% endif %}
+      {% if task.priority != "normal" %}<span class="priority">{{ task.priority }}</span>{% endif %}
+      {% if card.open_blockers > 0 %}
+        <span class="blocked">blocked by {{ card.open_blockers }}</span>
+      {% endif %}
+      {% if let Some(claim) = task.claimed_by %}
+        <span title="{{ claim }}">{{ self::holder(claim) }}</span>
+      {% endif %}
+      {% if let Some(repo) = task.repo %}<span>{{ repo }}</span>{% endif %}
+    </span>
+  {% else %}
+    <span class="title"{% if cut %} title="{{ task.title }}"{% endif %}>{{ task.title }}</span>
+    {% if labelled %}
+      <span class="meta"><span class="status {{ state }}">{{ state }}</span></span>
+    {% endif %}
+  {% endif %}
+  {% if outside %}<span class="unseen">not in this view</span>{% endif %}
+</a>

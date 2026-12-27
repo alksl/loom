@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}Plans{% endblock %}
+{% block at_plans %} aria-current="page"{% endblock %}
+{% block content %}
+  <h1>Plans</h1>
+  {% for (heading, plans) in sections %}
+    <section>
+      <h2>{{ heading }}</h2>
+      {% if plans.is_empty() %}
+        <p class="none">None.</p>
+      {% else %}
+        <ul class="rows">
+          {% for plan in plans %}
+            <li>
+              <a href="/plans/{{ plan.slug|urlencode_strict }}">{{ plan.title }}</a>
+              <span class="status {{ plan.status }}">{{ self::words(plan.status) }}</span>
+              {% let progress = plan.progress %}
+              {% include "progress.html" %}
+              <span class="meta">{{ plan.repos.join(", ") }}</span>
+            </li>
+          {% endfor %}
+        </ul>
+      {% endif %}
+    </section>
+  {% endfor %}
+{% endblock %}

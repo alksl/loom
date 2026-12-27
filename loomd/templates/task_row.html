@@ -1,0 +1,6 @@
+{% let entry = related.entry %}
+<span class="status {{ related.state }}">{{ related.state }}</span>
+<a href="{{ address.task(entry.id) }}"{{ address.in_place() }}>{{ entry.title }}</a>
+{%- if let Some(plan) = entry.plan %}
+  <a class="meta" href="/plans/{{ plan|urlencode_strict }}">{{ plan }}</a>
+{%- endif %}

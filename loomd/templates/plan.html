@@ -1,0 +1,73 @@
+{% extends "base.html" %}
+{% block title %}{{ plan.title }}{% endblock %}
+{% block at_plans %} aria-current="true"{% endblock %}
+{% block layout %}broad{% if panel.is_some() %} beside{% endif %}{% endblock %}
+{% block content %}
+  <div class="reading">
+    <h1>{{ plan.title }}</h1>
+    <p class="summary">
+      <span class="status {{ plan.status }}">{{ self::words(plan.status) }}</span>
+      {% let progress = plan.progress %}
+      {% include "progress.html" %}
+    </p>
+    <dl class="facts">
+      <dt>Plan</dt><dd>{{ plan.slug }}</dd>
+      {% if !plan.repos.is_empty() %}<dt>Repos</dt><dd>{{ plan.repos.join(", ") }}</dd>{% endif %}
+      {% if let Some(doc) = plan.doc %}<dt>Doc</dt><dd>{{ doc }}</dd>{% endif %}
+      <dt>Created</dt><dd>{% let at = plan.created %}{% include "time.html" %}</dd>
+    </dl>
+    {% if let Some(goal) = plan.goal %}
+      <section>
+        <h2>Goal</h2>
+        <p class="goal">{{ goal }}</p>
+      </section>
+    {% endif %}
+    <section>
+      <h2>Overview</h2>
+      {% if plan.body.trim().is_empty() %}
+        <p class="none">None.</p>
+      {% else %}
+        <div class="markdown">{{ self::rendered(plan.body) }}</div>
+      {% endif %}
+    </section>
+    <div class="steps-head">
+      <h2>Steps</h2>
+      <nav class="switch" aria-label="Steps as">
+        {% for (view, address) in views %}
+          <a href="{{ address }}" hx-boost="true"
+            {%- if *view == self.view %} aria-current="page"{% endif %}>
+            {{- "{:?}"|format(view) -}}
+          </a>
+        {% endfor %}
+      </nav>
+    </div>
+  </div>
+  {% match steps %}
+    {% when Steps::Board(board) %}
+      {{ board }}
+    {% when Steps::Graph(graph) %}
+      {{ graph }}
+  {% endmatch %}
+  <div class="reading">
+    {% if !dropped.is_empty() %}
+      <section>
+        <h2>Dropped</h2>
+        <ul class="steps">
+          {% for step in dropped %}
+            <li>
+              <span class="status dropped">dropped</span>
+              <a id="card-{{ step.id }}" href="{{ address.task(step.id) }}"{{ address.in_place() }}>
+                {{- step.title -}}
+              </a>
+            </li>
+          {% endfor %}
+        </ul>
+      </section>
+    {% endif %}
+    {% let replies = plan.replies %}
+    {% include "replies.html" %}
+  </div>
+  {% if let Some(panel) = panel %}
+    {{ panel }}
+  {% endif %}
+{% endblock %}

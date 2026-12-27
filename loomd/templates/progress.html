@@ -1,0 +1,10 @@
+<span class="progress">
+  {%- if progress.total() > 0 -%}
+    <progress max="{{ progress.total() }}" value="{{ progress.done }}"></progress>
+    {{ progress.done }}/{{ progress.total() }} done
+    {%- if progress.dropped > 0 %}, {% endif -%}
+  {%- else if progress.dropped == 0 -%}
+    no steps
+  {%- endif -%}
+  {%- if progress.dropped > 0 %}{{ progress.dropped }} dropped{% endif -%}
+</span>

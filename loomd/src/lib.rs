@@ -11,3 +11,4 @@ pub mod paths;
 pub mod plan;
 pub mod repos;
 pub mod task;
+pub mod web;

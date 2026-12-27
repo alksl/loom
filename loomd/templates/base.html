@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{% block title %}{% endblock %} · loom</title>
+    <link rel="icon" href="/static/icon.svg">
+    <link rel="stylesheet" href="/static/style.css">
+    <meta name="htmx-config"
+      content='{"includeIndicatorCSS":false,"morphIgnore":["data-htmx-powered","open"]}'>
+    <script src="/static/htmx.js" defer></script>
+    <script src="/static/board.js" defer></script>
+    <script src="/static/live.js" type="module"></script>
+  </head>
+  <body hx-sync="main:replace">
+    <header class="site">
+      <a class="home" href="/">loom</a>
+      <nav id="views">
+        <a href="{% block to_board %}/{% endblock %}"{% block at_board %}{% endblock %}>Board</a>
+        <a href="{% block to_graph %}/graph{% endblock %}"
+          {%- block at_graph %}{% endblock %}>Graph</a>
+        <a href="/plans"{% block at_plans %}{% endblock %}>Plans</a>
+        <a href="/notes"{% block at_notes %}{% endblock %}>Notes</a>
+      </nav>
+      <p id="news" role="status"></p>
+    </header>
+    <main class="{% block layout %}reading{% endblock %}" tabindex="-1" hx-history-elt
+      hx-target:inherited="main" hx-select:inherited="main"
+      hx-select-oob:inherited="#views:outerMorph"
+      hx-swap:inherited="outerMorph show:none" hx-sync:inherited="main:replace"
+      data-version="{{ askama::get_value::<String>("version")? }}">
+      {% block content %}{% endblock %}
+    </main>
+  </body>
+</html>

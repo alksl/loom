@@ -1,0 +1,106 @@
+<ul class="legend">
+  <li>
+    <svg width="40" height="12">
+      <g class="arrow">
+        <path class="line" d="M0 6H35"/>
+        <path class="head" d="M40 6l-9 -5v10z"/>
+      </g>
+    </svg>
+    from a blocker to a task that waits for it
+  </li>
+  <li>
+    <svg width="40" height="12">
+      <g class="arrow met">
+        <path class="line" d="M0 6H35"/>
+        <path class="head" d="M40 6l-9 -5v10z"/>
+      </g>
+    </svg>
+    the blocker is done
+  </li>
+  {% if self.has_between() %}
+    <li>
+      <svg width="40" height="12">
+        <g class="arrow between">
+          <path class="line" d="M0 6H35"/>
+          <path class="head" d="M40 6l-9 -5v10z"/>
+        </g>
+      </svg>
+      between plans
+    </li>
+  {% endif %}
+  {% if self.has_cycle() %}
+    <li>
+      <svg width="40" height="12">
+        <g class="arrow closes">
+          <path class="line" d="M0 6H35"/>
+          <path class="head" d="M40 6l-9 -5v10z"/>
+        </g>
+      </svg>
+      closes a cycle, whose tasks all wait for each other
+    </li>
+  {% endif %}
+  {% if self.has_outside() %}
+    <li>
+      <span class="swatch outside"></span>
+      left out by this view, but blocks or waits for a task in it
+    </li>
+  {% endif %}
+</ul>
+<div class="scroller" tabindex="0" role="region" aria-label="Graph">
+  <svg class="graph" width="{{ width }}" height="{{ height }}">
+    {% for band in bands %}
+      {% let at = band.place.body %}
+      {% if !band.boxes.is_empty() %}
+        <rect class="lane" x="{{ at.x }}" y="{{ at.y }}"
+          width="{{ at.width }}" height="{{ at.height }}" rx="6"/>
+      {% endif %}
+    {% endfor %}
+    <g aria-hidden="true">
+      {% for arrow in arrows %}
+        <g class="arrow{% if arrow.between %} between{% endif %}{% if arrow.met %} met
+          {%- endif %}{% if arrow.closes.is_some() %} closes{% endif %}"
+          data-from="{{ arrow.from }}" data-to="{{ arrow.to }}">
+          <path class="line" d="{{ arrow.line }}"/><path class="head" d="{{ arrow.head }}"/>
+          {% if let Some((x, y)) = arrow.closes %}
+            <text x="{{ x }}" y="{{ y + 4 }}">cycle</text>
+          {% endif %}
+        </g>
+      {% endfor %}
+    </g>
+    {% for band in bands %}
+      <g class="band" data-plan="{% if let Some(plan) = band.plan %}{{ plan.slug }}{% endif %}">
+        {% let at = band.place.head %}
+        <foreignObject data-passed="{{ band.passed|join(" ") }}"
+          x="{{ at.x }}" y="{{ at.y }}" width="{{ at.width }}" height="{{ at.height }}">
+          <header>
+            {% if let Some(plan) = band.plan %}
+              {% include "plan_head.html" %}
+            {% else %}
+              <h2>No plan</h2>
+            {% endif %}
+          </header>
+        </foreignObject>
+        {% for drawn in band.boxes %}
+          {% if band.starts_loose(loop.index0) %}
+            {% if let Some(at) = band.place.loose %}
+              <foreignObject x="{{ at.x }}" y="{{ at.y }}"
+                width="{{ at.width }}" height="{{ at.height }}">
+                <p class="none">No dependencies</p>
+              </foreignObject>
+            {% endif %}
+          {% endif %}
+          {% let at = drawn.place %}
+          {% let card = drawn.card %}
+          {% let state = drawn.state %}
+          {% let labelled = true %}
+          {% let outside = drawn.outside %}
+          {% let cut = drawn.cut %}
+          <foreignObject x="{{ at.x }}" y="{{ at.y }}"
+            width="{{ at.width }}" height="{{ at.height }}">
+            {% include "card.html" %}
+          </foreignObject>
+        {% endfor %}
+      </g>
+    {% endfor %}
+  </svg>
+</div>

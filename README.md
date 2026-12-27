@@ -36,6 +36,8 @@ shows up in Neovim and in a Claude session.
   [Lua API](loom.nvim/README.md#lua-api).
 - **A shell or script:** `loom note`, `loom task` and `loom plan`, with `--json` for a method's raw
   result. See [the CLI](loomd/README.md#the-cli).
+- **A browser:** `loom web`, read-only pages on this machine. See
+  [the CLI](loomd/README.md#the-cli).
 - **A Claude session:** MCP tools such as `notes_list`, `task_claim` and `plan_get`, and notes and
   tasks pushed to the session. See [`claude/`](claude/README.md).
 - **Your own client:** JSON-RPC lines on the socket, with the methods `note.*`, `task.*` and

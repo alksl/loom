@@ -1,0 +1,32 @@
+<article class="note" id="note-{{ note.id }}">
+  <h2>{{ note.place() }}</h2>
+  <p class="summary">
+    <span class="status {{ self::word(note.status) }}">{{ self::word(note.status) }}</span>
+    {% if note.kind != "review" %}<span class="meta">{{ note.kind }}</span>{% endif %}
+    {% if note.is_on_whole_file() %}<span class="meta">the whole file</span>{% endif %}
+    <span class="meta">{{ note.repo_name }}</span>
+    <span class="meta">{{ note.repo.branch }}</span>
+    {% if note.repo_name != note.repo.worktree %}
+      <span class="meta" title="{{ note.repo.worktree }}">
+        {{- self::last_part(note.repo.worktree) -}}
+      </span>
+    {% endif %}
+    <span class="meta">{% let at = note.created %}{% include "time.html" %}</span>
+  </p>
+  {% if let Some((rev, subject)) = note.commit() %}
+    <p class="summary meta">
+      <span>commit <code title="{{ rev }}">{{ self::short(rev) }}</code></span>
+      {% if let Some(subject) = subject %}<span>{{ subject }}</span>{% endif %}
+    </p>
+  {% endif %}
+  {% if let Some(doubt) = note.doubt() %}<p class="doubt">{{ doubt }}</p>{% endif %}
+  {% if let Some(snippet) = note.snippet() %}
+    <pre class="snippet"><code>{{ snippet }}</code></pre>
+  {% endif %}
+  {% if !note.body.trim().is_empty() %}
+    <div class="markdown">{{ self::rendered(note.body) }}</div>
+  {% endif %}
+  {% for reply in note.replies %}
+    {% include "reply.html" %}
+  {% endfor %}
+</article>

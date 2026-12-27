@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block title %}Board{% endblock %}
+{% block to_board %}{{ form.filters.at("/") }}{% endblock %}
+{% block to_graph %}{{ form.filters.at("/graph") }}{% endblock %}
+{% block at_board %} aria-current="page"{% endblock %}
+{% block layout %}wide{% if panel.is_some() %} beside{% endif %}{% endblock %}
+{% block content %}
+  <h1 class="unseen">Board</h1>
+  {{ form }}
+  {% if !board.is_empty() %}
+    {{ board }}
+  {% else if form.filters.any() %}
+    <p class="notice">
+      No task matches this filter. <a href="/" hx-boost="true">Show all tasks</a>
+    </p>
+  {% else %}
+    <p class="notice">There is nothing on the board.</p>
+  {% endif %}
+  {% if let Some(panel) = panel %}
+    {{ panel }}
+  {% endif %}
+{% endblock %}

@@ -1,0 +1,27 @@
+<form class="filters" action="{{ path }}" hx-boost="true" hx-trigger="change, submit">
+  {% let chosen = filters.repo %}
+  {% include "repo_filter.html" %}
+  <label>Plan
+    <select name="plan">
+      <option value="">All</option>
+      {% for (slug, title) in plans %}
+        <option value="{{ slug }}"
+          {%- if *slug == filters.plan %} selected{% endif %}>{{ title }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  {% let asked = !filters.finished.is_empty() %}
+  {% if let Some(finished) = finished %}
+    {% if *finished > 0 || asked %}
+      <label>
+        <input type="checkbox" name="finished" value="1"{% if asked %} checked{% endif %}>
+        Show {{ finished }} finished task{{ finished|pluralize }} in no plan
+      </label>
+    {% endif %}
+  {% endif %}
+  {% if !filters.task.is_empty() %}
+    <input type="hidden" name="task" value="{{ filters.task }}">
+  {% endif %}
+  <noscript><button>Filter</button></noscript>
+  {% if filters.any() %}<a href="{{ path }}" hx-boost="true">Clear</a>{% endif %}
+</form>

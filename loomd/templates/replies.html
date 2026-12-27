@@ -1,0 +1,8 @@
+<section>
+  <h2>Replies</h2>
+  {% for reply in replies %}
+    {% include "reply.html" %}
+  {% else %}
+    <p class="none">None.</p>
+  {% endfor %}
+</section>

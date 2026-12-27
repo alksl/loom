@@ -1,0 +1,6 @@
+<h2>
+  <a id="plan-{{ plan.slug }}" href="/plans/{{ plan.slug|urlencode_strict }}">{{ plan.title }}</a>
+</h2>
+<span class="status {{ plan.status }}">{{ self::words(plan.status) }}</span>
+{% let progress = plan.progress %}
+{% include "progress.html" %}

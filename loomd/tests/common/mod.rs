@@ -35,19 +35,22 @@ impl Daemon {
         std::fs::create_dir_all(&vault).unwrap();
         setup(&vault);
         let socket = dir.path().join("run/loomd.sock");
-        let child = Command::new(env!("CARGO_BIN_EXE_loomd"))
-            .arg("--socket")
-            .arg(&socket)
-            .arg("--vault")
-            .arg(&vault)
-            .arg("--db")
-            .arg(dir.path().join("index.db"))
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let child = spawn(dir.path(), &socket);
         let mut daemon = Daemon { child, dir, socket };
         daemon.wait_for_socket();
         daemon
+    }
+
+    /// Stops loomd, so its clients see the connection close.
+    pub fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    /// Starts loomd again on the same socket, vault and database.
+    pub fn start_again(&mut self) {
+        self.child = spawn(self.dir.path(), &self.socket);
+        self.wait_for_socket();
     }
 
     pub fn wait_for_socket(&mut self) {
@@ -65,6 +68,10 @@ impl Daemon {
         self.dir.path().join("vault")
     }
 
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
     pub fn client(&self) -> Client {
         Client::connect(&self.socket)
     }
@@ -79,6 +86,19 @@ impl Daemon {
         }
         out
     }
+}
+
+fn spawn(dir: &Path, socket: &Path) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_loomd"))
+        .arg("--socket")
+        .arg(socket)
+        .arg("--vault")
+        .arg(dir.join("vault"))
+        .arg("--db")
+        .arg(dir.join("index.db"))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
 }
 
 impl Drop for Daemon {

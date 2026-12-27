@@ -1,0 +1,14 @@
+<aside id="panel" class="panel" data-task="{{ id }}" tabindex="-1" aria-label="Task">
+  <nav>
+    {% if detail.is_ok() %}
+      <a href="/tasks/{{ id|urlencode_strict }}">Open as a page</a>
+    {% endif %}
+    <a class="close" href="{{ address.closed() }}"{{ address.in_place() }}>Close</a>
+  </nav>
+  {% match detail %}
+    {% when Ok(detail) %}
+      {% include "task_detail.html" %}
+    {% when Err(message) %}
+      <p>{{ message }}</p>
+  {% endmatch %}
+</aside>

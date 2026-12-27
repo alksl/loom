@@ -1,0 +1,9 @@
+<label>Repo
+  <select name="repo">
+    <option value="">All</option>
+    {% for repo in repos %}
+      <option value="{{ repo }}"
+        {%- if self::is_same_repo(repo, chosen) %} selected{% endif %}>{{ repo }}</option>
+    {% endfor %}
+  </select>
+</label>

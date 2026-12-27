@@ -6,12 +6,17 @@ license = "MIT"
 description = "The loom vault daemon and CLI"
 
 [dependencies]
+askama = "0.16.1"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "query", "tokio"] }
 clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4.6.11"
+form_urlencoded = "1.2.2"
+futures-util = { version = "0.3.34", default-features = false }
 gix = { version = "0.90.0", default-features = false, features = ["revision", "sha1"] }
 humantime = "2.4.0"
 listenfd = "1.0.2"
 notify = "8.2.2"
+pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 rmcp = { version = "3.10.0", features = ["server", "macros", "transport-io"] }
 rusqlite = { version = "0.42.0", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -19,6 +24,6 @@ serde_json = "1"
 serde_yaml = "0.9"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "signal", "macros"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "signal", "macros", "net", "sync", "time"] }
 toml = "1.2.1"
 ulid = "3.0.0"

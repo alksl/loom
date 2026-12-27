@@ -1,0 +1,47 @@
+<div class="scroller" tabindex="0" role="region" aria-label="Board">
+  <div class="board">
+    <div class="columns">
+      {% for state in COLUMNS %}
+        <div class="status {{ state }}">
+          {{ state }} <span class="count">{{ self.count(loop.index0) }}</span>
+        </div>
+      {% endfor %}
+    </div>
+    {% for row in rows %}
+      <section class="row" data-plan="{% if let Some(plan) = row.plan %}{{ plan.slug }}{% endif %}">
+        {% if headed %}
+          <header>
+            {% if let Some(plan) = row.plan %}
+              {% include "plan_head.html" %}
+            {% else %}
+              <h2>No plan</h2>
+            {% endif %}
+          </header>
+        {% endif %}
+        {% if row.is_empty() %}
+          <p class="none">
+            {% if row.is_dropped() %}Every step is dropped.{% else %}No steps yet.{% endif %}
+          </p>
+        {% else %}
+          <div class="cells">
+            {% for cell in row.cells %}
+              <div class="cell" data-state="{{ cell.state }}">
+                {% if !cell.cards.is_empty() %}
+                  {% let cards = cell.cards %}
+                  {% include "cards.html" %}
+                {% endif %}
+                {% if !cell.folded.is_empty() %}
+                  <details>
+                    <summary>{{ cell.folded.len() }} more</summary>
+                    {% let cards = cell.folded %}
+                    {% include "cards.html" %}
+                  </details>
+                {% endif %}
+              </div>
+            {% endfor %}
+          </div>
+        {% endif %}
+      </section>
+    {% endfor %}
+  </div>
+</div>

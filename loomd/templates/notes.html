@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block title %}Review notes{% endblock %}
+{% block at_notes %} aria-current="page"{% endblock %}
+{% block content %}
+  <h1>Review notes</h1>
+  <form class="filters" action="{{ PATH }}" hx-boost="true" hx-trigger="change, submit">
+    {% let chosen = filters.repo %}
+    {% include "repo_filter.html" %}
+    <label>Status
+      <select name="status">
+        {% for (value, name, count) in statuses %}
+          {% let is_chosen = *value == filters.status
+            || value.is_empty() && filters.status() == "open" %}
+          <option value="{{ value }}"
+            {%- if is_chosen %} selected{% endif %}>{{ name }} ({{ count }})</option>
+        {% endfor %}
+      </select>
+    </label>
+    <noscript><button>Filter</button></noscript>
+    {% if filters.any() %}<a href="{{ PATH }}" hx-boost="true">Clear</a>{% endif %}
+  </form>
+  {% if !unreadable.is_empty() %}
+    <ul class="unreadable">
+      {% for note in unreadable %}
+        <li>{{ note.file.display() }} cannot be read: {{ note.reason }}</li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+  {% for note in notes %}
+    {% include "note.html" %}
+  {% endfor %}
+  {% if notes.is_empty() %}
+    {% if !any %}
+      <p class="notice">There are no review notes.</p>
+    {% else if unreadable.is_empty() && filters.status() == "open" && self.addressed > 0 %}
+      <p class="notice">
+        No note is open.
+        <a href="{{ self::with_fields(
+            PATH,
+            [("repo", filters.repo.as_str()), ("status", "addressed")],
+          ) }}"
+          hx-boost="true">Show the {{ addressed }} addressed</a>
+      </p>
+    {% else if unreadable.is_empty() || !filters.repo.is_empty() %}
+      <p class="notice">
+        No note matches this filter.
+        <a href="{{ PATH }}?status=all" hx-boost="true">Show all notes</a>
+      </p>
+    {% endif %}
+  {% endif %}
+{% endblock %}

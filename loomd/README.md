@@ -23,6 +23,38 @@ params object as JSON on stdin and prints the result as JSON, for source scripts
 <slug>` prints a `/goal` command built from the plan's goal, which `claude -p "$(loom plan goal
 <slug>)"` uses to start a worker, and fails when the plan has no goal.
 
+`loom web` shows the vault in a browser. It opens on a board of what is waiting, ready, doing and
+done, with a row for each proposed or started plan and one for tasks in no plan. A card opens its
+task beside the board, and the open task and the repo and plan filters are part of the address, so a
+view can be bookmarked. Pointing at a card, or reaching it with Tab, marks the tasks that block it
+and the tasks it blocks. There is a list of all plans, and a page for each plan, with its steps as a
+board or a graph, and each task.
+
+`/graph` shows the same tasks as boxes with an arrow from each blocker to what waits for it, plan by
+plan and from left to right in the order they can be done. An arrow whose blocker is done is
+lighter, so the dark ones are what holds things up. A task that a filter leaves out is still drawn,
+with a dotted border, when it blocks or waits for one that is shown. Tasks in no plan are drawn only
+that way.
+
+`/notes` shows the review notes, newest first, each with its file and lines, code, text and replies.
+It shows the open ones unless you ask for the addressed ones or all, and filters by repo; a note
+from a worktree without a remote goes under the worktree's path. The line numbers are those of the
+last `note.refresh`, since the page never asks for one: refreshing writes to the notes.
+
+Open pages follow the vault: a change made through loomd, or by saving one of its files, shows
+within two seconds. The exception is a file saved so that it no longer parses, which loomd sends no
+event for: the page then keeps the old text until something else changes. What you are doing stays
+as it is, such as the scroll position, the open task and the focus. An update waits while you have a
+list open, text selected or a mouse button down. When a page is not up to date for longer than a
+moment, a line at the top says why and from when the page is, and goes away once it has caught up. A
+tab that is hidden catches up when you come back to it.
+
+It runs until you stop it and prints its address, `http://127.0.0.1:7717`; `--port` changes the
+port, and `--port 0` lets the system choose one. Nothing can be changed from the pages, and the
+server answers only requests to `127.0.0.1` or `localhost`. It can start before loomd does: a page
+says when loomd cannot be reached, and loads once it can. It keeps a connection to loomd open, so
+where systemd listens on loomd's socket, stopping only `loomd.service` starts loomd again.
+
 These run without loomd:
 
 - `loom note inspect <path>...`, `loom task inspect` and `loom plan inspect` print how loom parses
@@ -64,6 +96,7 @@ A variable already set keeps its value. `loom init` writes no files and starts n
 | `daemon/repo.rs` | what loomd reads from git: a worktree's remote and branch, a repo's worktrees |
 | `client.rs` | the CLI's and `loom mcp`'s socket client; responses and events share a connection |
 | `mcp.rs` | `loom mcp` |
+| `web.rs`, `web/` | `loom web`; its templates are in `loomd/templates/`, htmx in `loomd/assets/` |
 | `note.rs` | the note files |
 | `anchor.rs` | anchor refresh, which relocates a note's anchor against its worktree's git history |
 | `task.rs`, `plan.rs`, `categories.rs` | the v2 task and plan files and `categories.toml` |

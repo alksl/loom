@@ -1,0 +1,92 @@
+{% let task = detail.task %}
+<h1>{{ task.title }}</h1>
+<p class="summary">
+  <span class="status {{ detail.state }}">{{ detail.state }}</span>
+  {% if detail.state == State::Doing && task.blocked %}
+    <span class="blocked">blocked</span>
+  {% endif %}
+  {% if task.archived %}<span class="meta">archived</span>{% endif %}
+  {% if let Some(claim) = task.claimed_by %}
+    <span class="meta" title="{{ claim }}">claimed by {{ self::holder(claim) }}</span>
+  {% endif %}
+</p>
+<dl class="facts">
+  <dt>Task</dt><dd>{{ task.id }}</dd>
+  {% if let Some(plan) = task.plan %}
+    <dt>Plan</dt><dd><a href="/plans/{{ plan|urlencode_strict }}">{{ plan }}</a></dd>
+  {% endif %}
+  {% if let Some(repo) = task.repo %}<dt>Repo</dt><dd>{{ repo }}</dd>{% endif %}
+  {% if let Some(worktree) = task.worktree %}<dt>Worktree</dt><dd>{{ worktree }}</dd>{% endif %}
+  {% if let Some(claim) = task.claimed_by %}<dt>Claimed by</dt><dd>{{ claim }}</dd>{% endif %}
+  {% if let Some(url) = task.url %}
+    <dt>Link</dt>
+    <dd>
+      {% if markdown::is_allowed(url) %}
+        <a href="{{ url }}">{{ url }}</a>
+      {% else %}
+        {{ url }}
+      {% endif %}
+    </dd>
+  {% endif %}
+  {% if let Some(category) = task.category %}<dt>Category</dt><dd>{{ category }}</dd>{% endif %}
+  {% if !task.tags.is_empty() %}<dt>Tags</dt><dd>{{ task.tags.join(", ") }}</dd>{% endif %}
+  <dt>Priority</dt><dd>{{ task.priority }}</dd>
+  <dt>Created</dt><dd>{% let at = task.created %}{% include "time.html" %}</dd>
+</dl>
+<section>
+  <h2>Blocked by</h2>
+  {% if detail.blockers.is_empty() %}
+    <p class="none">None.</p>
+  {% else %}
+    <ul class="steps">
+      {% for blocker in detail.blockers %}
+        <li>
+          {% if let Some(related) = blocker.found %}
+            {% include "task_row.html" %}
+          {% else %}
+            {{ blocker.id }} <span class="meta">no longer exists</span>
+          {% endif %}
+        </li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+</section>
+<section>
+  <h2>Blocks</h2>
+  {% if detail.blocks.is_empty() %}
+    <p class="none">None.</p>
+  {% else %}
+    <ul class="steps">
+      {% for related in detail.blocks %}
+        <li>
+          {% include "task_row.html" %}
+        </li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+</section>
+{% if let Some(request) = task.request %}
+  <section>
+    <h2>Request</h2>
+    {% let reply = request %}
+    {% include "reply.html" %}
+  </section>
+{% endif %}
+<section>
+  <h2>Description</h2>
+  {% if task.body.trim().is_empty() %}
+    <p class="none">None.</p>
+  {% else %}
+    <div class="markdown">{{ self::rendered(task.body) }}</div>
+  {% endif %}
+</section>
+<section>
+  <h2>Research</h2>
+  {% if let Some(research) = task.research %}
+    <div class="markdown">{{ self::rendered(research.text) }}</div>
+  {% else %}
+    <p class="none">None.</p>
+  {% endif %}
+</section>
+{% let replies = task.replies %}
+{% include "replies.html" %}

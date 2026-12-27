@@ -1,0 +1,7 @@
+<article class="reply">
+  <header>
+    <strong>{{ reply.author }}</strong>
+    {% let at = reply.at %}{% include "time.html" %}
+  </header>
+  <div class="markdown">{{ self::rendered(reply.body) }}</div>
+</article>

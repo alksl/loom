@@ -1,0 +1,11 @@
+<ul>
+  {% for card in cards %}
+    <li>
+      {% let state = cell.state %}
+      {% let labelled = false %}
+      {% let outside = false %}
+      {% let cut = false %}
+      {% include "card.html" %}
+    </li>
+  {% endfor %}
+</ul>

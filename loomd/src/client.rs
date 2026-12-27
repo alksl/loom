@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,6 +36,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 pub struct Client {
     writer: Mutex<UnixStream>,
+    /// The same connection outside the writer's lock, so `close` works while a write is stuck.
+    socket: UnixStream,
     pending: Arc<Mutex<Pending>>,
     next_id: AtomicU64,
     events: Mutex<Option<Receiver<Value>>>,
@@ -55,12 +58,14 @@ impl Client {
             source,
         })?;
         let reader = BufReader::new(writer.try_clone()?);
+        let stream = writer.try_clone()?;
         let pending = Arc::new(Mutex::new(Pending::default()));
         let (events_tx, events) = mpsc::channel();
         let shared = Arc::clone(&pending);
         std::thread::spawn(move || read(reader, &shared, &events_tx));
         Ok(Client {
             writer: Mutex::new(writer),
+            socket: stream,
             pending,
             next_id: AtomicU64::new(0),
             events: Mutex::new(Some(events)),
@@ -96,6 +101,13 @@ impl Client {
     pub fn is_closed(&self) -> bool {
         lock(&self.pending).closed
     }
+
+    /// Ends the connection, which fails every waiting call. Dropping a client leaves its reader
+    /// thread, and so the connection, waiting on loomd.
+    pub fn close(&self) {
+        // It fails only when the connection is already gone.
+        let _ = self.socket.shutdown(Shutdown::Both);
+    }
 }
 
 /// Routes each line loomd sends until the connection closes, then fails every waiting call.
@@ -130,4 +142,34 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixListener;
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn close_fails_the_waiting_call_and_ends_the_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("loomd.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let client = Arc::new(Client::connect(&socket).unwrap());
+        let mut server = BufReader::new(listener.accept().unwrap().0);
+        let caller = Arc::clone(&client);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || tx.send(caller.call("plan.list", json!({}))));
+        let mut line = String::new();
+        server.read_line(&mut line).unwrap();
+
+        client.close();
+
+        let result = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(result, Err(Error::Closed)), "{result:?}");
+        assert!(client.is_closed());
+        line.clear();
+        assert_eq!(server.read_line(&mut line).unwrap(), 0);
+    }
 }

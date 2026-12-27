@@ -46,6 +46,13 @@ enum Command {
     Reindex,
     /// Serve MCP on stdio for a Claude session, bridging to loomd
     Mcp,
+    /// Show the vault's plans, tasks and review notes in a browser, read-only, on this machine
+    /// alone
+    Web {
+        /// The port to listen on; 0 lets the system choose one
+        #[arg(long, default_value_t = loomd::web::PORT)]
+        port: u16,
+    },
     /// Print shell code that sets loom's environment and completions: eval "$(loom init)"
     Init {
         /// zsh, bash or fish [default: from $SHELL]
@@ -379,6 +386,7 @@ fn main() -> ExitCode {
         } => repo_list(cli.socket, cli.json),
         Command::Reindex => reindex(cli.socket, cli.json),
         Command::Mcp => loomd::mcp::run(cli.socket).map(|()| ExitCode::SUCCESS),
+        Command::Web { port } => loomd::web::run(cli.socket, port).map(|()| ExitCode::SUCCESS),
         Command::Init { shell } => init(cli.socket, shell),
     };
     match result {
