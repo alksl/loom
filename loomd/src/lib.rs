@@ -6,6 +6,7 @@ pub mod client;
 pub mod daemon;
 pub mod follow;
 pub mod follow_set;
+pub mod inbox;
 pub mod index;
 pub mod kept;
 pub mod labels;

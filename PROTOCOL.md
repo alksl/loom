@@ -359,8 +359,8 @@ description = "A build of mine failed."
 ```
 
 `name` and `description` are required, `examples` is optional, and names are unique. The rules, the
-local model and the Claude triager all read this list. loomd rereads the file when it changes. When
-the file defines categories, every method that writes `category` rejects a name not in it with
+local model and a session that triages all read this list. loomd rereads the file when it changes.
+When the file defines categories, every method that writes `category` rejects a name not in it with
 `-32602`. When it is missing, any name is accepted.
 
 A task **needs triage** when it has no `category`, when the file defines categories and its
@@ -863,8 +863,8 @@ needs no further request: loomd may be gone, or the task deleted, by the time an
 - **`task.needs_triage`**, params Task, plus `"added": true` for a new one. Sent when a task comes
   to be open or doing and in need of triage: a new one that needs it, a write that clears its
   category or lowers its confidence below the threshold, or a reopen of a task that was never
-  triaged. It follows the `task.added` or `task.changed` of the same write. A Claude triager follows
-  this event and answers with `task.set`.
+  triaged. It follows the `task.added` or `task.changed` of the same write. A session that triages
+  follows this event and answers with `task.set`.
 - **`task.unblocked`**, params `{id, title, claimed_by, plan, repo, worktree}`. Sent for each open
   or doing task whose last open blocker just became done or dropped, or was deleted, or was taken
   out of its `blocked_by` by a write to the task itself, after the `task.changed` of that write.

@@ -65,19 +65,13 @@ open session reconnects and so starts it again.
    loom note list
    ```
 
-2. In one worktree, start a session with the channel on, and accept the development-channels
-   dialog. The startup notice names `plugin:loom@loom`, and `/mcp` lists `plugin:loom:loom` as
-   connected.
-
-   ```sh
-   claude --dangerously-load-development-channels plugin:loom@loom
-   ```
-
-3. In a different worktree, start a plain session:
+2. In one worktree, start a session. `/mcp` lists `plugin:loom:loom` as connected.
 
    ```sh
    claude
    ```
+
+3. In a different worktree, start another.
 
 4. In nvim in the first worktree, add a note on two lines of the current file:
 

@@ -28,7 +28,8 @@ repo's code before writing its steps. Skip a repo marked `missing` or with an `e
 3. `plan_expand {slug, parent, steps, revision}` adds children to a step as the work reaches it;
    there is no need to detail every step up front.
 4. `plan_start {slug}` only once the person agrees to the plan.
-5. Start a worker with the plan's goal as its `/goal`: `claude -p "$(loom plan goal <slug>)"`.
+5. Start a session on it with the plan's goal as its `/goal`:
+   `claude -p "$(loom plan goal <slug>)"`.
 
 ## Revise
 

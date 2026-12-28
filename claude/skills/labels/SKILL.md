@@ -45,7 +45,8 @@ and not for you:
 - Every session holding the identical set follows it too, and one's unfollow ends it for all.
 - A later session that takes the set follows it from the start. It is told what that is once, and is
   pushed what happened while nobody held the set, after its unread messages. That is the newest 200
-  changes, each cut to a line: read the task, plan or note before you act on one.
+  changes, each cut to a line, with the time it happened in `at` among its attributes: read the
+  task, plan or note before you act on one.
 - Follow after you take labels. A follow from before that, or while you are refused, is yours alone
   and ends with the session.
 - A set nobody holds for 30 days loses its follows, and a session that takes it later is not told.

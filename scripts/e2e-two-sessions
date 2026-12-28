@@ -126,7 +126,6 @@ run_session() {
     # Bash(git:*) misses a chained `cd … && git …`; ~1 run in 5 stalls on it. Accepted: don't widen.
     timeout "$session_timeout" claude -p "$prompt" \
       --plugin-dir "$root/claude" \
-      --dangerously-load-development-channels plugin:loom@inline \
       --setting-sources project,local \
       --permission-mode dontAsk \
       --allowedTools 'mcp__plugin_loom_loom__*' 'Bash(git:*)' Read Write Edit Skill \

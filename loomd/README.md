@@ -28,7 +28,7 @@ commit. `loom task list --ready` lists the tasks a claim would take now, and `lo
 --force` claims a task whose blockers are still open. `loom task upsert` reads one `task.upsert`
 params object as JSON on stdin and prints the result as JSON, for source scripts. `loom plan goal
 <slug>` prints a `/goal` command built from the plan's goal, which `claude -p "$(loom plan goal
-<slug>)"` uses to start a worker, and fails when the plan has no goal.
+<slug>)"` uses to start a session on it, and fails when the plan has no goal.
 
 `loom message send colour=green --from <who> -m <body>` sends to the sessions holding those labels,
 and reads the body from stdin without `-m`. `--from` is required and recorded as stated, since a
@@ -120,7 +120,8 @@ A variable already set keeps its value. `loom init` writes no files and starts n
 | `follow_set.rs` | the files of what label sets follow |
 | `kept.rs` | the files of what label sets missed while no session held them |
 | `mcp.rs` | `loom mcp` |
-| `push.rs` | how `loom mcp` sends its session a push, the one place that knows the mechanism |
+| `push.rs` | what `loom mcp` pushes to its session and when: merged, paced and tried again |
+| `inbox.rs` | how a push gets there, the one place that knows the mechanism |
 | `web.rs`, `web/` | `loom web`; its templates are in `loomd/templates/`, htmx in `loomd/assets/` |
 | `note.rs` | the note files |
 | `labels.rs` | a set of labels: its format, and how two sets compare |

@@ -31,6 +31,7 @@ use crate::client::{self, Client};
 use crate::daemon::{LABELS_HELD, METHOD_NOT_FOUND, NOT_A_RECEIVER, NOT_FOUND, repo};
 use crate::follow::{self, Follows, Reader, Stream, flat, quote};
 use crate::follow_set::FollowSet;
+use crate::inbox::Inbox;
 use crate::kept::Change;
 use crate::labels::{self, Labels};
 use crate::note::Anchor;
@@ -43,6 +44,7 @@ pub fn run(socket: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
     let cwd = std::env::current_dir()?;
     let place = Place::of(&cwd);
     let (pushes, queue) = push::outbox();
+    let inbox = Inbox::of_session()?;
     let untold = Untold::default();
     let wanted = labels_asked(&untold);
     let followed: Arc<Mutex<Follows>> = Arc::default();
@@ -78,11 +80,9 @@ pub fn run(socket: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
         let mut interrupt = signal(SignalKind::interrupt())?;
         let mut terminate = signal(SignalKind::terminate())?;
         let service = bridge.clone().serve(rmcp::transport::stdio()).await?;
-        let peer = service.peer().clone();
-        let handle = runtime.handle().clone();
         let untold = bridge.inner.untold.clone();
         let (sent, receipts) = mpsc::channel();
-        std::thread::spawn(move || queue.send_all(&untold, &peer, &handle, &sent));
+        std::thread::spawn(move || queue.post_all(&untold, inbox.as_ref(), &sent));
         let inner = Arc::clone(&bridge.inner);
         std::thread::spawn(move || report_pushed(&inner, &receipts));
         let inner = Arc::clone(&bridge.inner);
@@ -2502,6 +2502,11 @@ impl ServerHandler for Bridge {
     ) -> Result<CallToolResponse, ErrorData> {
         let cancelled = context.ct.clone();
         let for_session = request.name != "plan_goal_check";
+        if !for_session {
+            // The Stop hook calls it at the end of every turn. No other call shows that the session
+            // reads what it is pushed, since a subagent's looks the same.
+            self.inner.pushes.turn_ended();
+        }
         let id = context.id.clone();
         let call = ToolCallContext::new(self, request, context);
         let response = self.tool_router.call(call).await;
@@ -2516,19 +2521,12 @@ impl ServerHandler for Bridge {
     }
 
     fn get_info(&self) -> ServerConfig {
-        let mut experimental = rmcp::model::ExperimentalCapabilities::new();
-        experimental.insert("claude/channel".to_owned(), Default::default());
-        ServerConfig::new(
-            ServerCapabilities::builder()
-                .enable_tools()
-                .enable_experimental_with(experimental)
-                .build(),
-        )
-        .with_server_info(Implementation::new("loom", env!("CARGO_PKG_VERSION")))
-        .with_instructions(self.instructions())
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("loom", env!("CARGO_PKG_VERSION")))
+            .with_instructions(self.instructions())
     }
 
-    // Channels need a session-based revision: without `initialize` there is no unsolicited push.
+    // A session reads its loom name in the instructions, which `initialize` answers with.
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
         Cow::Borrowed(ProtocolVersion::known_up_to(
             &ProtocolVersion::LATEST_WITH_INITIALIZE,

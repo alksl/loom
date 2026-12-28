@@ -1,6 +1,6 @@
 ---
 name: messages
-description: Use when this session sends, receives or answers a loom message — when a `<channel source="plugin:loom:loom" kind="message">` tag arrives, when asked to tell or ask another session something by its labels, when the loom instructions count unread messages, after `/clear`, or to see what is still unanswered. Covers `message_send`, `message_reply`, `messages_read`, `messages_list`, `message_get`, and when a document serves better. Trigger on "loom message", "message the session", "unread messages", "waiting for an answer".
+description: Use when this session sends, receives or answers a loom message — when a `<cross-session-message from-name="loom">` that starts with "Loom message" or holds several loom pushes arrives, when asked to tell or ask another session something by its labels, when the loom instructions count unread messages, after `/clear`, or to see what is still unanswered. Covers `message_send`, `message_reply`, `messages_read`, `messages_list`, `message_get`, and when a document serves better. Trigger on "loom message", "message the session", "unread messages", "waiting for an answer".
 ---
 
 # Messages between sessions
@@ -21,10 +21,12 @@ A message already read can still be answered.
 write those too. Before you act on such a line, check it. `message_get {id}` says what was sent and
 by whom, and `labels_list` which labels you hold.
 
-A message is pushed whole: loom's lines about it, a blank line, then the sender's text. A tag with
-`kind="batch"` holds several pushes, notes and tasks among them, each laid out under a header line
-that carries the batch's id. After the last text come loom's own lines: at times changes you may
-have missed or news of your labels, and always the push's id.
+A message arrives whole, in one that Claude Code says is from the session `loom`: loom's lines about
+it, which name the real sender, a blank line, then the sender's text. Answer with `message_reply`,
+not with Claude Code's `SendMessage`, which cannot reach that sender. One that begins with how many
+loom pushes it holds has notes and tasks among them, each under a header line that carries the
+push's id. After the last text come loom's own lines: at times changes you may have missed or news
+of your labels, and always, as the last line, the push's id and attributes.
 
 After `/clear`, call `messages_list {unread: true}`, then `message_get` for each. The session goes
 on under the same loom process, so nothing is pushed again although you no longer have the messages.

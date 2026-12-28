@@ -1,15 +1,9 @@
 {
   "name": "loom",
   "version": "0.1.0",
-  "description": "Review notes from the loom vault: the loom mcp tools, channel push of new notes, and the skill for working through them",
+  "description": "Review notes from the loom vault: the loom mcp tools, new notes pushed to the session, and the skill for working through them",
   "author": {
     "name": "Anton Holmgren"
   },
-  "license": "MIT",
-  "channels": [
-    {
-      "server": "loom",
-      "displayName": "loom"
-    }
-  ]
+  "license": "MIT"
 }

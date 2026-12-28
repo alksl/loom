@@ -15,19 +15,8 @@ claude plugin marketplace add /path/to/loom
 claude plugin install loom@loom
 ```
 
-Channels are a research preview, so the push of notes and tasks needs the development flag on every
-session that should receive them. Without it the tools still work and only the push is lost:
-
-```sh
-claude --dangerously-load-development-channels plugin:loom@loom
-```
-
-`server:loom` does not match, because Claude Code names a plugin's server `plugin:loom:loom`, and
-the note arrives as `<channel source="plugin:loom:loom" …>`. `claude --plugin-dir claude` loads the
-plugin for one session without installing it, as `loom@inline`; whether the channel flag accepts
-`plugin:loom@inline` is undocumented and untried. The plugin docs on the marketplace, `--plugin-dir`
-and the channel flag are at https://code.claude.com/docs/en/plugins/create and
-https://code.claude.com/docs/en/channels-reference.
+`claude --plugin-dir claude` loads the plugin for one session without installing it. The plugin docs
+on the marketplace and `--plugin-dir` are at https://code.claude.com/docs/en/plugins/create.
 
 ## What a session gets
 
@@ -100,11 +89,11 @@ tool tells Claude to pass it only when the user asks.
 
 ## Pushed notes
 
-Each note added in the session's worktree arrives as a
-`notifications/claude/channel` notification. So does each note added in a worktree the session
-follows with `notes_follow`, until `notes_unfollow`. Following a plan with `tasks_follow {plan}`
-does the same for the worktrees its open and doing steps point at, until `tasks_unfollow {plan}`. A
-claim's `revisions` stream brings no notes. `notes_list {all: true}` lists every worktree's notes.
+Each note added in the session's worktree is pushed to it. So is each note added in a worktree the
+session follows with `notes_follow`, until `notes_unfollow`. Following a plan with
+`tasks_follow {plan}` does the same for the worktrees its open and doing steps point at, until
+`tasks_unfollow {plan}`. A claim's `revisions` stream brings no notes. `notes_list {all: true}`
+lists every worktree's notes.
 
 A note arrives once however many of these reach it, and names every matching step in `step` and its
 plan in `plan`, comma-separated, a note in the session's own worktree included. The steps are those
@@ -164,20 +153,50 @@ which it has pushed for which label set, and drops those for as long as its proc
 reconnect repeats nothing, and a restarted session gets what is still unread. A push that Claude
 Code drops is not repeated by the same process; `messages_list {unread: true}` finds the message.
 
-The bridge tells loomd when a push has gone out, which is what a message's `pushed` records. It does
-not mean that the session has seen it.
+The bridge tells loomd when the session's inbox took a push, which is what a message's `pushed`
+records. It does not mean that the session has seen it.
+
+## How a push is delivered
+
+`loom mcp` posts each push to its own session's
+[inbox](https://code.claude.com/docs/en/cross-session-messaging#the-sessions-inbox-socket), the
+socket Claude Code names in `CLAUDE_CODE_MESSAGING_SOCKET`. That wakes an idle session. The line a
+message has to be is undocumented, so an update of Claude Code can break it. A session that bypasses
+permissions gets loom's pushes without the approval Claude Code asks for on messages from outside,
+since `loom mcp` is its own child.
+
+A push counts as taken once Claude Code has closed the connection, which is within 5 seconds.
+Otherwise the same push is posted again, after 100 ms and then at growing intervals, of up to 5
+seconds while the inbox cannot be reached and up to 60 when it was reached but did not answer. Later
+pushes wait behind it. A session can be told something twice that way.
+
+After 30 seconds of that, the session's next tool result says once that pushes do not reach it and
+which tools to call instead, and the next push posted after it says that they do again. A session
+without an inbox, as with an older Claude Code or in its bare mode, is told the same at its first
+tool result. Its pushes are dropped, and loomd keeps its messages as unpushed.
 
 ## Merged pushes
 
 Notes, tasks and messages alike wait 250 ms for others to join them, and after a push the next goes
-no sooner than two seconds later, so a burst costs the session one turn and a long run of changes is
-slowed down, never dropped. A push alone reads as it always does. Several arrive as one, whose
-attributes are `kind="batch"` and `count`, and whose text holds each one's whole text under a header
-line with its number and its attributes as JSON. A merged push stops at 15,000 characters and the
-rest follows in the next; a single longer push goes alone, whole.
+no sooner than two seconds later, so a burst costs the session one turn. After 20 pushes in a row
+each waits for the next of an allowance that regains one every 30 seconds, and what comes meanwhile
+merges into it.
 
-Every push ends with a line holding an id of its own, so two that say the same are never taken for
-one. An unfollow does not take back a push already waiting.
+Claude Code keeps at most 50 messages a session has not read and drops the rest, as it would while
+the session sits at a permission prompt overnight. So once 40 pushes are out and no turn has ended,
+the rest wait and merge until one does. The Stop hook's call of `plan_goal_check` is what tells: it
+comes with the end of every turn, but not with one the user interrupts. For that case one push goes
+after 5 minutes, and others at twice the wait each, up to 48. In a session where hooks are off no
+turn is seen to end, and pushes stop there: `messages_list`, `tasks_list`, `plan_get` and
+`notes_list` find what is held.
+
+A push alone is its text. Several arrive as one, whose text holds each one's whole text under a
+header line with its number and its attributes as JSON. A merged push stops at 15,000 characters and
+the rest follows in the next; a single longer push goes alone, whole.
+
+Every push ends with `(loom push <id>)` and its attributes as JSON, `kind` `batch` and a `count` for
+a merged one. The id is its own, so two that say the same are never taken for one. An unfollow does
+not take back a push already waiting.
 
 ## When loomd goes away
 
@@ -211,8 +230,8 @@ session, which may never have followed it itself. Its reason quotes the goal and
 Otherwise, and when the hook already blocked on the same steps (`stop_hook_active`), it lets the
 session stop. A session that never touched a plan is never held for it.
 
-The hook needs no channel flag. It leaves `onFailure` unset, so a loomd that is down or slow fails
-the hook and the session stops as usual.
+The hook leaves `onFailure` unset, so a loomd that is down or slow fails the hook and the session
+stops as usual.
 
 ## Requests and research
 

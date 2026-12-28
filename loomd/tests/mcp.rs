@@ -2,10 +2,11 @@
 //! socket and vault, with a temp git repo as the bridge's cwd.
 
 use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -65,11 +66,57 @@ fn loomd_call(dir: &Path, method: &str, params: Value) -> Value {
     response["result"].take()
 }
 
+/// Where the environment names a session's inbox.
+const INBOX: &str = "CLAUDE_CODE_MESSAGING_SOCKET";
+
+/// The inbox Claude Code keeps for a session: it reads each connection to its end, then closes it.
+struct Inbox {
+    pushes: mpsc::Receiver<Value>,
+}
+
+impl Inbox {
+    fn listen(path: &Path) -> Inbox {
+        let listener = UnixListener::bind(path).unwrap();
+        let (tx, pushes) = mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut line = String::new();
+                stream.unwrap().read_to_string(&mut line).unwrap();
+                if tx.send(push(&line)).is_err() {
+                    return;
+                }
+            }
+        });
+        Inbox { pushes }
+    }
+}
+
+/// The push in a line posted to an inbox, as its `content` and the `meta` its last line carries.
+fn push(line: &str) -> Value {
+    assert!(line.ends_with('\n') && line.lines().count() == 1, "{line}");
+    let mut message: Value = serde_json::from_str(line).unwrap();
+    let text = message["message"]["content"].take();
+    assert_eq!(
+        message,
+        json!({"type": "user", "message": {"role": "user", "content": null}})
+    );
+    let content = text
+        .as_str()
+        .unwrap()
+        .strip_prefix("<cross-session-message from-name=\"loom\">\n")
+        .and_then(|rest| rest.strip_suffix("</cross-session-message>"))
+        .unwrap_or_else(|| panic!("not wrapped: {text}"));
+    let (_, attributes) = content.trim_end().rsplit_once(") ").unwrap();
+    let meta: Value = serde_json::from_str(attributes).unwrap();
+    json!({"content": content, "meta": meta})
+}
+
 /// `loom mcp` in `cwd`, finding loomd at `<dir>/loomd.sock`.
 struct Bridge {
     child: Child,
     stdin: Option<ChildStdin>,
     lines: mpsc::Receiver<Value>,
+    inbox: Inbox,
     next_id: u64,
 }
 
@@ -106,12 +153,19 @@ impl Bridge {
         Bridge::spawn_with(dir, cwd, pace.as_slice())
     }
 
-    /// Spawned with `vars` set, and no labels of the developer's own session.
+    /// Spawned with `vars` set, no labels of the developer's own session, and an inbox of its own
+    /// in place of that session's, which no test may reach.
     fn spawn_with(dir: &Path, cwd: &Path, vars: &[(&str, &str)]) -> Bridge {
+        static INBOXES: AtomicU64 = AtomicU64::new(0);
+        let number = INBOXES.fetch_add(1, Ordering::Relaxed);
+        let inbox = dir.join(format!("inbox-{number}.sock"));
+        let listening = Inbox::listen(&inbox);
         let mut child = Command::new(env!("CARGO_BIN_EXE_loom"))
             .arg("mcp")
             .current_dir(cwd)
             .env_remove("LOOM_LABELS")
+            .env_remove("CLAUDE_CODE_MESSAGING_TOKEN")
+            .env(INBOX, inbox)
             .env("LOOM_SOCKET", dir.join("loomd.sock"))
             .envs(vars.iter().copied())
             .stdin(Stdio::piped())
@@ -135,21 +189,21 @@ impl Bridge {
             child,
             stdin: Some(stdin),
             lines,
+            inbox: listening,
             next_id: 0,
         }
     }
 
-    /// The `initialize` result for `version`, after checking the bridge offers tools and the
-    /// channel, and sending `initialized`.
+    /// The `initialize` result for `version`, after checking the bridge offers tools and nothing
+    /// experimental, and sending `initialized`.
     fn initialize(&mut self, version: &str) -> Value {
         let init = self.request(
             "initialize",
             json!({"protocolVersion": version, "capabilities": {},
                    "clientInfo": {"name": "test", "version": "0"}}),
         );
-        assert_eq!(
-            init["result"]["capabilities"]["experimental"]["claude/channel"],
-            json!({}),
+        assert!(
+            init["result"]["capabilities"]["experimental"].is_null(),
             "{init}"
         );
         assert!(
@@ -168,7 +222,7 @@ impl Bridge {
             .unwrap();
     }
 
-    /// The response to a request, failing on any notification that arrives first.
+    /// The response to a request.
     fn request(&mut self, method: &str, params: Value) -> Value {
         let id = self.send_request(method, params);
         self.response(id)
@@ -205,10 +259,10 @@ impl Bridge {
             .unwrap_or_else(|e| panic!("{name} failed: {e}"))
     }
 
+    /// The next push, as the `content` and `meta` of its `params`.
     fn notification(&mut self) -> Value {
-        let message = self.lines.recv_timeout(WAIT).expect("no notification");
-        assert!(message.get("id").is_none(), "not a notification: {message}");
-        message
+        let params = self.inbox.pushes.recv_timeout(WAIT).expect("no push");
+        json!({"params": params})
     }
 
     /// The next `n` pushes, each as its `content` and `meta`, whether they come alone or merged.
@@ -261,7 +315,10 @@ impl Bridge {
     }
 
     fn no_notification(&mut self) {
-        if let Ok(message) = self.lines.recv_timeout(QUIET) {
+        if let Ok(push) = self.inbox.pushes.recv_timeout(QUIET) {
+            panic!("unexpected push: {push}");
+        }
+        if let Ok(message) = self.lines.try_recv() {
             panic!("unexpected message: {message}");
         }
     }
@@ -451,7 +508,7 @@ fn mcp_note_get_reads_a_pinned_anchor_from_its_commit() {
 }
 
 #[test]
-fn mcp_sends_one_channel_notification_for_a_note_added_in_its_worktree() {
+fn mcp_posts_one_push_for_a_note_added_in_its_worktree() {
     let dir = tempfile::tempdir().unwrap();
     let _daemon = Daemon::start(dir.path());
     let shop = repo(dir.path(), "shop");
@@ -463,7 +520,6 @@ fn mcp_sends_one_channel_notification_for_a_note_added_in_its_worktree() {
     let note = add_cart_note(dir.path(), &shop);
 
     let notification = bridge.notification();
-    assert_eq!(notification["method"], "notifications/claude/channel");
     let params = &notification["params"];
     assert_eq!(
         params["meta"],
@@ -569,6 +625,324 @@ fn mcp_sends_at_a_bounded_rate_while_changes_keep_coming_and_loses_none() {
     assert!(sent > 1, "held until the changes stopped");
 }
 
+/// A pace whose posts wait at most 300 ms for the inbox.
+const IMPATIENT: &str = "50,100,300";
+
+/// A bridge in `shop`, at [`IMPATIENT`], whose inbox is at `path`, where nothing listens yet.
+fn start_without_inbox(dir: &Path, shop: &Path, path: &Path) -> Bridge {
+    let vars = [
+        ("LOOM_TEST_PUSH_PACE", IMPATIENT),
+        ("LOOM_LABELS", "colour=green"),
+        (INBOX, path.to_str().unwrap()),
+    ];
+    let mut bridge = Bridge::spawn_with(dir, shop, &vars);
+    bridge.initialize("2025-06-18");
+    bridge
+}
+
+/// Accepts connections at `path` for as long as the test runs, and never reads from them. Each one
+/// accepted is sent on.
+fn listen_without_reading(path: &Path) -> mpsc::Receiver<UnixStream> {
+    let listener = UnixListener::bind(path).unwrap();
+    let (tx, accepted) = mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            if tx.send(stream.unwrap()).is_err() {
+                return;
+            }
+        }
+    });
+    accepted
+}
+
+#[test]
+fn mcp_keeps_pushes_in_order_while_the_inbox_is_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let path = dir.path().join("late.sock");
+    let mut bridge = start_without_inbox(dir.path(), &shop, &path);
+
+    let added: Vec<Value> = (0..3)
+        .map(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            add_cart_note(dir.path(), &shop)["id"].clone()
+        })
+        .collect();
+    bridge.inbox = Inbox::listen(&path);
+    let heard = bridge.pushes(3);
+
+    let heard: Vec<Value> = heard
+        .iter()
+        .map(|push| push["meta"]["id"].clone())
+        .collect();
+    assert_eq!(heard, added);
+    bridge.no_notification();
+}
+
+#[test]
+fn mcp_posts_a_push_again_unchanged_when_the_inbox_goes_away_without_reading_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let path = dir.path().join("late.sock");
+    let accepted = listen_without_reading(&path);
+    let mut bridge = start_without_inbox(dir.path(), &shop, &path);
+
+    let first = add_cart_note(dir.path(), &shop);
+    let mut unread = accepted.recv_timeout(WAIT).unwrap();
+    let second = add_cart_note(dir.path(), &shop);
+    std::fs::remove_file(&path).unwrap();
+    bridge.inbox = Inbox::listen(&path);
+    let mut line = String::new();
+    unread.read_to_string(&mut line).unwrap();
+    let again = bridge.notification()["params"].clone();
+    let next = bridge.notification()["params"].clone();
+
+    assert_eq!(again, push(&line));
+    assert_eq!(again["meta"]["id"], first["id"]);
+    assert_eq!(next["meta"]["id"], second["id"]);
+}
+
+#[test]
+fn mcp_answers_tools_and_ends_while_a_post_is_stuck() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let path = dir.path().join("stuck.sock");
+    let accepted = listen_without_reading(&path);
+    let vars = [
+        ("LOOM_TEST_PUSH_PACE", PACE),
+        (INBOX, path.to_str().unwrap()),
+    ];
+    let mut bridge = Bridge::spawn_with(dir.path(), &shop, &vars);
+    bridge.initialize("2025-06-18");
+
+    add_cart_note(dir.path(), &shop);
+    let _unread = accepted.recv_timeout(WAIT).unwrap();
+    let started = Instant::now();
+    let listed = bridge.ok("notes_list", json!({}));
+    bridge.close();
+
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn mcp_reports_a_message_pushed_only_once_the_inbox_took_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let path = dir.path().join("late.sock");
+    let accepted = listen_without_reading(&path);
+    let mut bridge = start_without_inbox(dir.path(), &shop, &path);
+    bridge.ok("labels_list", json!({}));
+    let send = json!({"to": ["colour=green"], "body": "Hello.", "by": "somebody"});
+    let id = loomd_call(dir.path(), "message.send", send)["id"].clone();
+    let pushed = || {
+        let message = loomd_call(dir.path(), "message.get", json!({"id": id}));
+        message["receivers"][0]["pushed"].clone()
+    };
+
+    let _unread = accepted.recv_timeout(WAIT).unwrap();
+    std::thread::sleep(QUIET);
+    let before = pushed();
+    std::fs::remove_file(&path).unwrap();
+    bridge.inbox = Inbox::listen(&path);
+    bridge.notification();
+    std::thread::sleep(QUIET);
+
+    assert_eq!(before, Value::Null);
+    assert!(pushed().is_string());
+}
+
+#[test]
+fn mcp_tells_a_gap_on_a_tool_result_while_the_inbox_is_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let path = dir.path().join("late.sock");
+    let mut bridge = start_without_inbox(dir.path(), &shop, &path);
+    drop(daemon);
+    let _daemon = Daemon::start(dir.path());
+    wait_for_holders(dir.path(), &["colour=green"], 1);
+    add_cart_note(dir.path(), &shop);
+    std::thread::sleep(QUIET);
+
+    let told = blocks(&mut bridge, "notes_list");
+    bridge.inbox = Inbox::listen(&path);
+    let push = bridge.notification()["params"].clone();
+
+    assert!(told[1].contains(MISSED), "{told:?}");
+    let content = push["content"].as_str().unwrap();
+    assert!(!content.contains(MISSED), "{content}");
+}
+
+const NO_PUSHES: &str = "Loom cannot push to this session";
+
+#[test]
+fn mcp_without_an_inbox_says_so_once_and_leaves_messages_unpushed() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let vars = [("LOOM_LABELS", "colour=green"), (INBOX, "")];
+    let mut bridge = Bridge::spawn_with(dir.path(), &shop, &vars);
+    bridge.initialize("2025-06-18");
+    let send = json!({"to": ["colour=green"], "body": "Hello.", "by": "somebody"});
+    let id = loomd_call(dir.path(), "message.send", send)["id"].clone();
+    std::thread::sleep(QUIET);
+
+    let checked = blocks(&mut bridge, "plan_goal_check");
+    let first = blocks(&mut bridge, "notes_list");
+    let second = blocks(&mut bridge, "notes_list");
+
+    assert_eq!(checked.len(), 1, "{checked:?}");
+    assert!(first[1].contains(NO_PUSHES), "{first:?}");
+    assert!(first[1].contains("messages_list"), "{first:?}");
+    assert_eq!(second.len(), 1, "{second:?}");
+    let message = loomd_call(dir.path(), "message.get", json!({"id": id}));
+    assert_eq!(message["receivers"][0]["pushed"], Value::Null);
+}
+
+#[test]
+fn mcp_tells_a_session_that_its_inbox_stopped_answering_and_that_it_answers_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let path = dir.path().join("late.sock");
+    let mut bridge = start_without_inbox(dir.path(), &shop, &path);
+
+    add_cart_note(dir.path(), &shop);
+    let at_once = blocks(&mut bridge, "notes_list");
+    let deadline = Instant::now() + WAIT;
+    let later = loop {
+        assert!(Instant::now() < deadline, "never told");
+        let told = blocks(&mut bridge, "notes_list");
+        if told.len() > 1 {
+            break told;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let again = blocks(&mut bridge, "notes_list");
+    bridge.inbox = Inbox::listen(&path);
+    let back = bridge.notification()["params"].clone();
+    add_cart_note(dir.path(), &shop);
+    let next = bridge.notification()["params"].clone();
+
+    assert_eq!(at_once.len(), 1, "{at_once:?}");
+    assert!(later[1].contains(NO_PUSHES), "{later:?}");
+    assert_eq!(again.len(), 1, "{again:?}");
+    let says_so = |push: &Value| push["content"].as_str().unwrap().contains(PUSHES_AGAIN);
+    assert!(says_so(&back), "{back}");
+    assert!(!says_so(&next), "{next}");
+}
+
+const PUSHES_AGAIN: &str = "Loom's pushes reach this session again";
+
+/// Forty pushes, each a note in `shop`, taken by a session that ends no turn.
+fn forty_unread(dir: &Path, bridge: &mut Bridge, shop: &Path) {
+    for _ in 0..40 {
+        add_cart_note(dir, shop);
+        bridge.notification();
+    }
+}
+
+/// A bridge in `shop` that posts fast, and lets a held push through after `let_through`
+/// milliseconds.
+fn start_fast(dir: &Path, shop: &Path, let_through: u32) -> Bridge {
+    let pace = format!("1,1,5000,{let_through}");
+    let vars = [
+        ("LOOM_TEST_PUSH_PACE", &*pace),
+        ("LOOM_LABELS", "colour=green"),
+    ];
+    let mut bridge = Bridge::spawn_with(dir, shop, &vars);
+    bridge.initialize("2025-06-18");
+    bridge
+}
+
+#[test]
+fn mcp_holds_pushes_after_forty_until_a_turn_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = start_fast(dir.path(), &shop, 60_000);
+    forty_unread(dir.path(), &mut bridge, &shop);
+
+    let send = json!({"to": ["colour=green"], "body": "Hello.", "by": "somebody"});
+    let message = loomd_call(dir.path(), "message.send", send)["id"].clone();
+    let note = add_cart_note(dir.path(), &shop)["id"].clone();
+    bridge.ok("notes_list", json!({}));
+    bridge.no_notification();
+    let held = loomd_call(dir.path(), "message.get", json!({"id": message}));
+    bridge.ok("plan_goal_check", json!({}));
+    let released = bridge.notification()["params"].clone();
+
+    assert_eq!(held["receivers"][0]["pushed"], Value::Null);
+    let parts = parts(&released);
+    let ids: Vec<&Value> = parts.iter().map(|part| &part["meta"]["id"]).collect();
+    assert_eq!(ids, [&message, &note]);
+}
+
+#[test]
+fn mcp_tells_a_session_that_never_ends_a_turn_that_pushes_have_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = start_fast(dir.path(), &shop, 1);
+    forty_unread(dir.path(), &mut bridge, &shop);
+    let before = blocks(&mut bridge, "notes_list");
+
+    for _ in 0..8 {
+        add_cart_note(dir.path(), &shop);
+        bridge.notification();
+    }
+    add_cart_note(dir.path(), &shop);
+    bridge.no_notification();
+    let after = blocks(&mut bridge, "notes_list");
+    bridge.ok("plan_goal_check", json!({}));
+    let released = bridge.notification()["params"]["content"].clone();
+
+    assert_eq!(before.len(), 1, "{before:?}");
+    assert!(after[1].contains(NO_PUSHES), "{after:?}");
+    assert!(released.as_str().unwrap().contains(PUSHES_AGAIN));
+}
+
+#[test]
+fn mcp_says_nothing_of_a_hold_that_the_end_of_a_turn_lifted() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = start_fast(dir.path(), &shop, 1);
+    forty_unread(dir.path(), &mut bridge, &shop);
+    for _ in 0..8 {
+        add_cart_note(dir.path(), &shop);
+        bridge.notification();
+    }
+
+    bridge.ok("plan_goal_check", json!({}));
+    std::thread::sleep(QUIET);
+    let after = blocks(&mut bridge, "notes_list");
+
+    assert_eq!(after[1..], [] as [&str; 0]);
+}
+
+#[test]
+fn mcp_posts_a_push_longer_than_a_merged_one_may_be_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    let body = format!("{}\n", "long ".repeat(60_000));
+    let anchor = json!({"type": "range", "path": "lib/cart.rb", "start": 3, "end": 3,
+                        "snippet": "    items.sum(&:price)\n"});
+
+    let note = json!({"worktree": shop, "anchor": anchor, "body": body});
+    loomd_call(dir.path(), "note.add", note);
+
+    let content = bridge.notification()["params"]["content"].clone();
+    assert!(content.as_str().unwrap().contains(&body));
+}
+
 /// The pushes a notification holds, each as its `content` and `meta`.
 fn parts(params: &Value) -> Vec<Value> {
     if params["meta"]["kind"] != "batch" {
@@ -586,13 +960,15 @@ fn parts(params: &Value) -> Vec<Value> {
         .collect()
 }
 
-/// What a push says, and the id its last line carries.
+/// What a push says, and the id its last line carries beside its attributes.
 fn said_and_id(params: &Value) -> (String, String) {
     let content = params["content"].as_str().unwrap();
-    let (said, id) = content
-        .strip_suffix(")\n")
-        .and_then(|rest| rest.rsplit_once("\n(loom push "))
+    let (said, ending) = content
+        .rsplit_once("\n(loom push ")
         .unwrap_or_else(|| panic!("no id at the end of {content}"));
+    let (id, attributes) = ending.trim_end().split_once(") ").unwrap();
+    let attributes: Value = serde_json::from_str(attributes).unwrap();
+    assert_eq!(attributes, params["meta"], "{content}");
     (said.to_owned(), id.to_owned())
 }
 
@@ -621,11 +997,11 @@ fn restart(dir: &Path, bridge: &mut Bridge, shop: &Path) -> (Daemon, Value) {
     let first = loop {
         assert!(Instant::now() < deadline, "the bridge never reconnected");
         add_cart_note(dir, shop);
-        if let Ok(push) = bridge.lines.recv_timeout(Duration::from_millis(50)) {
-            break push["params"].clone();
+        if let Ok(push) = bridge.inbox.pushes.recv_timeout(Duration::from_millis(50)) {
+            break push;
         }
     };
-    while bridge.lines.recv_timeout(QUIET).is_ok() {}
+    while bridge.inbox.pushes.recv_timeout(QUIET).is_ok() {}
     (daemon, first)
 }
 
@@ -1319,7 +1695,7 @@ fn mcp_refuses_a_handshake_free_request_and_names_the_versions_it_supports() {
 }
 
 #[test]
-fn mcp_negotiates_the_newest_handshake_version_and_still_sends_the_channel() {
+fn mcp_negotiates_the_newest_handshake_version_and_still_pushes() {
     for requested in ["2026-07-28", "2025-11-25"] {
         let dir = tempfile::tempdir().unwrap();
         let _daemon = Daemon::start(dir.path());
@@ -1331,7 +1707,6 @@ fn mcp_negotiates_the_newest_handshake_version_and_still_sends_the_channel() {
         assert_eq!(init["protocolVersion"], "2025-11-25", "{requested}: {init}");
         let note = add_cart_note(dir.path(), &shop);
         let notification = bridge.notification();
-        assert_eq!(notification["method"], "notifications/claude/channel");
         assert_eq!(notification["params"]["meta"]["id"], note["id"]);
     }
 }
@@ -2205,7 +2580,6 @@ fn mcp_tasks_follow_needs_triage_pushes_each_task_that_needs_it_until_unfollowed
     );
 
     let notification = bridge.notification();
-    assert_eq!(notification["method"], "notifications/claude/channel");
     let params = &notification["params"];
     assert_eq!(
         params["meta"],
