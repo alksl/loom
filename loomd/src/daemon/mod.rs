@@ -7,6 +7,7 @@ mod documents;
 mod follows;
 mod labels;
 mod messages;
+pub mod names;
 mod plans;
 pub mod repo;
 mod tasks;
@@ -25,6 +26,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use self::names::Names;
 use crate::index::{self, Entry, Filter, Index};
 use crate::message::Message;
 use crate::note::{self, Anchor, Frontmatter, Note, Reply, Repo, Status};
@@ -63,9 +65,10 @@ pub fn serve(listener: UnixListener, config: &Config) -> Result<(), Error> {
     ]) {
         std::fs::create_dir_all(vault.join(dir))?;
     }
-    let shared = Arc::new(Shared(Mutex::new(State {
+    let state = State {
         index: Index::open(&vault, &config.db)?,
         vault: vault.clone(),
+        names: Arc::default(),
         started: SystemTime::now(),
         seen: HashMap::new(),
         seen_tasks: HashMap::new(),
@@ -76,7 +79,13 @@ pub fn serve(listener: UnixListener, config: &Config) -> Result<(), Error> {
         subscribers: Vec::new(),
         holders: Vec::new(),
         follows: follows::load(&vault)?,
-    })));
+    };
+    let shared = Arc::new(Shared {
+        state: Mutex::new(state),
+        names: names::Reader::new(&vault),
+    });
+    // A refused repos.toml is logged, and keeps loomd from nothing but the names in it.
+    let _ = shared.names.refresh();
     // Watch before syncing, so a save made during the sync is not missed.
     let _watcher = watch::spawn(Arc::clone(&shared), &vault)?;
     {
@@ -115,18 +124,26 @@ fn sweep(shared: &Shared) {
     }
 }
 
-struct Shared(Mutex<State>);
+struct Shared {
+    state: Mutex<State>,
+    names: names::Reader,
+}
 
 impl Shared {
+    /// The state, with the repos' names as last read, which stay the same while it is locked.
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.0
+        let mut state = self
+            .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.names = self.names.current();
+        state
     }
 }
 
 struct State {
     vault: PathBuf,
+    names: Arc<Names>,
     /// From when on loomd knows of every change to the vault, to the millisecond.
     started: SystemTime,
     index: Index,
@@ -173,7 +190,8 @@ impl State {
     /// Sends an event to every subscriber whose cwd is inside `worktree`, and to every subscriber
     /// without a cwd. An event without a worktree reaches only the latter.
     /// What it says to a label set that nobody holds is kept.
-    fn emit(&mut self, method: &str, worktree: Option<&str>, params: Value) {
+    fn emit(&mut self, method: &str, worktree: Option<&str>, mut params: Value) {
+        self.name_event(&mut params);
         self.keep_for_absent(method, &params);
         let line = event_line(method, params);
         let worktree = worktree.map(Path::new);
@@ -183,6 +201,19 @@ impl State {
                 (Some(_), None) => true,
                 _ => subscriber.tx.send(line.clone()).is_ok(),
             });
+    }
+
+    /// Has an event about a task say what its repo goes by, and the other names of a listed one,
+    /// which a client may follow it by.
+    fn name_event(&self, params: &mut Value) {
+        self.names.name_in(params);
+        let Some(repo) = params["repo"].as_str() else {
+            return;
+        };
+        let others = self.names.others(repo);
+        if !others.is_empty() {
+            params["repo_names"] = json!(others);
+        }
     }
 
     /// Sends an event to those of `conns` that subscribed, whatever their cwd, and to nobody else.
@@ -370,7 +401,12 @@ fn call(
     method: &str,
     mut params: Value,
 ) -> Result<Value, RpcError> {
-    name_repos(shared, &mut params)?;
+    let read = shared.names.refresh();
+    let names = shared.names.current();
+    if method == "repo.get" {
+        return names::get(&names, read, parse(params)?);
+    }
+    name_repos(&names, read, &mut params)?;
     match method {
         "note.add" => add(&mut shared.lock(), parse(params)?),
         "note.list" => list(&shared.lock(), parse(params)?),
@@ -430,38 +466,40 @@ fn call(
     }
 }
 
-/// Replaces each repo in `params` that is given as a checkout's path with its name,
-/// spelled as in `repos.toml` when that has it. Git is read without holding the state lock.
-fn name_repos(shared: &Shared, params: &mut Value) -> Result<(), RpcError> {
-    let mut paths: Vec<&mut Value> = given_repos(params)
-        .into_iter()
-        .filter(|given| given.as_str().is_some_and(repo::is_path))
-        .collect();
-    if paths.is_empty() {
-        return Ok(());
-    }
-    let known = tasks::repos(&shared.lock())?;
-    for path in &mut paths {
-        let name = repo::name(path.as_str().unwrap_or_default())?;
-        let name = known.find(&name).map_or(name, |repo| repo.name.clone());
-        **path = json!(name);
+/// Replaces each repo in `params`, given by any of its names or as a checkout's path, with what it
+/// goes by. A path fails when `repos.toml` could not be `read`.
+fn name_repos(
+    names: &Names,
+    read: crate::repos::Result<()>,
+    params: &mut Value,
+) -> Result<(), RpcError> {
+    let mut read = Some(read);
+    for given in given_repos(params) {
+        let Some(repo) = given.as_str() else {
+            continue;
+        };
+        if repo::is_path(repo) {
+            read.take().unwrap_or(Ok(()))?;
+        }
+        *given = json!(names.name(repo)?);
     }
     Ok(())
 }
 
-/// Every place a method takes a repo: `repo`, each of `repos`, and the `repo` of each of `steps`.
+/// Every place a method takes a repo: `repo`, each of `repos`, and the `repo` of each of `steps` and
+/// of each task stream in `tasks`.
 fn given_repos(params: &mut Value) -> Vec<&mut Value> {
     let mut given = Vec::new();
     for (key, value) in params.as_object_mut().into_iter().flatten() {
         match key.as_str() {
             "repo" => given.push(value),
             "repos" => given.extend(value.as_array_mut().into_iter().flatten()),
-            "steps" => given.extend(
+            "steps" | "tasks" => given.extend(
                 value
                     .as_array_mut()
                     .into_iter()
                     .flatten()
-                    .filter_map(|step| step.get_mut("repo")),
+                    .filter_map(|each| each.get_mut("repo")),
             ),
             _ => {}
         }
@@ -706,11 +744,11 @@ fn canonical(path: &Path) -> PathBuf {
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 pub(crate) const METHOD_NOT_FOUND: i64 = -32601;
-const INVALID_PARAMS: i64 = -32602;
+pub(crate) const INVALID_PARAMS: i64 = -32602;
 const INTERNAL_ERROR: i64 = -32603;
 pub(crate) const NOT_FOUND: i64 = -32001;
 const DUPLICATE_ID: i64 = -32002;
-const GIT_ERROR: i64 = -32003;
+pub(crate) const GIT_ERROR: i64 = -32003;
 const NOTE_FILE_ERROR: i64 = -32004;
 const CONTENDED: i64 = -32005;
 const ALREADY_CLAIMED: i64 = -32006;

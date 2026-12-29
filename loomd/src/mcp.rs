@@ -8,6 +8,7 @@
 //! is down, tools fail naming the socket, and the bridge goes on trying to reconnect.
 
 use std::borrow::Cow;
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -28,7 +29,10 @@ use tokio::signal::unix::{SignalKind, signal};
 
 use crate::anchor;
 use crate::client::{self, Client};
-use crate::daemon::{LABELS_HELD, METHOD_NOT_FOUND, NOT_A_RECEIVER, NOT_FOUND, repo};
+use crate::daemon::names::Names;
+use crate::daemon::{
+    GIT_ERROR, INVALID_PARAMS, LABELS_HELD, METHOD_NOT_FOUND, NOT_A_RECEIVER, NOT_FOUND, repo,
+};
 use crate::follow::{self, Follows, Reader, Stream, flat, quote};
 use crate::follow_set::FollowSet;
 use crate::inbox::Inbox;
@@ -297,10 +301,18 @@ fn session(cwd: &Path, place: &Place) -> String {
     format!("claude-{}@{}", ulid::Ulid::generate(), top.display())
 }
 
+/// What the session's repo goes by, or `None` when it has no name.
+struct OwnRepo {
+    name: Option<String>,
+    /// Whether loomd could say so, or the name is only the one from the remote.
+    is_certain: bool,
+}
+
 /// The repo and worktree the session's cwd is in, read once at start.
 struct Place {
-    /// The repo's name, or `None` without a remote or outside git.
-    repo: Option<String>,
+    /// The name the repo's remote gives, or `None` without a remote or outside git. What the repo
+    /// goes by is loomd's to say, in [`Inner::own_repo`].
+    remote_name: Option<String>,
     /// The worktree's top, canonicalized, or `None` outside git.
     worktree: Option<PathBuf>,
     main: bool,
@@ -308,8 +320,9 @@ struct Place {
 
 impl Place {
     /// Where `task` says it belongs, when that is not here: its worktree, or with none its repo.
-    /// A claimed task is left to loomd, which re-grants it to its holder and names it to others.
-    fn elsewhere(&self, task: &Value) -> Option<String> {
+    /// A claimed task is left to loomd, which re-grants it to its holder and names it to others. So
+    /// is one whose repo differs from a name that is not certain.
+    fn elsewhere(&self, task: &Value, own_repo: impl FnOnce() -> OwnRepo) -> Option<String> {
         if task["claimed_by"].is_string() {
             return None;
         }
@@ -332,7 +345,11 @@ impl Place {
             };
         }
         let repo = task["repo"].as_str()?;
-        match &self.repo {
+        let own = own_repo();
+        if !own.is_certain {
+            return None;
+        }
+        match &own.name {
             Some(mine) if mine.eq_ignore_ascii_case(repo) => None,
             Some(mine) => Some(format!("repo {repo}, and this session is in {mine}")),
             None => Some(format!("repo {repo}, and this session has no repo")),
@@ -342,12 +359,12 @@ impl Place {
     fn of(cwd: &Path) -> Place {
         match repo::info(cwd) {
             Ok(info) => Place {
-                repo: info.repo,
+                remote_name: info.repo,
                 worktree: Some(info.worktree),
                 main: info.main,
             },
             Err(_) => Place {
-                repo: None,
+                remote_name: None,
                 worktree: None,
                 main: false,
             },
@@ -633,6 +650,72 @@ impl Inner {
             .client
             .call(method, params)
             .map_err(|e| e.to_string())
+    }
+
+    /// What the session's repo goes by now. Without an answer from loomd that is the name its remote
+    /// gives, and so it is with a loomd too old to know another.
+    fn own_repo(&self) -> OwnRepo {
+        match self.link() {
+            Ok(link) => self.own_repo_by(&link.client),
+            Err(_) => OwnRepo {
+                name: self.place.remote_name.clone(),
+                is_certain: false,
+            },
+        }
+    }
+
+    fn own_repo_by(&self, client: &Client) -> OwnRepo {
+        let by_remote = |is_certain| OwnRepo {
+            name: self.place.remote_name.clone(),
+            is_certain,
+        };
+        let Some(worktree) = &self.place.worktree else {
+            return by_remote(true);
+        };
+        let Some(worktree) = worktree.to_str() else {
+            return by_remote(false);
+        };
+        let mut asked = client.call("repo.get", json!({"repo": worktree}));
+        // The worktree may be deleted by now.
+        if let (Err(client::Error::Rpc { code, .. }), Some(name)) =
+            (&asked, &self.place.remote_name)
+            && *code == GIT_ERROR
+        {
+            asked = client.call("repo.get", json!({"repo": name}));
+        }
+        match asked {
+            Ok(repo) => OwnRepo {
+                name: repo["name"].as_str().map(str::to_owned),
+                is_certain: repo["unread"] != true,
+            },
+            Err(client::Error::Rpc { code, .. }) => {
+                by_remote(code == GIT_ERROR || code == METHOD_NOT_FOUND)
+            }
+            Err(_) => by_remote(false),
+        }
+    }
+
+    /// What a repo given by name or as a checkout's path goes by, and the other names it is found
+    /// by. Without an answer from loomd a path is read here, and a name is as given.
+    fn repo_names(&self, given: &str) -> Result<(String, Vec<String>), String> {
+        let asked = self
+            .link()
+            .map(|link| link.client.call("repo.get", json!({"repo": given})));
+        match asked {
+            Ok(Ok(repo)) => {
+                let name = repo["name"].as_str().unwrap_or(given);
+                Ok((name.to_owned(), strings(&repo["names"])))
+            }
+            Ok(Err(client::Error::Rpc { code, message }))
+                if code == GIT_ERROR || code == INVALID_PARAMS =>
+            {
+                Err(message)
+            }
+            _ => {
+                let name = Names::default().name(given).map_err(|e| e.to_string())?;
+                Ok((name, Vec::new()))
+            }
+        }
     }
 
     /// Makes a call again until loomd answers it, if only with an error, as one too old to know the
@@ -1437,9 +1520,9 @@ struct TasksFollowArgs {
     /// documents, new review notes in the worktrees of its open and doing steps, and when it
     /// becomes completable
     plan: Option<String>,
-    /// `true` for this session's repo, a repo's name, matched ignoring case, or the absolute
-    /// path of a checkout: tasks added to it, requests on them, and changes to their status,
-    /// claim, worktree, category or documents, deletion or archiving
+    /// A repo's new tasks, the requests on its tasks, and changes to their status, claim,
+    /// worktree, category or documents, deletion or archiving. `true` is this session's repo;
+    /// another is given by name or as the absolute path of a checkout
     repo: Option<RepoArg>,
 }
 
@@ -1451,8 +1534,8 @@ enum RepoArg {
 }
 
 impl TasksFollowArgs {
-    /// The streams named, with `repo: true` read as `own`.
-    fn streams(self, own: Option<&str>) -> Result<Vec<Stream>, String> {
+    /// The streams named, a repo's by what that goes by.
+    fn streams(self, inner: &Inner) -> Result<Vec<Stream>, String> {
         let mut streams = Vec::new();
         if self.needs_triage {
             streams.push(Stream::NeedsTriage);
@@ -1461,12 +1544,18 @@ impl TasksFollowArgs {
         streams.extend(self.plan.map(Stream::Plan));
         match self.repo {
             Some(RepoArg::Own(true)) => {
-                let own =
-                    own.ok_or("this session has no repo: its cwd has no remote that names one")?;
-                streams.push(Stream::repo(own));
+                let own = inner.own_repo();
+                let name = own.name.ok_or(if own.is_certain {
+                    "this session has no repo: the one its cwd is in is not in repos.toml, and \
+                     has no remote that names it"
+                } else {
+                    "this session has no repo for now: the one its cwd is in has no remote that \
+                     names it, and loomd could not look it up in repos.toml"
+                })?;
+                streams.push(Stream::repo(&name));
             }
             Some(RepoArg::Named(repo)) => {
-                let name = repo::name(&repo).map_err(|e| e.to_string())?;
+                let (name, _) = inner.repo_names(&repo)?;
                 streams.push(Stream::repo(&name));
             }
             Some(RepoArg::Own(false)) | None => {}
@@ -1815,7 +1904,7 @@ impl Bridge {
     )]
     async fn tasks_follow(&self, Parameters(args): Parameters<TasksFollowArgs>) -> ToolResult {
         self.blocking_told(move |inner| {
-            let streams = args.streams(inner.place.repo.as_deref())?;
+            let streams = args.streams(inner)?;
             let (followed, stored) = inner.follow(Follows {
                 tasks: streams.into_iter().collect(),
                 ..Follows::default()
@@ -1832,11 +1921,18 @@ impl Bridge {
     )]
     async fn tasks_unfollow(&self, Parameters(args): Parameters<TasksFollowArgs>) -> ToolResult {
         self.blocking(move |inner| {
-            let streams = args.streams(inner.place.repo.as_deref())?;
-            let less = Follows {
-                tasks: streams.into_iter().collect(),
+            let mut less = Follows {
+                tasks: args.streams(inner)?.into_iter().collect(),
                 ..Follows::default()
             };
+            // This process may follow a repo under a name it had before.
+            for stream in less.tasks.clone() {
+                if let Stream::Repo(repo) = stream {
+                    let (_, others) = inner.repo_names(&repo)?;
+                    let others = others.iter().map(|name| Stream::repo(name));
+                    less.tasks.extend(others);
+                }
+            }
             let followed = inner.unfollow(&less)?;
             for plan in less.plans() {
                 lock(&inner.engaged).plans.remove(&plan);
@@ -1890,7 +1986,7 @@ impl Bridge {
         self.blocking(move |inner| {
             if !args.confirmed {
                 let task = inner.call("task.get", json!({"id": args.id}))?;
-                if let Some(place) = inner.place.elsewhere(&task) {
+                if let Some(place) = inner.place.elsewhere(&task, || inner.own_repo()) {
                     return Err(format!(
                         "Not claimed: task {} belongs to {place}. Ask the user whether to take it \
                          here, and call task_claim again with `confirmed: true` if they agree.",
@@ -2195,8 +2291,9 @@ impl Bridge {
     fn instructions(&self) -> String {
         let inner = &self.inner;
         let place = &inner.place;
+        let known = known(inner);
         let mut out = format!("This loom session is {}.\n", inner.session);
-        out += &format!("Repository: {}.\n", place.repo.as_deref().unwrap_or("none"));
+        out += &format!("Repository: {}.\n", known.repo.as_deref().unwrap_or("none"));
         if let Some(worktree) = &place.worktree {
             let which = if place.main {
                 "the repository's main worktree"
@@ -2206,7 +2303,7 @@ impl Bridge {
             out += &format!("Worktree: {}, {which}.\n", worktree.display());
         }
         out += &labels_context();
-        out + &known_context(&self.inner)
+        out + &known.context
     }
 
     /// Runs `f` off the async runtime, since the loomd client blocks, and wraps its result as the
@@ -2243,6 +2340,7 @@ impl Bridge {
 /// with has a step it holds, a ready step in its repo, or one there to wait for, unless the hook
 /// already blocked on exactly these steps.
 fn goal_check(inner: &Inner, stop_hook_active: bool) -> Result<Value, String> {
+    let own_repo = LazyCell::new(|| inner.own_repo().name);
     let followed = inner.followed();
     let mut plans = followed.plans();
     // An unfollow does not end these.
@@ -2251,7 +2349,7 @@ fn goal_check(inner: &Inner, stop_hook_active: bool) -> Result<Value, String> {
     plans.extend(engaged.plans.iter().cloned());
     let whole_repo = engaged.repo;
     drop(engaged);
-    if let Some(repo) = inner.place.repo.as_ref().filter(|_| whole_repo) {
+    if whole_repo && let Some(repo) = &*own_repo {
         let named = inner.call("plan.list", json!({"repo": repo, "status": "in_progress"}))?;
         bound.extend(
             named
@@ -2281,7 +2379,7 @@ fn goal_check(inner: &Inner, stop_hook_active: bool) -> Result<Value, String> {
             "task.list",
             json!({"plan": slug, "claimed_by": inner.session}),
         )?;
-        let (ready, left) = match &inner.place.repo {
+        let (ready, left) = match &*own_repo {
             Some(repo) => (
                 inner.call(
                     "task.list",
@@ -2362,10 +2460,7 @@ fn goal_reason(
 /// The steps ready for this session's repo, in `plan` or any in-progress plan, as soon as there
 /// are any, re-checked on each loomd event; `[]` once `wait` runs out.
 fn tasks_wait(inner: &Inner, plan: Option<String>, wait: Duration) -> Result<Value, String> {
-    let Some(repo) = &inner.place.repo else {
-        return Err("This session has no repo, so no step is ready for it.".to_owned());
-    };
-    let mut params = json!({"ready": true, "repo": repo});
+    let mut params = json!({"ready": true});
     if let Some(plan) = &plan {
         params["plan"] = json!(plan);
     }
@@ -2373,6 +2468,11 @@ fn tasks_wait(inner: &Inner, plan: Option<String>, wait: Duration) -> Result<Val
     let (count, woken) = &*inner.wakes;
     loop {
         let seen = *lock(count);
+        // Asked each time: an edit to repos.toml can leave the old name to another repo, or to none.
+        let Some(repo) = inner.own_repo().name else {
+            return Err("This session has no repo, so no step is ready for it.".to_owned());
+        };
+        params["repo"] = json!(repo);
         let ready = inner.call("task.list", params.clone())?;
         let steps: Vec<Value> = ready
             .as_array()
@@ -2398,23 +2498,46 @@ fn tasks_wait(inner: &Inner, plan: Option<String>, wait: Duration) -> Result<Val
     }
 }
 
-/// How long the instructions wait on loomd for the plans and repos before going without them.
+/// How long the instructions wait on loomd for the repo's name, the plans and the repos before
+/// going without them.
 const CONTEXT_WAIT: Duration = Duration::from_millis(500);
 /// The most plans the instructions list.
 const PLANS_SHOWN: usize = 10;
 
-/// The unread messages, open plans and known repos, or nothing when loomd is not connected or slow
-/// to answer.
-fn known_context(inner: &Arc<Inner>) -> String {
-    let Some(link) = lock(&inner.conn).open().cloned() else {
-        return String::new();
+/// What loomd says of a session for it to read at start.
+struct Known {
+    /// What the session's repo goes by.
+    repo: Option<String>,
+    /// The unread messages, open plans and known repos.
+    context: String,
+}
+
+/// What loomd says in time, which is only the repo's name when it is slow. When it is not connected
+/// or says nothing, the name is the remote's.
+fn known(inner: &Arc<Inner>) -> Known {
+    let mut known = Known {
+        repo: inner.place.remote_name.clone(),
+        context: String::new(),
     };
-    let repo = inner.place.repo.clone();
+    let Some(link) = lock(&inner.conn).open().cloned() else {
+        return known;
+    };
+    let deadline = Instant::now() + CONTEXT_WAIT;
     let (tx, rx) = mpsc::channel();
+    let asking = Arc::clone(inner);
     std::thread::spawn(move || {
-        let _ = tx.send(context(&link.client, repo.as_deref()));
+        let repo = asking.own_repo_by(&link.client).name;
+        let _ = tx.send(Known {
+            repo: repo.clone(),
+            context: String::new(),
+        });
+        let context = context(&link.client, repo.as_deref());
+        let _ = tx.send(Known { repo, context });
     });
-    rx.recv_timeout(CONTEXT_WAIT).unwrap_or_default()
+    while let Ok(more) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        known = more;
+    }
+    known
 }
 
 fn context(client: &Client, repo: Option<&str>) -> String {

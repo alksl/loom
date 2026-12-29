@@ -1,6 +1,8 @@
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
@@ -495,7 +497,10 @@ fn main() -> ExitCode {
         Command::Repo {
             path,
             command: None,
-        } => repo_info(path.as_deref().unwrap_or(Path::new(".")), cli.json),
+        } => {
+            let path = path.as_deref().unwrap_or(Path::new("."));
+            repo_info(cli.socket, path, cli.json)
+        }
         Command::Repo {
             path: None,
             command: Some(RepoCommand::List),
@@ -590,19 +595,36 @@ fn repo_arg(given: &str) -> std::result::Result<String, String> {
         .map_err(|path| format!("{} is not UTF-8", path.display()))
 }
 
-fn repo_info(path: &Path, json: bool) -> Result<ExitCode> {
+/// How long `loom repo` waits for loomd, connecting included. Shell prompts call it.
+const NAME_WAIT: Duration = Duration::from_millis(200);
+
+/// What the repo of `worktree` goes by, or `None` when loomd does not say so in time.
+fn repo_name(socket: Option<PathBuf>, worktree: &Path) -> Option<String> {
+    let params = json!({"repo": worktree.to_str()?});
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let named = connect(socket).and_then(|client| Ok(client.call("repo.get", params)?));
+        let _ = tx.send(named.ok());
+    });
+    let named = rx.recv_timeout(NAME_WAIT).ok()??;
+    named["name"].as_str().map(str::to_owned)
+}
+
+/// Prints where `path` is. Without loomd the repo has the name its remote gives.
+fn repo_info(socket: Option<PathBuf>, path: &Path, json: bool) -> Result<ExitCode> {
     let info = repo::info(path)?;
+    let name = repo_name(socket, &info.worktree).or(info.repo);
     let branch = (info.branch != "HEAD").then_some(info.branch);
     if json {
         print_json(&json!({
-            "repo": info.repo,
+            "repo": name,
             "worktree": info.worktree,
             "main": info.main,
             "branch": branch,
         }));
     } else {
         let none = || "-".to_owned();
-        println!("repo: {}", info.repo.unwrap_or_else(none));
+        println!("repo: {}", name.unwrap_or_else(none));
         println!("worktree: {}", info.worktree.display());
         println!("main: {}", info.main);
         println!("branch: {}", branch.unwrap_or_else(none));

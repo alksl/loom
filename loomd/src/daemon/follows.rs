@@ -1,14 +1,17 @@
 //! `follow.*`: what a label set follows, which outlives the sessions that hold it, and what it
 //! missed while none did. The files in `follows/` are read once, at start.
 
+use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::labels::Holder;
+use super::names::Names;
 use super::tasks::invalid;
 use super::{RpcError, State, canonical, next_id, now, now_to_the_millisecond};
 use crate::follow::{self, Follows, Reader, Stream};
@@ -105,12 +108,42 @@ fn check(follows: &Follows) -> Result<(), RpcError> {
 
 pub(super) fn add(state: &mut State, conn: usize, more: Follows) -> Result<Value, RpcError> {
     check(&more)?;
-    state.change_follows(conn, |follows| follows.add(more))
+    state.change_follows(conn, |follows, names| {
+        let mut more = more;
+        // One that is stored under an old name of the repo is there already.
+        let followed = named(&follows.tasks, names);
+        more.tasks.retain(|stream| !followed.contains(stream));
+        follows.add(more);
+    })
 }
 
 pub(super) fn remove(state: &mut State, conn: usize, less: Follows) -> Result<Value, RpcError> {
     check(&less)?;
-    state.change_follows(conn, |follows| follows.remove(&less))
+    state.change_follows(conn, |follows, names| {
+        follows.remove(&less);
+        let is_left = |stream: &Stream| !less.tasks.contains(&stream_named(stream, names));
+        follows.tasks.retain(is_left);
+    })
+}
+
+/// `stream`, a repo's by what that goes by now.
+fn stream_named(stream: &Stream, names: &Names) -> Stream {
+    match stream {
+        Stream::Repo(repo) => Stream::repo(&names.resolve(repo)),
+        stream => stream.clone(),
+    }
+}
+
+fn named(streams: &BTreeSet<Stream>, names: &Names) -> BTreeSet<Stream> {
+    let streams = streams.iter();
+    streams.map(|stream| stream_named(stream, names)).collect()
+}
+
+/// `set` as a client is told of it, each repo by what it goes by now.
+fn told(set: &FollowSet, names: &Names) -> Value {
+    let mut set = set.clone();
+    set.follows.tasks = named(&set.follows.tasks, names);
+    set.told()
 }
 
 #[derive(Deserialize)]
@@ -160,7 +193,8 @@ impl State {
             }
         }
         for set in ended {
-            self.emit_to(&self.holding(&set.labels), "follows.changed", set.told());
+            let told = told(&set, &self.names);
+            self.emit_to(&self.holding(&set.labels), "follows.changed", told);
         }
     }
 
@@ -245,10 +279,11 @@ impl State {
         let Some(labels) = self.holder(conn).map(|holder| holder.labels.clone()) else {
             return;
         };
+        let names = Arc::clone(&self.names);
         let Some(stored) = self.stored(&labels) else {
             return;
         };
-        let told = stored.set.told();
+        let told = told(&stored.set, &names);
         self.emit_to(&[conn], "follows.changed", told);
     }
 
@@ -307,13 +342,14 @@ impl State {
     fn change_follows(
         &mut self,
         conn: usize,
-        edit: impl FnOnce(&mut Follows),
+        edit: impl FnOnce(&mut Follows, &Names),
     ) -> Result<Value, RpcError> {
         let labels = self.receiver(conn)?.labels.clone();
+        let names = Arc::clone(&self.names);
         let stored = self.stored(&labels).expect("a held set has a record");
         let mut set = stored.set.clone();
-        edit(&mut set.follows);
-        let told = set.told();
+        edit(&mut set.follows, &names);
+        let told = told(&set, &names);
         if stored.set == set {
             return Ok(told);
         }

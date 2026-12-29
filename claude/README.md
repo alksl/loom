@@ -55,6 +55,10 @@ and they name the repos in `repos.toml`. A line counts the unread messages waiti
 labels. Each part is left out when it would be empty, and all of them when loomd doesn't answer
 within half a second.
 
+What the repo goes by is [loomd's to say](../PROTOCOL.md#repostoml). The bridge asks again whenever
+a tool needs it, so only the name in the instructions can be out of date, and the tools take that
+one too. While loomd doesn't answer, the name is the one the repo's remote gives.
+
 ## Labels
 
 A session can hold a set of [labels](../PROTOCOL.md#labels) it is addressed by. Whoever starts it
@@ -111,8 +115,8 @@ account.
   and the [notes](#pushed-notes) of its steps' worktrees.
 - `repo`: the repo's new tasks, requests on its tasks and comments on their documents, changes to
   their status, claim, worktree, category or documents, and a task becoming unblocked. `repo: true`
-  is the session's own, a checkout's absolute path is that checkout's, and a name is matched
-  ignoring case.
+  is the session's own, a checkout's absolute path is that checkout's, and a name is any that the
+  repo [is found by](../PROTOCOL.md#repostoml), ignoring case.
 
 A successful `task_claim` on a step of a plan makes the session follow that plan's revisions and
 the unblocks of its unclaimed steps for the rest of the session; `tasks_follow` lists it as

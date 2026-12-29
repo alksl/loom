@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::documents::{RESEARCH, Remark, Replacement, Section, on_research, without_comment};
+use super::names::Names;
 use super::plans::Batch;
 use super::{
     ALREADY_CLAIMED, ALREADY_EXISTS, ARCHIVED, BLOCKED, DUPLICATE_ID, INVALID_PARAMS, NOT_FOUND,
@@ -136,18 +137,18 @@ fn check_confidence(triage: Triage) -> Result<(), RpcError> {
     }
 }
 
-/// A worktree resolved to the top of its git worktree, and the repo name its default
-/// remote gives, when it has one.
+/// A worktree resolved to the top of its git worktree, and what its repo goes by, when it has a
+/// name.
 pub(super) struct Worktree {
     path: String,
     repo: Option<String>,
 }
 
-pub(super) fn resolve_worktree(path: &Path) -> Result<Worktree, RpcError> {
-    let info = repo::info(path)?;
+fn resolve_worktree(names: &Names, path: &Path) -> Result<Worktree, RpcError> {
+    let placed = repo::placed(path)?;
     Ok(Worktree {
-        path: info.worktree.to_string_lossy().into_owned(),
-        repo: info.repo,
+        path: placed.info.worktree.to_string_lossy().into_owned(),
+        repo: names.of(&placed),
     })
 }
 
@@ -232,6 +233,7 @@ impl State {
         archived: bool,
         categories: &Categories,
     ) -> Result<(), RpcError> {
+        self.names.name_in(value);
         value["file"] = json!(file);
         value["needs_triage"] = json!(task::needs_triage(meta, categories));
         value["blocked"] = json!(self.blocked(meta)?);
@@ -349,7 +351,7 @@ impl State {
         let worktree = params
             .worktree
             .as_deref()
-            .map(resolve_worktree)
+            .map(|path| resolve_worktree(&self.names, path))
             .transpose()?;
         let mut meta = Frontmatter {
             id: self.next_id(),
@@ -695,7 +697,7 @@ pub(super) fn upsert(state: &mut State, mut params: Upsert) -> Result<Value, Rpc
             let worktree = params
                 .worktree
                 .as_deref()
-                .map(|w| resolve_worktree(Path::new(w)))
+                .map(|w| resolve_worktree(&state.names, Path::new(w)))
                 .transpose()?;
             let id = state.next_id();
             let mut task = params.create(&id, &now());
@@ -772,7 +774,7 @@ pub(super) fn list(state: &State, params: ListParams) -> Result<Value, RpcError>
             && params.repo.as_ref().is_none_or(|want| {
                 meta.repo
                     .as_ref()
-                    .is_some_and(|have| have.eq_ignore_ascii_case(want))
+                    .is_some_and(|have| state.names.is_same(have, want))
             })
             && matches(&worktree, &meta.worktree)
             && matches(&params.claimed_by, &meta.claimed_by)
@@ -824,13 +826,14 @@ pub(super) struct SetParams {
     by: Option<String>,
 }
 
-/// `task` with the fields of `params` written, the given `worktree` already resolved.
+/// `task` with the fields of `params` written, the given `worktree` already resolved. A `repo` that
+/// the task's reads as already leaves the stored one.
 fn apply_set(
     task: &Task,
     params: &SetParams,
     worktree: Option<Option<&Worktree>>,
     categories: &Categories,
-    repos: &Repos,
+    (repos, names): (&Repos, &Names),
 ) -> Result<Task, RpcError> {
     let mut task = task.clone();
     let meta = &mut task.meta;
@@ -847,7 +850,9 @@ fn apply_set(
         if let Some(name) = repo {
             check_repo(repos, name)?;
         }
-        meta.repo = repo.clone();
+        if meta.repo.as_deref().map(|stored| names.resolve(stored)) != *repo {
+            meta.repo = repo.clone();
+        }
     }
     if let Some(worktree) = worktree {
         set_worktree(meta, worktree);
@@ -904,7 +909,7 @@ pub(super) fn set(state: &mut State, params: SetParams) -> Result<Value, RpcErro
     let categories = categories(state)?;
     let repos = repos(state)?;
     let worktree = match &params.worktree {
-        Some(Some(path)) => Some(Some(resolve_worktree(path)?)),
+        Some(Some(path)) => Some(Some(resolve_worktree(&state.names, path)?)),
         Some(None) => Some(None),
         None => None,
     };
@@ -914,7 +919,13 @@ pub(super) fn set(state: &mut State, params: SetParams) -> Result<Value, RpcErro
     batch.by = params.by.clone();
     let updated =
         state.write_task_checked(&mut batch, &row.file, &categories, |state, current| {
-            let checked = apply_set(current, &params, worktree, &categories, &repos)?;
+            let checked = apply_set(
+                current,
+                &params,
+                worktree,
+                &categories,
+                (&repos, &state.names),
+            )?;
             if checked.meta.plan != current.meta.plan
                 && let Some(plan) = &checked.meta.plan
             {

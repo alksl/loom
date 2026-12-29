@@ -26,16 +26,16 @@ pub(super) fn get(shared: &Shared, params: GetParams) -> Result<Value, RpcError>
             params.worktree.display()
         )));
     }
-    let info = repo::info(&params.worktree);
-    let worktree = match &info {
-        Ok(info) => info.worktree.clone(),
+    let placed = repo::placed(&params.worktree);
+    let worktree = match &placed {
+        Ok(placed) => placed.info.worktree.clone(),
         Err(_) => resolved(&params.worktree),
     };
 
     let state = shared.lock();
     let pointing = state.tasks_pointing_at(&worktree, params.archived)?;
-    let repo = match info {
-        Ok(info) => info.repo,
+    let repo = match placed {
+        Ok(placed) => state.names.of(&placed),
         Err(e) if pointing.is_empty() => return Err(e.into()),
         Err(_) => None,
     };

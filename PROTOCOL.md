@@ -146,8 +146,8 @@ field is `null` when unset, and a list is `[]`.
   `draft` to `open`, leaves `status` alone.
 - `repo`, string or null, the repo's name, such as `acme/shop`. The creator or `task.set`; while
   `repos.toml` defines repos, a name these give must be in it. When a task is given a `worktree` and
-  no `repo`, loomd derives it from the last two path segments of the worktree's default remote,
-  without `.git`. A remote such as `../shop` gives none.
+  no `repo`, it gets the name of the worktree's repo, as [repos.toml](#repostoml) says, if that has
+  one.
 - `worktree`, absolute path or null. The creator or `task.set`. loomd resolves it to the top of its
   git worktree, as `note.add` does.
 - `category`, string or null, a name from `categories.toml`. A source (as a rule), the local model,
@@ -246,7 +246,8 @@ The overview: why the plan exists and how its steps fit together.
 - `goal`, string or null. One sentence saying when the plan is met. `plan.add`, `plan.set` or a hand
   edit.
 - `repos`, list of names, the repos the plan touches. `plan.add`, `plan.set` or a hand edit; while
-  `repos.toml` defines repos, the methods take only names in it.
+  `repos.toml` defines repos, the methods take only repos in it. They read as what the repos
+  [go by now](#repostoml), each listed repo once, and `plan.set` with those leaves the stored ones.
 - `doc`, absolute path or null. Before archiving it is where the plan wants its doc, a file in a
   repo, set by `plan.add`, `plan.set` or by hand; null means `docs/<slug>.md` in the vault.
   `plan.archive` sets it to the absolute path it wrote, and that is the archived plan's pointer to
@@ -316,7 +317,7 @@ free_since: 2026-12-22T10:41:09.512Z
 - `labels`, the set it belongs to, of which there is one file.
 - `worktrees`, the git worktrees whose new notes the set is pushed.
 - `tasks`, the task streams, each one of `{needs_triage: true}`, `{category}`, `{plan}` and
-  `{repo}`, a lowercase `<owner>/<name>`.
+  `{repo}`, a repo's name in lowercase. The file keeps the name it was written with.
 - `dirs`, where the sessions ran that held the set since it was last free. The notes of those
   worktrees are the set's own.
 - `free_since`, when the last session holding the set left, and null while one holds it. loomd
@@ -375,19 +376,43 @@ file as it is now; changing the threshold fires no events.
 name = "acme/shop"
 path = "/home/me/code/shop"     # the main checkout, absolute
 description = "The storefront."
+aliases = ["acme/store"]        # other names it is found by
 
 [[repo]]
-name = "acme/infra"
+name = "infra"
 path = "/home/me/code/infra"
 ```
 
-`name` and `path` are required and `description` is optional. Names are unique ignoring ASCII case,
-and `path` is absolute (`-32004` otherwise). A checkout is matched by the name loomd reads from its
-remote, the last two path segments. loomd rereads the file when it changes. When the file defines
-repos, `plan.add` and `plan.set` reject a `repos` entry not in it, and every write of a task's
-`repo` (`task.add`, `task.set` and the Steps of `plan.add` and `plan.expand`) rejects a name not in
-it, all with `-32602` and comparing names ignoring case. A repo a task takes from its `worktree`,
-and `task.upsert` from a source, are not checked. When the file is missing, any name is accepted.
+`name` and `path` are required, `description` and `aliases` optional. Every name and alias is one
+repo's alone, ignoring ASCII case, and is neither blank nor reads as a path. `path` is absolute, and
+no two repos have the same. A file that breaks one of these rules is refused with `-32004`. loomd
+rereads the file when it changes.
+
+A listed repo goes by its `name`, whatever its remote says. Any other repo goes by the last two path
+segments of its default remote, `<owner>/<name>`, without `.git`; a remote such as `../shop` gives
+none. A checkout is matched to `path` by its git common directory, so every worktree of a listed
+repo is that repo, with or without a remote.
+
+A name is looked up ignoring ASCII case: first as a listed name, then as an alias, then as the name
+that the remote of a listed checkout gives. Where the remotes of several give the same one, the
+first in the file has it, unless another has it as an alias. So `aliases` is needed only for a name
+the remote does not give: that of a fork, of a repo with no checkout here, or an earlier one.
+
+The names that tasks and plans are stored under are looked up whenever they are read or compared,
+and their files are never rewritten for it. So when a repo with the remote name `acme/shop` is
+listed as `shop`, its tasks show as `shop` at once, and a filter finds them by either name. A listed
+name is known only while it is in the file. When you rename an entry, add its old name to its
+`aliases`, or the tasks stored under that name are no longer the repo's. After an entry is taken
+out, they stay under that name until a new entry has it as its name or an alias.
+
+While the file is refused, a method that checks a repo against it, or is given one as a path, fails.
+The rest goes by the names of the last good file, or after a restart as if there were none. loomd
+logs the error once for each change of the file.
+
+When the file defines repos, `plan.add` and `plan.set` reject a `repos` entry not in it, and every
+write of a task's `repo` (`task.add`, `task.set` and the Steps of `plan.add` and `plan.expand`)
+rejects a name not in it, all with `-32602`. A repo a task takes from its `worktree`, and
+`task.upsert` from a source, are not checked. When the file is missing, any name is accepted.
 
 ## Shapes
 
@@ -508,11 +533,11 @@ from its `worktree`, gets the plan's when the plan's `repos` names exactly one, 
 Every `worktree` and `cwd` is resolved through symlinks before it is compared, so any spelling of
 the path works.
 
-A `repo`, an entry of `repos` and a Step's `repo` may also be the absolute path of any directory in
-a checkout. loomd replaces it with the name it reads from the checkout's default remote, spelled as
-in `repos.toml` when that has it, and then treats it as a name given that way, checks included. A
-path that gives no name fails with `-32003`. A relative path that is `.` or `..`, or starts with
-`./` or `../`, fails with `-32602`; any other, such as `a/b`, is read as a name.
+A `repo`, an entry of `repos` and a Step's `repo` may be any name [the repo is found
+by](#repostoml), or the absolute path of any directory in a checkout. loomd replaces it with what
+the repo goes by, and then checks, stores and compares that. A path that gives no name fails with
+`-32003`. A relative path that is `.` or `..`, or starts with `./` or `../`, fails with `-32602`;
+any other, such as `a/b`, is read as a name.
 
 - **`note.add {worktree, anchor, body, kind?}`** → Note. `worktree` may be any directory inside a
   git worktree. `anchor` is an anchor without `state`. loomd fills in `id` (a ULID), `created`,
@@ -577,18 +602,19 @@ the same plan and not make a cycle (`-32602`). In `task.set`, a key left out kee
   `false`, which lists `tasks/`; `true` lists `archive/tasks/` instead, and then `status` defaults
   to every status. `claimed: false` lists only tasks without `claimed_by`, and `true` only those
   with one; `requested` does the same for `request`, and `commented` for a non-empty `comments`.
-  Every other filter left out matches everything; `repo` matches ignoring ASCII case, since a
-  remote's URL can hold capitals, and `worktree` matches the task's worktree exactly, after
+  Every other filter left out matches everything; `repo` matches a task stored under any name of
+  that repo, ignoring ASCII case, and `worktree` matches the task's worktree exactly, after
   resolving.
   `ready: true` lists only the tasks a claim would take now: open, unclaimed, not `blocked`, and in
   no plan or one that is `in_progress`.
 - **`task.set {id, title?, body?, status?, url?, repo?, worktree?, category?, triage?, tags?,
   priority?, plan?, parent?, blocked_by?, request?, by?}`** → Task. Writes the fields given and
   nothing else. Setting `status` or `category` adds it to `locked`; `triage` defaults as in
-  `task.add`, and a `triage.by` of `model` or `rule` leaves `category` unlocked. Setting `status`
-  to `open`, `done` or `dropped` clears `claimed_by` and `claimed_at`. `tags` replaces the list.
-  `request` may only be `null`, which clears a pending request and is how a session says it has
-  answered; anything else fails with `-32602`. `by` works as in `task.add`.
+  `task.add`, and a `triage.by` of `model` or `rule` leaves `category` unlocked. Setting `status` to
+  `open`, `done` or `dropped` clears `claimed_by` and `claimed_at`. `tags` replaces the list. A
+  `repo` that the task's reads as already leaves the stored one. `request` may only be `null`, which
+  clears a pending request and is how a session says it has answered; anything else fails with
+  `-32602`. `by` works as in `task.add`.
 - **`task.claim {id, by, force?}`** → Task. Atomic: of two claims, one wins and the other gets
   `-32006`. Sets `claimed_by: by`, `claimed_at`, and `status: doing`, and locks `status`. Claiming a
   task that `by` already holds succeeds and changes nothing. Otherwise the checks run in this order:
@@ -629,6 +655,10 @@ the same plan and not make a cycle (`-32602`). In `task.set`, a key left out kee
   first and the linked ones by path. A `path` that does not exist gives `missing: true` and
   `worktrees: []`; one that exists but is not a git repo gives `worktrees: []` and an `error`
   string with the git error, a key no other entry has.
+- **`repo.get {repo}`** → `{name, names, listed, unread}`: what a repo goes by, the other names it
+  is found by, and whether `repos.toml` lists it. A name that is not listed is returned as given.
+  `unread` is true while `repos.toml` is refused and loomd has read no good one since it started, so
+  the repo may be listed under another name; a checkout with no other name then fails with `-32004`.
 - **`worktree.get {worktree, archived?}`** → `{worktree, repo, tasks: [TaskEntry]}`: the git
   worktree that holds the directory `worktree`, its repo or null, and every task whose `worktree` is
   that one, whatever its status, oldest first. `archived: true` adds the tasks in `archive/tasks/`.
@@ -686,7 +716,7 @@ Writing to an archived plan fails with `-32013`.
 - **`plan.reply {slug, author, body, by?}`** → Plan. Appends a reply stamped with the current time.
 - **`plan.list {status?, repo?}`** → [PlanEntry], oldest first. `status` is one status or a list,
   and defaults to `["proposed", "in_progress", "completed"]`. `repo` matches plans whose `repos`
-  holds it.
+  holds any name of that repo, ignoring ASCII case.
 - **`plan.expand {slug, parent?, steps, revision?, by?}`** → Plan with `tree`. Adds one task per
   Step, in order, under `parent` or at the top level when it is left out. `parent` must be a task
   in this plan (`-32602`). The plan must be `proposed` or `in_progress`; otherwise it fails with
@@ -741,11 +771,12 @@ client's to decide. While no session holds the set, loomd decides by the rules `
 keeps what a session would have been pushed. That leaves out a push still waiting in the process of
 a session that dies, and an edit made to the vault while loomd is not running.
 
-- **`follow.add {worktrees?, tasks?}`** and **`follow.remove {worktrees?, tasks?}`** →
-  `{labels, worktrees, tasks}`: what the set this connection holds follows after the change, which
-  is on disk by then. `worktrees` are the tops of git worktrees as absolute paths, and `tasks` are
-  streams as in the file. Naming neither fails with `-32602`, and a connection without labels gets
-  `-32017`.
+- **`follow.add {worktrees?, tasks?}`** and **`follow.remove {worktrees?, tasks?}`** → `{labels,
+  worktrees, tasks}`: what the set this connection holds follows after the change, which is on disk
+  by then. `worktrees` are the tops of git worktrees as absolute paths, and `tasks` are streams as
+  in the file. A `repo` can be given as to any method, and is answered as what the repo goes by now;
+  one stored under another of its names is the same follow. Naming neither fails with `-32602`, and
+  a connection without labels gets `-32017`.
 
 A connection learns what its set follows from `follows.changed`: after each `labels.take` that
 succeeds, before the messages waiting for the set, and whenever a session holding the set changes
@@ -839,6 +870,10 @@ event goes to every subscriber whose `cwd` is inside its worktree, and to every 
 and decides what to push. Beside `method`, each has `at`, when loomd sent it, as UTC RFC 3339 to the
 second.
 
+An event about a task of a listed repo also has `repo_names`, the other names the repo is found by.
+A client matches what it follows against `repo` and those, so that a follow made under an old name
+still counts.
+
 The events a client shows people, all but `note.changed`, say what there is to show, so that it
 needs no further request: loomd may be gone, or the task deleted, by the time an event is read.
 
@@ -917,7 +952,8 @@ The error object is `{code, message}`. The message is for people; clients branch
 - `-32002` more than one file has that id or slug, an `owner` is both a task and a plan, or more
   than one task file has that `(source, external_id)` or `key`; the message names every file.
 - `-32003` git: the worktree is not a git worktree, a `rev` does not resolve, or a path given as a
-  repo is missing, is in no checkout, or has a default remote that gives no name.
+  repo is missing, is in no checkout, or leads to a repo that is not in `repos.toml` and has no
+  remote that gives a name.
 - `-32004` a note, task, plan, message, doc, `categories.toml` or `repos.toml` file could not be
   read, parsed or written.
 - `-32005` a file kept changing on disk while loomd tried to write it, three times running.

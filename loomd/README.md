@@ -75,9 +75,11 @@ These run without loomd:
 - `loom note inspect <path>...`, `loom task inspect` and `loom plan inspect` print how loom parses
   a file, as JSON.
 - `loom repo [path] --json` prints `{repo, worktree, main, branch}` for a directory, the cwd by
-  default: `repo` as its name and null without a remote, `branch` null when detached, and `main`
-  true only in the repository's main worktree. Scripts can rely on that shape. A directory called
-  `list` is `./list`, since `loom repo list` is a command.
+  default: `branch` is null when detached, and `main` true only in the repository's main worktree.
+  `repo` is the repo's name, which loomd is asked for since `repos.toml` may give it one. Without an
+  answer in 200 ms it is the name the remote gives, the last two parts of its URL, or null without a
+  remote. Scripts can rely on that shape, but a name from `repos.toml` may have no slash. A
+  directory called `list` is `./list`, since `loom repo list` is a command.
 - `loom init` prints shell code; see [Paths and shell setup](#paths-and-shell-setup).
 
 ## Paths and shell setup
@@ -114,6 +116,7 @@ A variable already set keeps its value. `loom init` writes no files and starts n
 | `daemon/messages.rs` | messages between sessions, and `message.*` |
 | `daemon/watch.rs` | announces files saved outside loomd |
 | `daemon/worktree.rs` | `worktree.get`, from a directory to its tasks and plan steps |
+| `daemon/names.rs` | what a repo goes by, from `repos.toml` and the remotes of its checkouts |
 | `daemon/repo.rs` | what loomd reads from git: a worktree's remote and branch, a repo's worktrees |
 | `client.rs` | the CLI's and `loom mcp`'s socket client; responses and events share a connection |
 | `follow.rs` | what a session follows, and what it is pushed for each event |

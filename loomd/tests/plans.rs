@@ -5,7 +5,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use common::{Client, Daemon, Repo};
+use common::{Client, Daemon, Repo, list_as_shop};
 use serde_json::{Value, json};
 
 fn file(value: &Value) -> PathBuf {
@@ -981,6 +981,21 @@ fn plan_list_filters_by_status_and_repo() {
 }
 
 #[test]
+fn plan_list_matches_a_repo_ignoring_case() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    client.ok(
+        "plan.add",
+        json!({"slug": "a", "title": "a", "repos": ["ACME/shop"]}),
+    );
+
+    let plans = client.ok("plan.list", json!({"repo": "acme/Shop"}));
+
+    assert_eq!(plans[0]["slug"], "a");
+    assert_eq!(plans[0]["repos"], json!(["ACME/shop"]));
+}
+
+#[test]
 fn plan_events_follow_the_task_events_of_the_same_request() {
     let daemon = Daemon::start();
     let mut events = daemon.client();
@@ -1436,4 +1451,61 @@ fn plan_changed_names_the_steps_added_by_whatever_route() {
     assert_eq!(by_add, json!([{"id": added["id"], "title": "Four"}]));
     assert_eq!(by_set, json!([{"id": loose["id"], "title": "Loose"}]));
     assert_eq!(by_drop, json!([]));
+}
+
+#[test]
+fn plan_with_one_repo_under_two_names_reads_as_having_it_once() {
+    let daemon = Daemon::start();
+    let shop = Repo::new("shop");
+    let mut client = daemon.client();
+    let both = json!(["acme/shop", "shop"]);
+    let old = json!({"slug": "old", "title": "Old", "repos": both});
+    let old = client.ok("plan.add", old);
+    list_as_shop(&daemon, &shop);
+
+    let steps = json!([{"title": "Code"}]);
+    let new = json!({"slug": "new", "title": "New", "repos": both, "steps": steps});
+    let new = client.ok("plan.add", new);
+    let expanded = client.ok("plan.expand", json!({"slug": "old", "steps": steps}));
+    let by_old = client.ok("plan.list", json!({"repo": "acme/shop"}));
+    let by_new = client.ok("plan.list", json!({"repo": "shop"}));
+
+    assert_eq!(new["repos"], json!(["shop"]));
+    assert_eq!(new["tree"][0]["repo"], "shop");
+    assert_eq!(expanded["repos"], json!(["shop"]));
+    assert_eq!(expanded["tree"][0]["repo"], "shop");
+    assert_eq!(by_new.as_array().unwrap().len(), 2);
+    assert_eq!(by_new[0]["repos"], json!(["shop"]));
+    assert_eq!(by_old, by_new);
+    let stored = |plan: &Value| std::fs::read_to_string(plan["file"].as_str().unwrap()).unwrap();
+    assert!(
+        stored(&old).contains("- acme/shop\n- shop\n"),
+        "{}",
+        stored(&old)
+    );
+    assert!(
+        stored(&new).contains("repos:\n- shop\n"),
+        "{}",
+        stored(&new)
+    );
+}
+
+#[test]
+fn plan_set_with_the_repos_it_reads_as_leaves_the_stored_ones_and_the_revision() {
+    let daemon = Daemon::start();
+    let shop = Repo::new("shop");
+    let mut client = daemon.client();
+    let plan = json!({"slug": "p", "title": "P", "repos": ["acme/shop"]});
+    let plan = client.ok("plan.add", plan);
+    list_as_shop(&daemon, &shop);
+
+    let same = client.ok("plan.set", json!({"slug": "p", "repos": ["shop"]}));
+    let titled = json!({"slug": "p", "repos": ["shop"], "title": "New"});
+    let titled = client.ok("plan.set", titled);
+
+    assert_eq!(same["revision"], plan["revision"]);
+    assert_eq!(titled["title"], "New");
+    assert_eq!(titled["repos"], json!(["shop"]));
+    let stored = std::fs::read_to_string(plan["file"].as_str().unwrap()).unwrap();
+    assert!(stored.contains("- acme/shop\n"), "{stored}");
 }

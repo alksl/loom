@@ -105,6 +105,15 @@ impl Follows {
         self.tasks.contains(&stream)
     }
 
+    /// The repo of a task event, when it is followed by that name or another of its names.
+    fn followed_repo<'a>(&self, params: &'a Value) -> Option<&'a str> {
+        let repo = params["repo"].as_str()?;
+        let others = params["repo_names"].as_array().into_iter().flatten();
+        let mut names = std::iter::once(repo).chain(others.filter_map(Value::as_str));
+        let is_followed = names.any(|name| self.follows(Stream::repo(name)));
+        is_followed.then_some(repo)
+    }
+
     /// The slugs of the plans followed by claiming one of their steps.
     pub fn claimed_plans(&self) -> BTreeSet<String> {
         self.tasks
@@ -196,19 +205,17 @@ fn task_push(method: &str, params: &Value, followed: &Follows) -> Option<Push> {
         }
         "task.added" => added_push(params, followed),
         "task.requested" => {
-            let repo = params["repo"].as_str()?;
-            follows(Stream::repo(repo)).then(|| requested_push(params, repo))
+            let repo = followed.followed_repo(params)?;
+            Some(requested_push(params, repo))
         }
         "task.commented" => {
-            let repo = params["repo"].as_str()?;
+            let repo = followed.followed_repo(params)?;
             let id = text(&params["id"]);
-            follows(Stream::repo(repo)).then(|| {
-                commented_push(
-                    params,
-                    format!("Task {id} in {repo}"),
-                    json!({"kind": "task", "id": id, "repo": repo}),
-                )
-            })
+            Some(commented_push(
+                params,
+                format!("Task {id} in {repo}"),
+                json!({"kind": "task", "id": id, "repo": repo}),
+            ))
         }
         "task.changed" => {
             let changed: Vec<&str> = params["changed"]
@@ -234,8 +241,7 @@ fn task_push(method: &str, params: &Value, followed: &Follows) -> Option<Push> {
                 .iter()
                 .any(|field| changed.contains(field))
                 || changed.iter().any(|field| document(field).is_some());
-            if let Some(repo) = params["repo"].as_str()
-                && follows(Stream::repo(repo))
+            if let Some(repo) = followed.followed_repo(params)
                 && (gone || heard)
             {
                 let mut meta = json!({"repo": repo});
@@ -276,10 +282,7 @@ fn task_push(method: &str, params: &Value, followed: &Follows) -> Option<Push> {
             {
                 (format!("Step {id} of plan {plan}"), json!({"plan": plan}))
             } else {
-                let repo = params["repo"].as_str()?;
-                if !follows(Stream::repo(repo)) {
-                    return None;
-                }
+                let repo = followed.followed_repo(params)?;
                 (format!("Task {id} in {repo}"), json!({"repo": repo}))
             };
             Some(unblocked_push(params, what, meta))
@@ -292,9 +295,7 @@ fn task_push(method: &str, params: &Value, followed: &Follows) -> Option<Push> {
 fn added_push(task: &Value, followed: &Follows) -> Option<Push> {
     let follows = |stream| followed.follows(stream);
     let id = task["id"].as_str().unwrap_or_default();
-    if let Some(repo) = task["repo"].as_str()
-        && follows(Stream::repo(repo))
-    {
+    if let Some(repo) = followed.followed_repo(task) {
         let mut meta = json!({"kind": "task", "event": "added", "id": id, "repo": repo});
         if let Some(category) = task["category"].as_str() {
             meta["category"] = json!(category);
@@ -642,4 +643,39 @@ pub fn flat(text: &str, most: usize) -> String {
         flat = flat.chars().take(most).collect::<String>() + "…";
     }
     flat
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pushes_a_task_event_to_a_follow_of_any_name_of_its_repo() {
+        let event = json!({"id": "1", "title": "Cart", "repo": "Shop", "repo_names": ["Acme/Shop"],
+                           "changed": ["status"], "status": "done", "category": null});
+        for method in [
+            "task.added",
+            "task.changed",
+            "task.commented",
+            "task.requested",
+            "task.unblocked",
+        ] {
+            for (name, count) in [("shop", 1), ("acme/shop", 1), ("acme/till", 0)] {
+                let follows = Follows {
+                    tasks: [Stream::repo(name)].into(),
+                    ..Follows::default()
+                };
+                let reader = Reader {
+                    follows: &follows,
+                    dirs: &[],
+                    session: None,
+                };
+
+                let pushed = pushes(method, &event, &reader);
+
+                assert_eq!(pushed.len(), count, "{method} for {name}");
+                assert!(pushed.iter().all(|push| push.meta["repo"] == "Shop"));
+            }
+        }
+    }
 }

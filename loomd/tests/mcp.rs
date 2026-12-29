@@ -2,7 +2,9 @@
 //! socket and vault, with a temp git repo as the bridge's cwd.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -1338,16 +1340,23 @@ fn mcp_tells_of_a_malformed_variable_and_works_as_usual() {
 
 /// Answers on `dir`'s socket as a loomd from before labels does.
 fn old_loomd(dir: &Path) {
+    fake_loomd(dir, |method| match method {
+        "subscribe" => Ok(Value::Null),
+        "task.list" => Ok(json!([])),
+        method => Err((-32601, format!("no method {method}"))),
+    });
+}
+
+/// Answers the first connection on `dir`'s socket with what `result` gives for each method.
+fn fake_loomd(dir: &Path, result: fn(&str) -> Result<Value, (i64, String)>) {
     let listener = UnixListener::bind(dir.join("loomd.sock")).unwrap();
-    let answer = |line: String| {
+    let answer = move |line: String| {
         let request: Value = serde_json::from_str(&line).unwrap();
         let mut response = json!({"jsonrpc": "2.0", "id": request["id"]});
-        match request["method"].as_str().unwrap() {
-            "subscribe" => response["result"] = Value::Null,
-            "task.list" => response["result"] = json!([]),
-            method => {
-                let message = format!("no method {method}");
-                response["error"] = json!({"code": -32601, "message": message});
+        match result(request["method"].as_str().unwrap()) {
+            Ok(result) => response["result"] = result,
+            Err((code, message)) => {
+                response["error"] = json!({"code": code, "message": message});
             }
         }
         format!("{response}\n")
@@ -5037,4 +5046,280 @@ fn mcp_note_pushed_while_the_labels_were_released_is_not_handed_over_too() {
     assert_eq!(handed["meta"]["id"], task["id"]);
     assert!(handed["content"].as_str().unwrap().contains("1 change"));
     wait_until_kept(dir.path(), 0);
+}
+
+/// Lists the repo at `path` as `shop` in the vault's `repos.toml`.
+fn list_as_shop(dir: &Path, path: &Path) {
+    let text = format!("[[repo]]\nname = \"shop\"\npath = {path:?}\n");
+    std::fs::write(dir.join("vault/repos.toml"), text).unwrap();
+}
+
+#[test]
+fn mcp_session_in_any_worktree_of_a_listed_repo_has_the_listed_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let feat = linked(&shop, dir.path(), "shop-feat");
+    plan_in(
+        dir.path(),
+        "cart-fix",
+        "Fix it",
+        json!(["acme/shop"]),
+        &["plan.start"],
+    );
+    list_as_shop(dir.path(), &shop);
+
+    let says = instructions(dir.path(), &feat);
+
+    assert!(says.contains("Repository: shop.\n"), "{says}");
+    assert!(says.contains("plans for shop, "), "{says}");
+    assert!(says.contains("- cart-fix in_progress"), "{says}");
+}
+
+#[test]
+fn mcp_follow_of_the_own_repo_brings_the_tasks_a_source_adds_under_its_remotes_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    list_as_shop(dir.path(), &shop);
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    let item = json!({"source": "github", "external_id": "1", "title": "t", "repo": "acme/shop"});
+
+    let followed = bridge.ok("tasks_follow", json!({"repo": true}));
+    let named = bridge.ok("tasks_follow", json!({"repo": "Acme/Shop"}));
+    loomd_call(dir.path(), "task.upsert", item);
+    let pushed = bridge.notification()["params"].clone();
+
+    assert_eq!(followed, json!([{"repo": "shop"}]));
+    assert_eq!(named, followed);
+    assert_eq!(pushed["meta"]["event"], "added", "{pushed}");
+    assert_eq!(pushed["meta"]["repo"], "shop", "{pushed}");
+}
+
+#[test]
+fn mcp_follow_made_before_the_repo_was_listed_goes_on_and_ends_by_either_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    bridge.ok("tasks_follow", json!({"repo": true}));
+    list_as_shop(dir.path(), &shop);
+
+    task_add(dir.path(), json!({"title": "One", "repo": "shop"}));
+    let pushed = bridge.notification()["params"].clone();
+    let left = bridge.ok("tasks_unfollow", json!({"repo": "shop"}));
+    task_add(dir.path(), json!({"title": "Two", "repo": "shop"}));
+
+    assert_eq!(pushed["meta"]["repo"], "shop", "{pushed}");
+    assert_eq!(left, json!([]));
+    bridge.no_notification();
+}
+
+#[test]
+fn mcp_waits_for_and_claims_a_step_of_a_listed_repo_without_a_remote() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    git(&shop, &["remote", "remove", "origin"]);
+    let mut bridge = Bridge::start(dir.path(), &shop);
+    list_as_shop(dir.path(), &shop);
+    let steps = json!([{"title": "Code", "repo": "shop"}]);
+    let plan = json!({"slug": "cart-fix", "title": "Fix it", "goal": "Fixed", "steps": steps});
+    let plan = loomd_call(dir.path(), "plan.add", plan);
+    loomd_call(dir.path(), "plan.start", json!({"slug": "cart-fix"}));
+
+    let ready = bridge.ok("tasks_wait", json!({"plan": "cart-fix", "timeout_s": 0}));
+    let checked = bridge.ok("plan_goal_check", json!({}));
+    let claimed = bridge.ok("task_claim", json!({"id": plan["tree"][0]["id"]}));
+
+    assert_eq!(ready[0]["id"], plan["tree"][0]["id"], "{ready}");
+    assert_eq!(checked["decision"], "block", "{checked}");
+    assert_eq!(claimed["status"], "doing");
+}
+
+/// What `tasks_wait` gives a session in `cwd` when, while it waits, `repos.toml` becomes these
+/// names and paths and a plan gets a ready step for each of the names, in order.
+fn waited_through_new_names(dir: &Path, cwd: &Path, repos: &[(&str, &Path)]) -> Value {
+    let plan = json!({"slug": "cart-fix", "title": "Fix it", "goal": "Fixed", "steps": []});
+    loomd_call(dir, "plan.add", plan);
+    loomd_call(dir, "plan.start", json!({"slug": "cart-fix"}));
+    let mut bridge = Bridge::start(dir, cwd);
+    let waiter = std::thread::spawn(move || bridge.ok("tasks_wait", json!({"timeout_s": 2})));
+    std::thread::sleep(Duration::from_millis(300));
+    let entry =
+        |(name, path): &(&str, &Path)| format!("[[repo]]\nname = {name:?}\npath = {path:?}\n");
+    let listed: String = repos.iter().map(entry).collect();
+    std::fs::write(dir.join("vault/repos.toml"), listed).unwrap();
+    let step = |(name, _): &(&str, &Path)| json!({"title": name, "repo": name});
+    let steps: Vec<Value> = repos.iter().map(step).collect();
+    loomd_call(
+        dir,
+        "plan.expand",
+        json!({"slug": "cart-fix", "steps": steps}),
+    );
+    waiter.join().unwrap()
+}
+
+#[test]
+fn mcp_tasks_wait_gives_the_step_of_the_own_clone_when_both_are_listed_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let one = repo(dir.path(), "shop");
+    let two = repo(dir.path(), "clone");
+    let remote = "git@example.com:acme/shop.git";
+    git(&two, &["remote", "set-url", "origin", remote]);
+
+    let ready = waited_through_new_names(dir.path(), &two, &[("one", &one), ("two", &two)]);
+
+    assert_eq!(ready.as_array().unwrap().len(), 1, "{ready}");
+    assert_eq!(ready[0]["repo"], "two");
+}
+
+#[test]
+fn mcp_tasks_wait_gives_the_step_of_a_repo_renamed_without_an_alias_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    list_as_shop(dir.path(), &shop);
+
+    let ready = waited_through_new_names(dir.path(), &shop, &[("till", &shop)]);
+
+    assert_eq!(ready.as_array().unwrap().len(), 1, "{ready}");
+    assert_eq!(ready[0]["repo"], "till");
+}
+
+#[test]
+fn mcp_follow_of_the_own_repo_does_not_call_it_unlisted_on_a_refused_repos_toml() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = repo(dir.path(), "shop");
+    git(&shop, &["remote", "remove", "origin"]);
+    std::fs::create_dir_all(dir.path().join("vault")).unwrap();
+    std::fs::write(dir.path().join("vault/repos.toml"), "[[repo]").unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let mut bridge = Bridge::start(dir.path(), &shop);
+
+    let error = bridge
+        .tool("tasks_follow", json!({"repo": true}))
+        .unwrap_err();
+
+    assert!(error.contains("loomd could not look it up"), "{error}");
+}
+
+#[test]
+fn mcp_session_keeps_the_listed_name_when_its_worktree_is_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let feat = linked(&shop, dir.path(), "shop-feat");
+    list_as_shop(dir.path(), &shop);
+    let mut bridge = Bridge::start(dir.path(), &feat);
+    let args = ["worktree", "remove", "--force", feat.to_str().unwrap()];
+    git(&shop, &args);
+    let task = task_add(dir.path(), json!({"title": "Cart", "repo": "shop"}));
+
+    let claimed = bridge.ok("task_claim", json!({"id": task["id"]}));
+
+    assert_eq!(claimed["status"], "doing");
+}
+
+#[test]
+fn mcp_session_started_without_loomd_goes_by_the_listed_name_once_it_is_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::spawn(dir.path(), &shop);
+    let init = bridge.initialize("2025-06-18");
+    std::fs::create_dir_all(dir.path().join("vault")).unwrap();
+    list_as_shop(dir.path(), &shop);
+    let _daemon = Daemon::start(dir.path());
+
+    let followed = bridge.ok("tasks_follow", json!({"repo": true}));
+
+    let says = init["instructions"].as_str().unwrap();
+    assert!(says.contains("Repository: acme/shop.\n"), "{says}");
+    assert_eq!(followed, json!([{"repo": "shop"}]));
+}
+
+#[test]
+fn mcp_instructions_have_the_listed_name_when_the_plans_are_slow_to_come() {
+    let dir = tempfile::tempdir().unwrap();
+    fake_loomd(dir.path(), |method| match method {
+        "subscribe" => Ok(Value::Null),
+        "repo.get" => Ok(json!({"name": "shop", "names": [], "listed": true})),
+        _ => {
+            std::thread::sleep(Duration::from_secs(2));
+            Ok(json!([]))
+        }
+    });
+    let shop = repo(dir.path(), "shop");
+
+    let says = instructions(dir.path(), &shop);
+
+    assert!(says.contains("Repository: shop.\n"), "{says}");
+}
+
+/// Claims a task of `shop` from the listed repo at `path`, once loomd has restarted on a
+/// `repos.toml` it refuses.
+fn claim_while_repos_toml_is_refused(dir: &Path, path: &Path) -> Value {
+    let first = Daemon::start(dir);
+    list_as_shop(dir, path);
+    let task = task_add(dir, json!({"title": "Cart", "repo": "shop"}));
+    drop(first);
+    std::fs::write(dir.join("vault/repos.toml"), "[[repo]").unwrap();
+    let _daemon = Daemon::start(dir);
+    let mut bridge = Bridge::start(dir, path);
+    bridge.ok("task_claim", json!({"id": task["id"]}))
+}
+
+#[test]
+fn mcp_task_claim_does_not_refuse_a_repo_after_a_restart_on_a_refused_repos_toml() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = repo(dir.path(), "shop");
+
+    let claimed = claim_while_repos_toml_is_refused(dir.path(), &shop);
+
+    assert_eq!(claimed["status"], "doing");
+}
+
+#[test]
+fn mcp_task_claim_does_not_refuse_a_repo_without_a_remote_on_a_refused_repos_toml() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = repo(dir.path(), "shop");
+    git(&shop, &["remote", "remove", "origin"]);
+
+    let claimed = claim_while_repos_toml_is_refused(dir.path(), &shop);
+
+    assert_eq!(claimed["status"], "doing");
+}
+
+#[test]
+fn mcp_session_in_a_worktree_whose_path_is_not_utf8_has_its_remotes_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(dir.path());
+    let shop = repo(dir.path(), "shop");
+    let odd = dir.path().join(OsStr::from_bytes(b"shop-\xff"));
+    std::fs::rename(&shop, &odd).unwrap();
+
+    let mut bridge = Bridge::start(dir.path(), &odd);
+
+    let followed = bridge.ok("tasks_follow", json!({"repo": true}));
+
+    assert_eq!(followed, json!([{"repo": "acme/shop"}]));
+}
+
+#[test]
+fn mcp_task_claim_does_not_refuse_a_repo_when_its_own_name_cannot_be_looked_up() {
+    let dir = tempfile::tempdir().unwrap();
+    fake_loomd(dir.path(), |method| match method {
+        "subscribe" => Ok(Value::Null),
+        "task.list" => Ok(json!([])),
+        "task.get" => Ok(json!({"id": "1", "repo": "shop"})),
+        "task.claim" => Ok(json!({"id": "1", "status": "doing"})),
+        _ => Err((-32603, "the index failed".to_owned())),
+    });
+    let shop = repo(dir.path(), "shop");
+    let mut bridge = Bridge::start(dir.path(), &shop);
+
+    let claimed = bridge.ok("task_claim", json!({"id": "1"}));
+
+    assert_eq!(claimed["status"], "doing");
 }

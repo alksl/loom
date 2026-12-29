@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use common::{Client, Daemon};
+use common::{Client, Daemon, Repo, git, list_as_shop};
 
 /// A running `loom web`, on a port the system chose.
 struct Web {
@@ -1918,6 +1918,56 @@ fn notes_page_offers_each_repo_once_and_counts_the_notes_of_the_chosen_one() {
     );
     assert_eq!(chosen(&unknown, "repo"), "acme/none");
     assert_eq!(chosen(&unknown, "status"), "closed");
+}
+
+#[test]
+fn notes_of_a_listed_repo_are_grouped_and_found_by_its_listed_name() {
+    let shop = Repo::new("shop");
+    let feat = shop.path.with_file_name("shop-feat");
+    git(
+        &shop.path,
+        &["worktree", "add", "-q", feat.to_str().unwrap()],
+    );
+    let remote = "git@example.com:acme/shop.git";
+    let daemon = Daemon::start_with(|vault| {
+        for (id, remote, worktree) in [
+            ("A", "", feat.to_str().unwrap()),
+            ("B", remote, "/src/deleted"),
+            ("C", "git@example.com:acme/api.git", "/src/api"),
+        ] {
+            write_note(vault, id, json!({"repo": repo(remote, worktree)}), "");
+        }
+    });
+    list_as_shop(&daemon, &shop);
+    let web = Web::start(daemon.socket());
+
+    let every = web.page("/notes");
+    let by_new = web.page("/notes?repo=shop");
+    let by_old = web.page("/notes?repo=acme/shop");
+
+    assert_eq!(choices(&every, "repo"), ["All", "acme/api", "shop"]);
+    assert_eq!(notes(&by_new), ["B", "A"]);
+    assert_eq!(notes(&by_old), ["B", "A"]);
+    assert_eq!(chosen(&by_old, "repo"), "shop");
+}
+
+#[test]
+fn board_and_graph_find_a_listed_repo_by_its_old_name() {
+    let daemon = Daemon::start();
+    let shop = Repo::new("shop");
+    let mut client = daemon.client();
+    add_task(&mut client, json!({"title": "Old", "repo": "acme/shop"}));
+    add_task(&mut client, json!({"title": "Other", "repo": "acme/api"}));
+    list_as_shop(&daemon, &shop);
+    add_task(&mut client, json!({"title": "New", "repo": "shop"}));
+    let web = Web::start(daemon.socket());
+
+    let board = web.page("/?repo=acme/shop");
+    let graph = web.page("/graph?repo=acme/shop");
+
+    assert_eq!(titles(&board), ["Old", "New"]);
+    assert_eq!(chosen(&board, "repo"), "shop");
+    assert_eq!(chosen(&graph, "repo"), "shop");
 }
 
 #[test]

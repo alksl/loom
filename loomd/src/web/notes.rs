@@ -14,6 +14,7 @@ use super::address::with_fields;
 use super::board::{distinct_repos, is_same_repo};
 use super::connection::{Connection, deadline};
 use super::pages::{Reply, rendered, when};
+use super::repos::listed_names;
 use super::vault::last_part;
 use crate::daemon::repo::owner_name;
 use crate::note::{Anchor, AnchorState, Repo, Status};
@@ -27,7 +28,7 @@ const AT_ONCE: usize = 8;
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub(super) struct Filters {
-    repo: String,
+    pub(super) repo: String,
     /// `open`, which is also what an empty one means, `addressed` or `all`.
     status: String,
 }
@@ -69,7 +70,7 @@ struct Entry {
 
 #[derive(Deserialize)]
 struct Note {
-    /// The repo's name as on the board, or the worktree when its remote names none.
+    /// What the repo goes by, as on the board, or the worktree when it has no name.
     #[serde(skip)]
     repo_name: String,
     id: String,
@@ -96,7 +97,7 @@ enum Found {
 }
 
 impl Notes {
-    /// Lists the notes and then reads each of them, all within the time one page has.
+    /// Lists the notes, reads each of them and then names their repos, all within the time one page has.
     pub(super) async fn load(loomd: &Arc<Connection>) -> Result<Notes, Failure> {
         let deadline = deadline();
         let entries: Vec<Entry> = loomd.call_by(deadline, "note.list", json!({})).await?;
@@ -119,6 +120,7 @@ impl Notes {
                 Found::Gone => {}
             }
         }
+        name_repos(loomd, &mut notes.readable, deadline).await?;
         let newest = |a: &Note, b: &Note| (&b.created, &b.id).cmp(&(&a.created, &a.id));
         notes.readable.sort_by(newest);
         notes.unreadable.sort_by(|a, b| a.file.cmp(&b.file));
@@ -130,7 +132,7 @@ impl Notes {
 async fn read(loomd: Arc<Connection>, entry: Entry, deadline: Instant) -> Result<Found, Failure> {
     let note = loomd.call_by(deadline, "note.get", json!({"id": entry.id}));
     match note.await {
-        Ok(note) => Ok(Found::Note(Box::new(named(note)))),
+        Ok(note) => Ok(Found::Note(Box::new(note))),
         Err(Failure::Unreachable(message)) => Err(Failure::Unreachable(message)),
         Err(Failure::NotFound(_)) => Ok(Found::Gone),
         // loomd learns of a deleted file a moment after it is gone.
@@ -143,12 +145,31 @@ async fn read(loomd: Arc<Connection>, entry: Entry, deadline: Instant) -> Result
     }
 }
 
-fn named(note: Note) -> Note {
-    let repo = &note.repo;
-    Note {
-        repo_name: owner_name(&repo.remote).unwrap_or_else(|| repo.worktree.clone()),
-        ..note
+/// Gives each note the name of its repo: the listed one of its worktree, or of the name its remote
+/// gave when the note was made, else that name itself.
+async fn name_repos(
+    loomd: &Arc<Connection>,
+    notes: &mut [Note],
+    deadline: Instant,
+) -> Result<(), Failure> {
+    let worktrees = notes.iter().map(|note| note.repo.worktree.clone());
+    let by_worktree = listed_names(loomd, worktrees.collect(), deadline).await?;
+    let unlisted = notes
+        .iter()
+        .filter(|note| !by_worktree.contains_key(&note.repo.worktree));
+    let remotes = unlisted.filter_map(|note| owner_name(&note.repo.remote));
+    let by_remote = listed_names(loomd, remotes.collect(), deadline).await?;
+    for note in notes {
+        let Repo {
+            remote, worktree, ..
+        } = &note.repo;
+        note.repo_name = match (by_worktree.get(worktree), owner_name(remote)) {
+            (Some(name), _) => name.clone(),
+            (None, Some(name)) => by_remote.get(&name).cloned().unwrap_or(name),
+            (None, None) => worktree.clone(),
+        };
     }
+    Ok(())
 }
 
 fn is_deleted(file: &Path) -> bool {

@@ -9,6 +9,7 @@ mod live;
 mod markdown;
 mod notes;
 mod pages;
+mod repos;
 mod text;
 mod vault;
 
@@ -161,7 +162,8 @@ fn is_local(headers: &HeaderMap) -> bool {
     name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost")
 }
 
-async fn home(State(loomd): State<Arc<Connection>>, Query(filters): Query<Filters>) -> Page {
+async fn home(State(loomd): State<Arc<Connection>>, Query(mut filters): Query<Filters>) -> Page {
+    filters.repo = repos::chosen(&loomd, filters.repo).await?;
     let (vault, task) = tokio::try_join!(Vault::load(&loomd), open_task(&loomd, &filters.task))?;
     let address = Address::Board {
         path: "/".to_owned(),
@@ -171,7 +173,8 @@ async fn home(State(loomd): State<Arc<Connection>>, Query(filters): Query<Filter
     render(&HomePage::new(&vault, &filters, address, panel))
 }
 
-async fn graph(State(loomd): State<Arc<Connection>>, Query(filters): Query<Filters>) -> Page {
+async fn graph(State(loomd): State<Arc<Connection>>, Query(mut filters): Query<Filters>) -> Page {
+    filters.repo = repos::chosen(&loomd, filters.repo).await?;
     let (vault, task) = tokio::try_join!(Vault::load(&loomd), open_task(&loomd, &filters.task))?;
     let address = Address::Board {
         path: "/graph".to_owned(),
@@ -248,8 +251,9 @@ async fn task(State(loomd): State<Arc<Connection>>, Path(id): Path<String>) -> P
 
 async fn notes(
     State(loomd): State<Arc<Connection>>,
-    Query(filters): Query<notes::Filters>,
+    Query(mut filters): Query<notes::Filters>,
 ) -> Page {
+    filters.repo = repos::chosen(&loomd, filters.repo).await?;
     let notes = Notes::load(&loomd).await?;
     render(&NotesPage::new(&notes, &filters))
 }

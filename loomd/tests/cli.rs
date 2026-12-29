@@ -1,8 +1,10 @@
 //! Runs the real `loom` CLI against the real `loomd` on a temp socket, vault and database, from
 //! inside a temp git repo.
 
+use std::ffi::OsStr;
 use std::io::{BufRead as _, BufReader, Write as _};
-use std::os::unix::net::UnixStream;
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -103,13 +105,14 @@ impl Drop for Daemon {
     }
 }
 
-/// `loom` in `cwd` with no socket from the caller's environment.
+/// `loom` in `cwd` with a default socket where no loomd listens, so that it never asks the user's.
 fn loom(cwd: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_loom"));
     command
         .current_dir(cwd)
         .args(args)
-        .env_remove("LOOM_SOCKET");
+        .env_remove("LOOM_SOCKET")
+        .env("XDG_RUNTIME_DIR", "/nonexistent");
     command
 }
 
@@ -830,6 +833,56 @@ fn cli_repo_json_prints_repo_worktree_main_and_branch_without_loomd() {
             "branch": "feat",
         })
     );
+}
+
+#[test]
+fn cli_repo_gives_the_name_repos_toml_has_in_every_worktree() {
+    let daemon = Daemon::start();
+    let repo = Repo::new();
+    let linked = repo.path.parent().unwrap().join("shop-fix");
+    let args = ["worktree", "add", "-q", linked.to_str().unwrap()];
+    git(&repo.path, &args);
+    let text = format!("[[repo]]\nname = \"shop\"\npath = {:?}\n", repo.path);
+    std::fs::write(daemon.vault().join("repos.toml"), text).unwrap();
+
+    let main = daemon.json(&repo.path, &["repo"]);
+    let linked = daemon.ok(&linked, &["repo"]);
+
+    assert_eq!(main["repo"], "shop");
+    assert!(linked.starts_with("repo: shop\n"), "{linked}");
+}
+
+#[test]
+fn cli_repo_gives_the_remotes_name_where_the_path_is_not_utf8() {
+    let daemon = Daemon::start();
+    let repo = Repo::new();
+    let odd = repo.path.with_file_name(OsStr::from_bytes(b"shop-\xff"));
+    std::fs::rename(&repo.path, &odd).unwrap();
+
+    let out = daemon.loom(&odd, &["repo"]);
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(out.stdout.starts_with(b"repo: acme/shop\n"));
+}
+
+#[test]
+fn cli_repo_gives_the_remotes_name_soon_and_quietly_when_loomd_hangs() {
+    let repo = Repo::new();
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("loomd.sock");
+    let _hanging = UnixListener::bind(&socket).unwrap();
+    let start = Instant::now();
+
+    let out = loom(&repo.path, &["repo", "--json"])
+        .env("LOOM_SOCKET", &socket)
+        .output()
+        .unwrap();
+    let took = start.elapsed();
+
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    assert!(out.status.success());
+    assert_eq!(stdout_json(&out)["repo"], "acme/shop");
+    assert_eq!(stderr(&out), "");
 }
 
 #[test]

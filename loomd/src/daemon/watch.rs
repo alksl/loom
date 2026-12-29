@@ -51,6 +51,8 @@ pub(super) fn spawn(shared: Arc<Shared>, vault: &Path) -> notify::Result<Recomme
             while let Ok(more) = rx.recv_timeout(SETTLE) {
                 collect(&vault, more, &mut dirty);
             }
+            // A refused repos.toml is logged, and leaves the names of the last good one.
+            let _ = shared.names.refresh();
             let mut state = shared.lock();
             for file in dirty {
                 handle(&mut state, &file);

@@ -13,8 +13,9 @@ This skill is the contract a session keeps while it works a task. It does not sa
 picks up which task, or when: loom takes no view on that, and a machine's own config decides it.
 Whether you commit or only stage your work is decided by how you were started, not here.
 
-Wherever a tool takes a repo, the absolute path of any directory in a checkout works as well as its
-name.
+Wherever a tool takes a repo, give its name, in any case, or the absolute path of any directory in a
+checkout. A repo listed in `repos.toml` is also found by its aliases and the name its remote gives;
+results show its listed name.
 
 When all you know is a folder, `worktree_get {worktree}` says what it is for: the tasks and plan
 steps that point at its git worktree, whatever their status, each step with its plan under
@@ -33,7 +34,7 @@ steps that point at its git worktree, whatever their status, each step with its 
 ## Claim, work, reply, done
 
 1. Pick a task. `tasks_list` lists open and doing tasks, filtered by `status`, `category`, `plan`,
-   `source`, `repo` (its name, any case), `worktree`, `claimed_by`, `needs_triage`,
+   `source`, `repo`, `worktree`, `claimed_by`, `needs_triage`,
    `requested`, `commented` and `archived`, and `claimed: false` lists only unclaimed tasks.
    `ready: true` lists only the tasks a claim would take now: open, unclaimed, unblocked, and in no
    plan or a started one. `task_get` gives the body, the replies so far and the research; read the
@@ -61,7 +62,7 @@ Nothing is pushed until you follow a stream. `tasks_follow` takes one or more of
 `tasks_unfollow` stops them. A follow brings only what happens after it, so list what is already
 there with `tasks_list` or `plan_get`.
 
-- `{repo: "<name>"}`, any case, or `{repo: true}` for this session's repo (an error when it
+- `{repo: "<name>"}` or `{repo: true}` for this session's repo (an error when it
   has none): tasks added for the repo, requests on them and comments on their documents, changes to
   their status, claim, worktree, category or documents, deletion or archiving, and a task becoming
   unblocked.

@@ -242,6 +242,12 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
 
 pub const CART: &str = "class Cart\n  def total\n    items.sum(&:price)\n  end\nend\n";
 
+/// Lists `repo` as `shop` in the vault's `repos.toml`.
+pub fn list_as_shop(daemon: &Daemon, repo: &Repo) {
+    let text = format!("[[repo]]\nname = \"shop\"\npath = {:?}\n", repo.path);
+    std::fs::write(daemon.vault().join("repos.toml"), text).unwrap();
+}
+
 /// A repo on branch `feat` whose origin is `git@example.com:acme/<name>.git`, with one commit.
 pub struct Repo {
     _dir: tempfile::TempDir,

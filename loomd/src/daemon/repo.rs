@@ -15,7 +15,7 @@ pub enum Error {
     Bare(PathBuf),
     #[error("{0}: give a repo's name or the absolute path of a checkout")]
     Relative(String),
-    #[error("{}: its default remote gives no repo name", .0.display())]
+    #[error("{}: it is not in repos.toml, and its default remote gives no name", .0.display())]
     Unnamed(PathBuf),
     #[error("git: {0}")]
     Git(#[from] gix::Error),
@@ -39,8 +39,19 @@ pub struct Info {
     pub main: bool,
 }
 
+/// A worktree and the git directory that all worktrees of its repo share, canonicalized.
+pub struct Placed {
+    pub info: Info,
+    pub common_dir: PathBuf,
+}
+
 /// Reads the repo containing `path`, which may be any directory inside a worktree.
 pub fn info(path: &Path) -> Result<Info> {
+    Ok(placed(path)?.info)
+}
+
+/// As [`info`], with where the repo is.
+pub fn placed(path: &Path) -> Result<Placed> {
     // Resolved first: discovery walks up the path as written, past `..` and missing directories.
     let resolved = path.canonicalize().map_err(|source| Error::Unreadable {
         path: path.to_owned(),
@@ -54,33 +65,51 @@ pub fn info(path: &Path) -> Result<Info> {
     let worktree = worktree
         .canonicalize()
         .unwrap_or_else(|_| worktree.to_owned());
-    let remote = match repo.find_default_remote(gix::remote::Direction::Fetch) {
-        Some(remote) => remote?
-            .url(gix::remote::Direction::Fetch)
-            .map(|url| url.to_bstring().to_string())
-            .unwrap_or_default(),
-        None => String::new(),
-    };
+    let remote = fetch_url(&repo)?;
     let branch = match repo.head_name()? {
         Some(name) => name.shorten().to_string(),
         None => "HEAD".to_owned(),
     };
-    let common_dir = repo.common_dir();
-    let slug = slug(
-        &remote,
-        &common_dir
-            .canonicalize()
-            .unwrap_or_else(|_| common_dir.to_owned()),
-    );
+    let common_dir = common_dir(&repo);
+    let slug = slug(&remote, &common_dir);
     let main = repo.worktree().is_some_and(|w| w.is_main());
-    Ok(Info {
+    let info = Info {
         worktree,
         repo: owner_name(&remote),
         remote,
         branch,
         slug,
         main,
-    })
+    };
+    Ok(Placed { info, common_dir })
+}
+
+/// The shared git directory of the repo whose checkout is `path`, as [`Placed`] has it, and the
+/// name its default remote gives.
+pub fn listed(path: &Path) -> Result<(PathBuf, Option<String>)> {
+    let repo = gix::open(path).map_err(|e| Error::Open {
+        path: path.to_owned(),
+        source: e,
+    })?;
+    let remote = fetch_url(&repo).unwrap_or_default();
+    Ok((common_dir(&repo), owner_name(&remote)))
+}
+
+/// The fetch URL of the default remote, or empty when there is none.
+fn fetch_url(repo: &gix::Repository) -> Result<String> {
+    let Some(remote) = repo.find_default_remote(gix::remote::Direction::Fetch) else {
+        return Ok(String::new());
+    };
+    let remote = remote?;
+    let url = remote.url(gix::remote::Direction::Fetch);
+    Ok(url
+        .map(|url| url.to_bstring().to_string())
+        .unwrap_or_default())
+}
+
+fn common_dir(repo: &gix::Repository) -> PathBuf {
+    let dir = repo.common_dir();
+    dir.canonicalize().unwrap_or_else(|_| dir.to_owned())
 }
 
 /// Whether a repo is given as a path rather than by name. A relative path counts only
@@ -90,21 +119,6 @@ pub fn is_path(given: &str) -> bool {
         || matches!(given, "." | "..")
         || given.starts_with("./")
         || given.starts_with("../")
-}
-
-/// The name a repo is given as, read from the default remote when it is given as the
-/// absolute path of any directory in a checkout.
-pub fn name(given: &str) -> Result<String> {
-    if !is_path(given) {
-        return Ok(given.to_owned());
-    }
-    let path = Path::new(given);
-    if !path.is_absolute() {
-        return Err(Error::Relative(given.to_owned()));
-    }
-    info(path)?
-        .repo
-        .ok_or_else(|| Error::Unnamed(path.to_owned()))
 }
 
 /// Every worktree of the repo whose main checkout is `path`, canonicalized: the main one first,

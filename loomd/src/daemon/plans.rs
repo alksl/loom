@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -140,6 +141,7 @@ impl State {
         file: &Path,
     ) -> Result<(), RpcError> {
         let progress = self.progress(&meta.slug)?;
+        value["repos"] = json!(self.names.resolve_all(&meta.repos));
         value["file"] = json!(file);
         value["progress"] = json!(progress);
         value["completable"] = json!(completable(meta.status, progress));
@@ -425,7 +427,8 @@ pub(super) fn add(state: &mut State, params: AddParams) -> Result<Value, RpcErro
         check_repo(&known, repo)?;
     }
     let slug = params.slug;
-    let repo = only_repo(&params.repos);
+    let repos = state.names.resolve_all(&params.repos);
+    let repo = only_repo(&repos);
     let tasks = params
         .steps
         .into_iter()
@@ -443,7 +446,7 @@ pub(super) fn add(state: &mut State, params: AddParams) -> Result<Value, RpcErro
             status: Status::Proposed,
             revision: 0,
             goal: params.goal,
-            repos: params.repos,
+            repos,
             doc: params.doc,
             comments: vec![],
             replies: vec![],
@@ -499,13 +502,14 @@ pub(super) fn list(state: &State, params: ListParams) -> Result<Value, RpcError>
         Some(status) => status.into_vec(),
         None => vec![Status::Proposed, Status::InProgress, Status::Completed],
     };
+    let names = |repos: &[String], want: &str| repos.iter().any(|r| state.names.is_same(r, want));
     let mut entries = Vec::new();
     for row in state.index.plans()? {
         if statuses.contains(&row.meta.status)
             && params
                 .repo
                 .as_ref()
-                .is_none_or(|repo| row.meta.repos.contains(repo))
+                .is_none_or(|want| names(&row.meta.repos, want))
         {
             entries.push(state.plan_entry_json(&row)?);
         }
@@ -556,6 +560,8 @@ pub(super) fn set(state: &mut State, params: SetParams) -> Result<Value, RpcErro
     for repo in params.repos.iter().flatten() {
         check_repo(&known, repo)?;
     }
+    let names = Arc::clone(&state.names);
+    let repos = params.repos.map(|repos| names.resolve_all(&repos));
     let mut batch = Batch {
         by: params.by.clone(),
         ..Batch::default()
@@ -571,7 +577,10 @@ pub(super) fn set(state: &mut State, params: SetParams) -> Result<Value, RpcErro
         if let Some(goal) = &params.goal {
             plan.meta.goal = goal.clone();
         }
-        if let Some(repos) = &params.repos {
+        // Repos that the stored ones read as already leave those.
+        if let Some(repos) = &repos
+            && names.resolve_all(&plan.meta.repos) != *repos
+        {
             plan.meta.repos = repos.clone();
         }
         if let Some(doc) = &params.doc {
@@ -642,6 +651,7 @@ pub(super) fn expand(state: &mut State, params: ExpandParams) -> Result<Value, R
     }
     let categories = categories(state)?;
     let known = repos(state)?;
+    let plan_repos = state.names.resolve_all(&row.meta.repos);
     let tasks = params
         .steps
         .into_iter()
@@ -651,7 +661,7 @@ pub(super) fn expand(state: &mut State, params: ExpandParams) -> Result<Value, R
                 &known,
                 step.into_add(&params.slug, params.parent.clone()),
             )?;
-            Ok(with_repo(task, only_repo(&row.meta.repos)))
+            Ok(with_repo(task, only_repo(&plan_repos)))
         })
         .collect::<Result<Vec<_>, RpcError>>()?;
     let mut batch = Batch {

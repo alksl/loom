@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use common::{Client, Daemon, Repo};
@@ -1875,6 +1875,356 @@ fn repo_list_rejects_a_bad_repos_toml() {
     assert_eq!(client.error_code("repo.list", json!({})), -32004);
     std::fs::write(daemon.vault().join("repos.toml"), repos_toml("relative")).unwrap();
     assert_eq!(client.error_code("repo.list", json!({})), -32004);
+}
+
+/// One `[[repo]]` of a `repos.toml`, with what else it has in `more`.
+fn listed(name: &str, path: &Path, more: &str) -> String {
+    format!("[[repo]]\nname = {name:?}\npath = {path:?}\n{more}\n")
+}
+
+/// Writes the vault's `repos.toml` with these entries.
+fn list_repos(daemon: &Daemon, entries: &[String]) {
+    std::fs::write(daemon.vault().join("repos.toml"), entries.concat()).unwrap();
+}
+
+#[test]
+fn repo_get_gives_the_listed_name_for_every_name_and_path_of_the_repo() {
+    let daemon = Daemon::start();
+    let acme = Repo::new("shop");
+    let feat = linked(&acme, acme.path.with_file_name("shop-feat"));
+    let aliases = "aliases = [\"acme/store\"]";
+    list_repos(&daemon, &[listed("shop", &acme.path, aliases)]);
+    let mut client = daemon.client();
+
+    for given in [
+        json!("Shop"),
+        json!("ACME/store"),
+        json!("Acme/Shop"),
+        json!(acme.path.join("lib")),
+        json!(feat),
+    ] {
+        let got = client.ok("repo.get", json!({"repo": given}));
+
+        assert_eq!(
+            got,
+            json!({
+                "name": "shop",
+                "names": ["acme/store", "acme/shop"],
+                "listed": true,
+                "unread": false,
+            }),
+            "{given}"
+        );
+    }
+}
+
+#[test]
+fn repo_get_of_a_repo_not_listed_gives_the_name_from_its_remote() {
+    let daemon = Daemon::start();
+    let blog = Repo::new("blog");
+    list_repos(&daemon, &[listed("shop", Path::new("/src/shop"), "")]);
+    let mut client = daemon.client();
+
+    let by_path = client.ok("repo.get", json!({"repo": blog.path}));
+    let by_name = client.ok("repo.get", json!({"repo": "Acme/Till"}));
+
+    assert_eq!(
+        by_path,
+        json!({"name": "acme/blog", "names": [], "listed": false, "unread": false})
+    );
+    assert_eq!(
+        by_name,
+        json!({"name": "Acme/Till", "names": [], "listed": false, "unread": false})
+    );
+}
+
+#[test]
+fn repo_get_names_a_listed_checkout_without_a_remote_and_through_a_symlink() {
+    let daemon = Daemon::start();
+    let shop = Repo::new("shop");
+    common::git(&shop.path, &["remote", "remove", "origin"]);
+    let feat = linked(&shop, shop.path.with_file_name("shop-feat"));
+    let link = shop.path.with_file_name("link");
+    std::os::unix::fs::symlink(&shop.path, &link).unwrap();
+    list_repos(&daemon, &[listed("shop", &link, "")]);
+    let mut client = daemon.client();
+
+    let main = client.ok("repo.get", json!({"repo": shop.path}));
+    let linked = client.ok("repo.get", json!({"repo": feat}));
+
+    assert_eq!(main["name"], "shop");
+    assert_eq!(linked["name"], "shop");
+}
+
+#[test]
+fn repo_get_of_a_path_that_names_no_repo_is_an_error() {
+    let daemon = Daemon::start();
+    let bare = Repo::new("bare");
+    common::git(&bare.path, &["remote", "remove", "origin"]);
+    let mut client = daemon.client();
+
+    let unnamed = client.error_code("repo.get", json!({"repo": bare.path}));
+    let relative = client.error_code("repo.get", json!({"repo": "./bare"}));
+
+    assert_eq!(unnamed, -32003);
+    assert_eq!(relative, -32602);
+}
+
+#[test]
+fn repo_get_gives_a_remote_two_listed_clones_share_to_the_first_unless_the_other_has_the_alias() {
+    let daemon = Daemon::start();
+    let one = Repo::new("shop");
+    let two = Repo::new("shop");
+    let entries = |more| [listed("one", &one.path, ""), listed("two", &two.path, more)];
+    let mut client = daemon.client();
+    let mut name = |repo: Value| client.ok("repo.get", json!({"repo": repo}))["name"].take();
+
+    list_repos(&daemon, &entries(""));
+    let shared = name(json!("acme/shop"));
+    let own = [name(json!(one.path)), name(json!(two.path))];
+    list_repos(&daemon, &entries("aliases = [\"acme/shop\"]"));
+    let aliased = name(json!("acme/shop"));
+
+    assert_eq!(shared, "one");
+    assert_eq!(own, ["one", "two"]);
+    assert_eq!(aliased, "two");
+}
+
+#[test]
+fn repo_get_follows_a_changed_remote_and_a_path_that_comes_to_be_there() {
+    let daemon = Daemon::start();
+    let shop = Repo::new("shop");
+    let later = shop.path.with_file_name("later");
+    list_repos(&daemon, &[listed("shop", &later, "aliases = [\"store\"]")]);
+    let mut client = daemon.client();
+    let mut name = |repo: &str| client.ok("repo.get", json!({"repo": repo}))["name"].take();
+
+    let missing = [name("store"), name("acme/shop")];
+    std::fs::rename(&shop.path, &later).unwrap();
+    let there = name("acme/shop");
+    let url = "git@example.com:acme/till.git";
+    common::git(&later, &["remote", "set-url", "origin", url]);
+    let moved = [name("acme/till"), name("acme/shop")];
+
+    assert_eq!(missing, ["shop", "acme/shop"]);
+    assert_eq!(there, "shop");
+    assert_eq!(moved, ["shop", "acme/shop"]);
+}
+
+#[test]
+fn repo_get_goes_by_the_last_good_repos_toml_which_is_logged_once_per_change() {
+    let mut daemon = Daemon::start();
+    let shop = Repo::new("shop");
+    list_repos(&daemon, &[listed("shop", &shop.path, "")]);
+    let mut client = daemon.client();
+    let get = json!({"repo": "acme/shop"});
+
+    let good = client.ok("repo.get", get.clone());
+    list_repos(&daemon, &["[[repo]".to_owned()]);
+    let bad = client.ok("repo.get", get.clone());
+    client.ok("repo.get", get.clone());
+    let fails = client.error_code("task.list", json!({"repo": shop.path}));
+    list_repos(&daemon, &["[[repo]]".to_owned()]);
+    client.ok("repo.get", get.clone());
+    let logged = daemon.stderr();
+    daemon.start_again();
+    let restarted = daemon.client().ok("repo.get", get);
+
+    assert_eq!(good["name"], "shop");
+    assert_eq!(bad, good);
+    assert_eq!(fails, -32004);
+    assert_eq!(logged.matches("bad repos.toml").count(), 2, "{logged}");
+    assert_eq!(restarted["name"], "acme/shop");
+}
+
+/// The `repo:` line of a task's file.
+fn stored_repo(task: &Value) -> String {
+    let text = std::fs::read_to_string(file(task)).unwrap();
+    let line = text.lines().find(|line| line.starts_with("repo:"));
+    line.unwrap().to_owned()
+}
+
+#[test]
+fn task_of_a_listed_repo_is_stored_under_its_listed_name_however_it_is_given() {
+    let daemon = Daemon::start();
+    let shop = Repo::new("shop");
+    let feat = linked(&shop, shop.path.with_file_name("shop-feat"));
+    list_repos(
+        &daemon,
+        &[listed("shop", &shop.path, "aliases = [\"store\"]")],
+    );
+    let mut client = daemon.client();
+
+    for given in [
+        json!({"worktree": feat}),
+        json!({"repo": feat}),
+        json!({"repo": "store"}),
+        json!({"repo": "Acme/Shop"}),
+    ] {
+        let mut params = json!({"title": "t"});
+        params["repo"] = given["repo"].clone();
+        params["worktree"] = given["worktree"].clone();
+        let task = add(&mut client, params);
+
+        assert_eq!(task["repo"], "shop", "{given}");
+        assert_eq!(stored_repo(&task), "repo: shop", "{given}");
+    }
+}
+
+#[test]
+fn task_stored_under_an_old_name_reads_and_matches_as_the_listed_one_from_the_next_request() {
+    let daemon = Daemon::start();
+    let shop = Repo::new("shop");
+    let mut client = daemon.client();
+    let old = add(&mut client, json!({"title": "old", "repo": "Acme/Shop"}));
+
+    list_repos(&daemon, &[listed("shop", &shop.path, "")]);
+    let new = add(&mut client, json!({"title": "new", "repo": "shop"}));
+    let got = client.ok("task.get", json!({"id": old["id"]}));
+    let by_new = client.ok("task.list", json!({"repo": "shop"}));
+    let by_old = client.ok("task.list", json!({"repo": "acme/shop"}));
+
+    assert_eq!(got["repo"], "shop");
+    assert_eq!(ids(&by_new), [&old["id"], &new["id"]]);
+    assert_eq!(by_new[0]["repo"], "shop");
+    assert_eq!(by_old, by_new);
+    assert_eq!(stored_repo(&old), "repo: Acme/Shop");
+}
+
+#[test]
+fn task_keeps_its_stored_repo_when_that_is_not_changed() {
+    let daemon = Daemon::start();
+    let shop = Repo::new("shop");
+    let mut client = daemon.client();
+    let task = add(&mut client, json!({"title": "t", "repo": "acme/shop"}));
+    let id = &task["id"];
+    list_repos(&daemon, &[listed("shop", &shop.path, "")]);
+
+    client.ok(
+        "task.reply",
+        json!({"id": id, "author": "ann", "body": "On it."}),
+    );
+    client.ok(
+        "task.set",
+        json!({"id": id, "repo": "shop", "title": "new"}),
+    );
+    let set = client.ok("task.set", json!({"id": id, "repo": "acme/shop"}));
+
+    assert_eq!(set["title"], "new");
+    assert_eq!(set["repo"], "shop");
+    assert_eq!(stored_repo(&task), "repo: acme/shop");
+}
+
+#[test]
+fn task_upsert_reaches_a_repo_listed_under_another_name_and_a_second_changes_nothing() {
+    let daemon = Daemon::start();
+    let shop = Repo::new("shop");
+    let mut client = daemon.client();
+    let item = |id| github(id, json!({"repo": "acme/shop"}));
+    let before = upsert(&mut client, item("1"));
+    list_repos(&daemon, &[listed("shop", &shop.path, "")]);
+
+    let created = upsert(&mut client, item("2"));
+    client.ok("subscribe", json!({}));
+    let again = [
+        upsert(&mut client, item("1")),
+        upsert(&mut client, item("2")),
+    ];
+    let tasks = client.ok("task.list", json!({"repo": "shop"}));
+
+    assert_eq!(created["task"]["repo"], "shop");
+    for again in again {
+        assert_eq!(again["created"], false);
+        assert_eq!(again["changed"], json!([]));
+    }
+    assert_eq!(ids(&tasks), [&before["task"]["id"], &created["task"]["id"]]);
+    client.no_event();
+}
+
+#[test]
+fn task_events_name_the_listed_repo_and_its_other_names() {
+    let daemon = Daemon::start();
+    let shop = Repo::new("shop");
+    let mut client = daemon.client();
+    let blocker = add(&mut client, json!({"title": "first", "repo": "acme/till"}));
+    let blocked_by = [&blocker["id"]];
+    let task = json!({"title": "t", "repo": "acme/shop", "blocked_by": blocked_by});
+    let task = add(&mut client, task);
+    list_repos(&daemon, &[listed("shop", &shop.path, "")]);
+    client.ok("subscribe", json!({}));
+
+    client.ok("task.set", json!({"id": task["id"], "title": "new"}));
+    client.ok("task.set", json!({"id": blocker["id"], "status": "done"}));
+    let changed = client.event();
+    let other = client.event();
+    let unblocked = client.event();
+
+    for event in [changed, unblocked] {
+        assert_eq!(event["params"]["repo"], "shop", "{event}");
+        assert_eq!(
+            event["params"]["repo_names"],
+            json!(["acme/shop"]),
+            "{event}"
+        );
+    }
+    assert_eq!(other["params"]["repo"], "acme/till");
+    assert!(other["params"].get("repo_names").is_none(), "{other}");
+}
+
+#[test]
+fn task_file_written_by_hand_is_announced_under_the_name_repos_toml_gives_by_then() {
+    let daemon = Daemon::start();
+    let shop = Repo::new("shop");
+    let mut client = daemon.client();
+    let task = add(&mut client, json!({"title": "t", "repo": "acme/shop"}));
+    client.ok("subscribe", json!({}));
+    list_repos(&daemon, &[listed("shop", &shop.path, "")]);
+
+    let text = std::fs::read_to_string(file(&task)).unwrap();
+    std::fs::write(file(&task), text.replace("title: t", "title: new")).unwrap();
+    let event = client.event();
+
+    assert_eq!(event["method"], "task.changed");
+    assert_eq!(event["params"]["repo"], "shop");
+}
+
+#[test]
+fn worktree_get_names_the_listed_repo() {
+    let daemon = Daemon::start();
+    let shop = Repo::new("shop");
+    let feat = linked(&shop, shop.path.with_file_name("shop-feat"));
+    list_repos(&daemon, &[listed("shop", &shop.path, "")]);
+    let mut client = daemon.client();
+
+    let got = client.ok("worktree.get", json!({"worktree": feat}));
+
+    assert_eq!(got["repo"], "shop");
+}
+
+#[test]
+fn repo_get_says_when_a_refused_repos_toml_keeps_it_from_the_listed_names() {
+    let mut daemon = Daemon::start();
+    let shop = Repo::new("shop");
+    let bare = Repo::new("bare");
+    common::git(&bare.path, &["remote", "remove", "origin"]);
+    let get = json!({"repo": shop.path});
+
+    list_repos(&daemon, &["[[repo]".to_owned()]);
+    let after_none = daemon.client().ok("repo.get", get.clone());
+    daemon.restart();
+    let restarted = daemon.client().ok("repo.get", get.clone());
+    let nameless = daemon
+        .client()
+        .error_code("repo.get", json!({"repo": bare.path}));
+    list_repos(&daemon, &[listed("shop", &shop.path, "")]);
+    let mended = daemon.client().ok("repo.get", get);
+
+    assert_eq!(after_none["unread"], false);
+    assert_eq!(restarted["name"], "acme/shop");
+    assert_eq!(restarted["unread"], true);
+    assert_eq!(nameless, -32004);
+    assert_eq!(mended["name"], "shop");
+    assert_eq!(mended["unread"], false);
 }
 
 #[test]

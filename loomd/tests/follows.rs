@@ -572,3 +572,70 @@ fn follow_take_beside_only_the_sessions_own_old_connection_misses_nothing() {
 
     assert_eq!(answer["unkept_until"], Value::Null);
 }
+
+#[test]
+fn follow_of_a_repo_is_one_whichever_of_its_names_it_is_given_by() {
+    let daemon = Daemon::start();
+    let shop = Repo::new("shop");
+    let mut client = holder(&daemon, "one", &["colour=green"]);
+    client.ok("follow.add", json!({"tasks": [{"repo": "acme/shop"}]}));
+    list_as_shop(&daemon, &shop);
+
+    let again = client.ok("follow.add", json!({"tasks": [{"repo": "shop"}]}));
+    let removed = client.ok("follow.remove", json!({"tasks": [{"repo": "shop"}]}));
+    let old = client.ok("follow.add", json!({"tasks": [{"repo": "Acme/Shop"}]}));
+    let by_path = client.ok("follow.add", json!({"tasks": [{"repo": shop.path}]}));
+    let gone = client.ok("follow.remove", json!({"tasks": [{"repo": "acme/shop"}]}));
+
+    let shop = json!([{"repo": "shop"}]);
+    assert_eq!(again["tasks"], shop);
+    assert_eq!(removed["tasks"], json!([]));
+    assert_eq!(old["tasks"], shop);
+    assert_eq!(by_path["tasks"], shop);
+    assert_eq!(gone["tasks"], json!([]));
+}
+
+#[test]
+fn follow_stored_under_an_old_name_is_told_by_the_listed_one_and_keeps_its_file() {
+    let mut daemon = Daemon::start();
+    let shop = Repo::new("shop");
+    let mut client = holder(&daemon, "one", &["colour=green"]);
+    client.ok("follow.add", json!({"tasks": [{"repo": "acme/shop"}]}));
+    list_as_shop(&daemon, &shop);
+    daemon.restart();
+
+    let mut client = holder(&daemon, "two", &["colour=green"]);
+    let told = client.event();
+
+    assert_eq!(told["method"], "follows.changed");
+    assert_eq!(told["params"]["tasks"], json!([{"repo": "shop"}]));
+    let stored = std::fs::read_to_string(&files(&daemon)[0]).unwrap();
+    assert!(stored.contains("repo: acme/shop"), "{stored}");
+}
+
+#[test]
+fn follows_missed_keep_the_changes_of_a_repo_that_was_renamed_since() {
+    let daemon = Daemon::start();
+    let shop = Repo::new("shop");
+    let mut old = holder(&daemon, "one", &["colour=green"]);
+    old.ok("follow.add", json!({"tasks": [{"repo": "acme/shop"}]}));
+    old.ok("labels.release", json!({}));
+    list_as_shop(&daemon, &shop);
+    let mut new = holder(&daemon, "two", &["colour=red"]);
+    new.ok("follow.add", json!({"tasks": [{"repo": "shop"}]}));
+    new.ok("labels.release", json!({}));
+
+    let mut source = daemon.client();
+    let item = json!({"source": "github", "external_id": "1", "title": "t", "repo": "acme/shop"});
+    let created = source.ok("task.upsert", item);
+
+    for colour in ["colour=green", "colour=red"] {
+        let mut back = holder(&daemon, "three", &[colour]);
+        back.event();
+        let missed = back.event();
+        assert_eq!(missed["method"], "follows.missed", "{colour}");
+        let change = &missed["params"]["changes"][0];
+        assert_eq!(change["meta"]["id"], created["task"]["id"], "{colour}");
+        assert_eq!(change["meta"]["repo"], "shop", "{colour}");
+    }
+}
